@@ -44,10 +44,16 @@ class WatchTests(unittest.TestCase):
                 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT, requested_at TEXT);
                 CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, updated_at TEXT,
                                                                    payload_json TEXT);
-                CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, updated_at TEXT);""")
+                CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, updated_at TEXT);
+                CREATE TABLE orchestration_v2_projection_runtime_requests (
+                    runtime_request_id TEXT, thread_id TEXT, node_id TEXT, provider_turn_id TEXT, kind TEXT, status TEXT,
+                    created_at TEXT, resolved_at TEXT, payload_json TEXT);""")
             db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 'child', 'running', ?)", (at(0),))
         self.moved(1)
         self.sent = []
+        patcher = patch.object(flow, "T3_STATE", self.native_path)  # next's own look at T3's requests.
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def op(self, op, **fields):
         result = harness.run(["--db", str(self.db)], json.dumps({"op": op, "projectId": PROJECT, "threadId": ORCH, **fields}),
@@ -215,6 +221,202 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(self.scan(43), [self.worker])
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(health.problems(self.db.parent), [])
+
+    def asked(self, minutes, request="req-1", kind="command"):
+        """The child's turn asked for the user's approval at START + minutes, and stopped there."""
+        with closing(sqlite3.connect(self.native_path)) as db, db:
+            db.execute("INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, 'child', 'node-1', 'turn-1', ?, "
+                       "'pending', ?, NULL, '{}')", (request, kind, at(minutes)))
+
+    def answered(self, request="req-1"):
+        with closing(sqlite3.connect(self.native_path)) as db, db:
+            db.execute("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE runtime_request_id=?",
+                       (request,))
+
+    def waits(self, minutes):
+        engine = flow.Flow(self.db)
+        native = sqlite3.connect(self.native_path)
+        try:
+            return watch.waits(engine, native, lambda thread, text: self.sent.append((thread, text)),
+                               now=START + timedelta(minutes=minutes))
+        finally:
+            native.close()
+            engine.close()
+
+    def state(self):
+        engine = flow.Flow(self.db)
+        try:
+            return engine.load(PROJECT)[1]
+        finally:
+            engine.close()
+
+    def moved_on(self, step):
+        """next's one call for a worker moved on past an approval, after checking nothing else came with it."""
+        (call,) = step["calls"]
+        self.assertEqual((call["tool"], call["worker"]), ("t3_thread_send", self.worker))
+        self.assertEqual((call["arguments"]["threadId"], call["arguments"]["mode"]), ("child", "restart"))
+        self.assertEqual(call["arguments"]["clientRequestId"], call["call"])
+        return call
+
+    def test_a_worker_that_waited_15_minutes_for_an_approval_is_told_to_go_on_without_it_and_the_user_told(self):
+        self.asked(2)
+        self.assertEqual(self.waits(16), [], "under 15 minutes nothing happens")
+        self.assertEqual(self.waits(17), [self.worker])
+        ((thread, text),) = self.sent
+        self.assertEqual(thread, ORCH)
+        self.assertIn(f"use t3 workflow: {self.worker}, the implementer of Fix the login typo (M30) has waited 15 minutes "
+                      "for your approval of a command.", text)
+        self.assertIn('{"op":"next"}', text)
+        self.assertEqual(self.waits(18), [], "the orchestrator is woken once")
+        step = self.op("next")
+        words = self.moved_on(step)["arguments"]["message"]
+        for part in ("did not answer your request for approval of a command within 15 minutes and is away",
+                     "do not ask for one again in this job", "Go on without that command",
+                     "Finish the job as your brief says", "what you left undone"):
+            self.assertIn(part, words)
+        self.assertIn(f"{self.worker}, the implementer of Fix the login typo (M30) waited 15 minutes for your approval of "
+                      "a command, so it was told to go on without it.", step["tell"])
+        self.op("done", results=[{"call": step["calls"][0]["call"], "taskId": "task-2"}])
+        state = self.state()
+        self.assertEqual(state["workers"][self.worker]["state"], "working", "not cancelled, not replaced")
+        self.assertEqual(len(state["workers"]), 1)
+        self.assertEqual(state["tasks"][state["workers"][self.worker]["task"]]["state"], "implementing")
+        self.assertEqual(self.waits(60), [], "once per job")
+        self.assertEqual(self.op("next")["calls"], [])
+
+    def test_a_restart_not_made_is_withdrawn_once_the_user_answers_the_approval(self):
+        self.asked(2)
+        self.waits(17)
+        self.moved_on(self.op("next"))  # The orchestrator's turn stopped before it made the call.
+        self.assertEqual(len(self.op("next")["calls"]), 1, "it stays a call while the worker still waits")
+        self.answered()
+        self.assertEqual(self.op("next")["calls"], [], "made now, it would interrupt a turn that waits for nothing")
+        self.assertEqual(self.state()["workers"][self.worker]["state"], "working")
+
+    def test_a_restart_t3_refused_is_withdrawn_once_the_waiting_turn_ended(self):
+        self.asked(2)
+        self.waits(17)
+        self.moved_on(self.op("next"))  # T3 refuses it: the turn ended first, so there is none to restart.
+        self.assertTrue(self.op("ended", taskId="task-1", status="completed")["new"], "the end is the worker's own")
+        self.assertFalse([c for c in self.op("next")["calls"] if c["arguments"].get("mode") == "restart"])
+
+    def test_a_request_that_is_not_an_approval_is_left_alone(self):
+        self.asked(2, kind="user_input")
+        self.asked(3, request="req-2", kind="mcp-elicitation")
+        self.assertEqual(self.waits(60), [])
+        self.assertEqual(self.sent, [])
+
+    def test_an_approval_the_user_gave_is_not_acted_on(self):
+        self.asked(2)
+        self.answered()
+        self.assertEqual(self.waits(60), [], "answered before the watcher saw it")
+        self.asked(20, request="req-2")
+        self.assertEqual(self.waits(36), [self.worker])
+        self.answered("req-2")
+        step = self.op("next")  # next itself looks at T3's requests.
+        self.assertEqual(step["calls"], [])
+        self.assertFalse(any("go on" in line for line in step["tell"]), step["tell"])
+
+    def test_a_wait_the_watcher_sees_answered_is_withdrawn_even_when_next_cannot_read_t3(self):
+        self.asked(2)
+        self.assertEqual(self.waits(17), [self.worker])
+        self.answered()
+        self.assertEqual(self.waits(18), [])
+        self.assertFalse(self.state()["workers"][self.worker]["wait"]["move"])
+        with patch.object(flow, "T3_STATE", Path(self.tmp.name) / "no-t3.sqlite"):
+            self.assertEqual(self.op("next")["calls"], [])
+
+    def test_while_t3_cannot_be_read_next_moves_the_worker_on_as_if_still_waiting(self):
+        self.asked(2)
+        self.waits(17)
+        with patch.object(flow, "T3_STATE", Path(self.tmp.name) / "no-t3.sqlite"):
+            self.moved_on(self.op("next"))
+
+    def test_a_second_wait_in_the_same_job_falls_to_the_quiet_rule_and_a_new_job_is_moved_on_again(self):
+        self.asked(2)
+        self.waits(17)
+        step = self.op("next")
+        self.op("done", results=[{"call": self.moved_on(step)["call"], "taskId": "task-2"}])
+        self.moved(20)
+        self.asked(25, request="req-2")
+        self.assertEqual(self.waits(50), [], "moved on once per job")
+        self.assertEqual(self.scan(56), [self.worker], "the quiet rule deals with it")
+        step = self.op("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel", "delegate_task"])
+
+    def test_a_new_job_of_the_same_worker_is_moved_on_again_past_a_new_request_only(self):
+        self.asked(2)
+        self.waits(17)
+        step = self.op("next")
+        self.op("done", results=[{"call": self.moved_on(step)["call"], "taskId": "task-2"}])
+        engine = flow.Flow(self.db)
+        try:
+            engine.transact(PROJECT, lambda config, state: state["workers"][self.worker].update(
+                job={"kind": "fix", "reported": False, "nudged": 0}), "test")
+        finally:
+            engine.close()
+        self.assertEqual(self.waits(60), [], "the request it was moved on past, still pending in T3, is not a new wait")
+        self.asked(61, request="req-3", kind="file-change")
+        self.assertEqual(self.waits(77), [self.worker])
+        self.assertIn("Go on without that file change", self.moved_on(self.op("next"))["arguments"]["message"])
+
+    def test_a_paused_binding_only_tells_the_user_of_the_wait_once(self):
+        self.op("control", action="pause")
+        self.asked(2)
+        self.assertEqual(self.waits(17), [self.worker])
+        step = self.op("next")
+        self.assertEqual(step["calls"], [])
+        self.assertIn(f"{self.worker}, the implementer of Fix the login typo (M30) has waited since {at(2)} for your "
+                      "approval of a command. Answer it in T3, or say restart Fix the login typo to replace it.", step["tell"])
+        self.assertEqual(self.waits(40), [])
+        self.assertEqual(self.op("next")["tell"], [])
+
+    def test_the_end_of_the_turn_the_restart_interrupted_does_not_hand_the_work_back(self):
+        self.asked(2)
+        self.waits(17)
+        restart = self.moved_on(self.op("next"))["call"]
+        # T3 gave the restart a task of its own: the interrupted one is an older run.
+        self.op("done", results=[{"call": restart, "taskId": "task-2"}])
+        self.assertFalse(self.op("ended", taskId="task-1", status="interrupted")["new"])
+        self.assertEqual(self.op("next")["calls"], [])
+        self.assertEqual(self.state()["workers"][self.worker]["state"], "working")
+
+    def test_without_a_new_task_the_interrupted_turns_end_is_not_the_workers_and_a_later_end_is(self):
+        self.asked(2)
+        self.waits(17)
+        restart = self.moved_on(self.op("next"))["call"]
+        self.op("done", results=[{"call": restart}])
+        self.assertFalse(self.op("ended", taskId="task-1", status="interrupted", at=at(18))["new"])
+        self.assertEqual(self.op("next")["calls"], [])
+        self.ended(18, "Delegated task task-1 (M30: Fix the login typo) in child thread child [interrupted]:")
+        self.assertEqual(self.repair(40), ([], []), "the watcher does not record that notice late either")
+        self.assertTrue(self.op("ended", taskId="task-1", status="completed", at=at(45))["new"])
+        (nudge,) = self.op("next")["calls"]
+        self.assertEqual((nudge["tool"], nudge["arguments"]["mode"]), ("t3_thread_send", "queue"),
+                         "the worker's own end: it has not reported")
+
+    def test_an_interrupted_end_recorded_before_the_restart_was_confirmed_is_dropped(self):
+        self.asked(2)
+        self.waits(17)
+        restart = self.moved_on(self.op("next"))["call"]
+        self.assertTrue(self.op("ended", taskId="task-1", status="cancelled")["new"])
+        self.op("done", results=[{"call": restart}])
+        self.assertEqual(self.op("next")["calls"], [])
+        self.assertEqual(self.state()["workers"][self.worker]["state"], "working")
+
+    def test_a_worker_both_waiting_and_quiet_is_moved_on_not_replaced(self):
+        self.asked(1)
+        self.assertEqual(self.scan(40), [self.worker])
+        self.assertEqual(self.waits(40), [self.worker])
+        step = self.op("next")
+        self.moved_on(step)
+        self.assertFalse(any("stopped" in line for line in step["tell"]), step["tell"])
+        self.assertEqual(len(self.state()["workers"]), 1)
+
+    def test_a_worker_due_to_be_moved_on_is_not_also_named_quiet(self):
+        self.asked(1)
+        self.assertEqual(self.waits(20), [self.worker])
+        self.assertEqual(self.scan(40), [])
 
     def watch_once(self, native=None):
         with patch.object(watch, "DEFAULT_DB", self.db), patch.object(watch, "NATIVE_DB", native or self.native_path), \

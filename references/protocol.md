@@ -107,6 +107,10 @@ once on a model with capacity, or its task waits for the reset.
 **A worker quiet for `quietMinutes`** is replaced once while the binding is active. If the new one goes
 quiet before that work reports, the task is `blocked`.
 
+**A worker that waited 15 minutes for an approval** gets, once per job while the binding is active, a
+`t3_thread_send` with `"mode": "restart"`: it interrupts the turn and says to go on without it. Make it
+exactly as given, `mode` included.
+
 ## Worker commands
 
 ```text

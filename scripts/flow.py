@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import zoneinfo
@@ -69,6 +70,12 @@ DEFAULTS = {"implementer": "claude-opus-5-5", "implementerEffort": "xhigh",
 PAIR = ("claude-opus-5-5", "gemini-4-neon")
 SHIPPED = {"reviewer": "claude-opus-5-5", "docs": "gemini-4-neon"}  # Defaults an earlier version shipped, which a binding it made still stores.
 QUIET_MINUTES = 30
+WAIT_MINUTES = 15  # A worker that waited this long for the user's approval is told to go on without it.
+# T3's kinds of request that wait for the user's approval, as the user's lines name them. Its other requests (a question
+# to the user, a tool's own prompt) are not approvals and are left alone.
+APPROVALS = {"command": "a command", "file-change": "a file change", "file-read": "a file read",
+             "permission": "a permission"}
+T3_STATE = places.T3_HOME / "userdata" / "statev2.sqlite"  # T3's own database, read only.
 NUDGES = 1  # Follow-ups asking a worker that ended without its closing command to finish; then the task is blocked.
 REVIEW_ROUNDS = 3  # Reviews asking for changes before the user decides how the task goes on.
 ROUND_OPTIONS = ["carry on", "restart", "drop"]
@@ -335,6 +342,23 @@ def passed(moment):
     """Whether a time T3 wrote is behind us. One that cannot be read is not: a full window with no clear reset counts."""
     at = instant(moment)
     return at is not None and at <= datetime.now(timezone.utc)
+
+
+def answered(requests):
+    """Of these approval requests, the ones T3's database shows are no longer pending (the user answered, or T3 ended
+    them). Best effort: while it cannot be read, each counts as still pending."""
+    if not requests:
+        return set()
+    try:
+        db = sqlite3.connect(Path(T3_STATE).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            rows = db.execute("SELECT runtime_request_id, status FROM orchestration_v2_projection_runtime_requests "
+                              f"WHERE runtime_request_id IN ({','.join('?' * len(requests))})", sorted(requests)).fetchall()
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError):
+        return set()
+    return {request for request, status in rows if status != "pending"}
 
 
 def at_limit(spent, model, provider):
@@ -1139,12 +1163,21 @@ class Flow:
         ready = {t["id"] for t in state["tasks"].values()
                  if t["state"] == "waiting" and self.unblocked(state, t) and not self.parked(state, t)}
         back, choices, facts, waits = set(), {}, {}, {}
+        # Workers due to be moved on past an approval, unless T3 shows the user answered it meanwhile. A restart the
+        # orchestrator has not made yet is checked against the same answers (restart_over).
+        due = {w["id"]: w["wait"]["request"] for w in state["workers"].values()
+               if self.wait_due(w) and state["control"] == "active"}
+        unmade = {w["movedOn"]["request"] for w in state["workers"].values()
+                  if (w.get("movedOn") or {}).get("call") in state["calls"]}
+        gone = answered({*due.values(), *unmade})
+        moving = {worker_id for worker_id, request in due.items() if request not in gone}
         for worker in state["workers"].values():  # Quota-stopped and quiet workers whose work goes back to start anew.
             if (worker.get("ended") or {}).get("quota") and not worker["ended"].get("seen") and worker["state"] != "cancelled":
                 task = self.owing(state, worker)
                 if task or worker["role"] == "devops":
                     back.add((worker["role"], task and task["id"]))
-            elif self.quiet_due(worker) and self.quiet_act(state, worker, self.owing(state, worker)) == "replace":
+            elif self.quiet_due(worker) and worker["id"] not in moving \
+                    and self.quiet_act(state, worker, self.owing(state, worker)) == "replace":
                 task = self.owing(state, worker)
                 back.add((worker["role"], task and task["id"]))
         ready |= {task_id for role, task_id in back if role in AUTHORS}
@@ -1199,6 +1232,13 @@ class Flow:
                 if worker.get("ended") and not worker["ended"].get("seen"):
                     worker["ended"]["seen"] = True
                     self.settle(state, worker, waits)
+            for worker in state["workers"].values():
+                self.restart_over(state, worker, gone)
+            for worker in state["workers"].values():  # Before the quiet rule: a worker moved on is not replaced.
+                if self.wait_due(worker) and worker["id"] in moving:
+                    self.move_on(state, worker)
+                elif self.wait_due(worker) and worker["wait"]["request"] in gone:
+                    worker["wait"]["move"] = False  # The user answered it.
             for worker in list(state["workers"].values()):
                 if self.quiet_due(worker):
                     worker["quiet"]["acted"] = True
@@ -1237,7 +1277,9 @@ class Flow:
         return self.transact(project, change, "next")
 
     def done(self, project, req):
-        """The orchestrator made these calls: each start's T3 task and child thread, each follow-up's new T3 task."""
+        """The orchestrator made these calls: each start's T3 task and child thread, each follow-up's new T3 task. A
+        restart that moved a worker on past an approval interrupted its turn: that turn's end is not the worker's
+        (see interrupted)."""
         results = req.get("results")
         require(isinstance(results, list) and results, "results lists each call made, with what T3 returned")
 
@@ -1265,6 +1307,8 @@ class Flow:
                     state["unmatched"] = [e for e in state.get("unmatched", []) if e["taskId"] != item["taskId"]]
                 if call["tool"] == "task_cancel":
                     worker["state"] = "cancelled"
+                if (worker.get("movedOn") or {}).get("call") == call["call"]:
+                    self.interrupted(worker, bool(item.get("taskId")))
                 recorded.append(call["call"])
             summary = self.stop_summary(state)
             told += [summary] if summary else []
@@ -1278,7 +1322,7 @@ class Flow:
         `at`, when T3 wrote the notice (else now): a notice read after its reset ("resets 8:10am", read at 08:25) names a
         limit that is over, so nothing is learned from it, where it once kept the model out until the next day. Its
         work still goes back. A late end is one the watcher found that the hook missed; late_wake wakes the orchestrator
-        for it."""
+        for it. The end of a turn the workflow itself interrupted to move a worker on is not recorded (interrupt_end)."""
         run, status = text(req.get("taskId"), "taskId"), req.get("status") or "completed"
         until = (quota_until(req.get("text"), instant(req.get("at")))
                  if status != "completed" and isinstance(req.get("text"), str) else None)
@@ -1291,6 +1335,8 @@ class Flow:
                 if run in worker["taskIds"]:
                     if until and not passed(until):
                         learn(config, state, worker, until, account)
+                    if self.interrupt_end(worker, run, req.get("at")):
+                        return {"worker": worker["id"], "new": False, "interrupted": True}
                     # An older run's end means nothing now, and an end already recorded is not news.
                     new = worker["taskIds"][-1] == run and (worker.get("ended") or {}).get("taskId") != run
                     if new:
@@ -1651,6 +1697,114 @@ class Flow:
             return {"worker": worker_id}
         return self.transact(project, change, "quiet_sent")
 
+    def waited(self, project, worker_id, request, kind, since):
+        """The watcher saw this working worker wait WAIT_MINUTES for the user's approval of `request` (of `kind`, asked
+        at `since`). While the binding is active, the next `next` moves it on (move_on), once per job: a second wait in
+        the same job is left to the quiet rule. A paused or stopped binding moves nobody on: the wait is told to the user
+        once. Returns whether the orchestrator still needs the watcher's message for it, and the message."""
+        def change(config, state):
+            worker = state["workers"].get(worker_id)
+            if not worker or worker["state"] != "working" or (worker.get("job") or {}).get("movedOn"):
+                return {"send": False}
+            label, task = worker_label(state, worker)
+            what = APPROVALS.get(kind, "a request")
+            if (worker.get("wait") or {}).get("request") != request:
+                worker["wait"] = {"request": request, "kind": kind, "since": since, "sent": False,
+                                  "move": state["control"] == "active"}
+                if not worker["wait"]["move"]:
+                    advice = f", or say restart {task['task']} to replace it" if task else ""
+                    state["tell"].append(f"{label} has waited since {since} for your approval of {what}. Answer it in "
+                                         f"T3{advice}.")
+            return {"send": not worker["wait"]["sent"], "message": (
+                f"use t3 workflow: {label} has waited {WAIT_MINUTES} minutes for your approval of {what}. "
+                f"Run t3-workflow '{{\"op\":\"next\"}}' and tell the user.")}
+        return self.transact(project, change, "waited")
+
+    def wait_sent(self, project, worker_id, request):
+        def change(config, state):
+            wait = (state["workers"].get(worker_id) or {}).get("wait") or {}
+            if wait.get("request") == request:
+                wait["sent"] = True
+            return {"worker": worker_id}
+        return self.transact(project, change, "wait_sent")
+
+    def wait_over(self, project, worker_id, request):
+        """The approval this worker waited for is no longer pending in T3 (the user answered it): it is not moved on."""
+        def change(config, state):
+            wait = (state["workers"].get(worker_id) or {}).get("wait") or {}
+            if wait.get("request") == request and not wait.get("acted"):
+                wait["move"] = False
+            return {"worker": worker_id}
+        return self.transact(project, change, "wait_over")
+
+    @staticmethod
+    def wait_due(worker):
+        """Whether this worker's wait for an approval waits for `next` to move it on. A run that ended first is not."""
+        wait, end = worker.get("wait") or {}, worker.get("ended") or {}
+        return bool(wait.get("move")) and not wait.get("acted") and worker["state"] == "working" \
+            and bool(worker.get("childThreadId")) and not (end and not end.get("seen"))
+
+    def move_on(self, state, worker):
+        """The worker waited WAIT_MINUTES for an approval the user, away, did not give. The orchestrator cannot answer
+        it, so the worker's waiting turn is interrupted and restarted in its own thread with word to go on without it:
+        it keeps its thread and its work, and nobody replaces it. A quiet spell it had is not acted on: the restart
+        is new activity. Its job is marked, so a second wait in it falls to the quiet rule."""
+        wait = worker["wait"]
+        wait["acted"] = True
+        if worker.get("job"):
+            worker["job"]["movedOn"] = True
+        if worker.get("quiet"):
+            worker["quiet"]["acted"] = True
+        what = APPROVALS.get(wait["kind"], "a request")
+        noun = what.split(" ", 1)[1]
+        call_id = self.send(state, worker, "moveon", "\n".join([
+            f"The user did not answer your request for approval of {what} within {WAIT_MINUTES} minutes and is away.",
+            f"No approval will come, so do not ask for one again in this job. Go on without that {noun}.",
+            "Finish the job as your brief says, and say in your comment or report what you left undone because of it."]),
+            mode="restart")
+        worker["movedOn"] = {"request": wait["request"], "since": wait["since"], "call": call_id,
+                             "taskId": (worker["taskIds"] or [None])[-1]}
+        label, _ = worker_label(state, worker)
+        state["tell"].append(f"{label} waited {WAIT_MINUTES} minutes for your approval of {what}, so it was told to go on "
+                             "without it.")
+
+    @staticmethod
+    def restart_over(state, worker, gone):
+        """A restart that moves this worker on stays a call until the orchestrator made it, and T3 refuses one for a
+        thread whose turn ended. It is withdrawn once it no longer applies: the user answered the approval, the turn
+        that waited ended, or the worker stopped. Made later, it would interrupt a turn that waits for nothing."""
+        mark = worker.get("movedOn") or {}
+        if mark.get("call") not in state["calls"]:
+            return
+        ended = (worker.get("ended") or {}).get("taskId") == mark["taskId"]
+        if mark["request"] in gone or ended or worker["state"] != "working":
+            del state["calls"][mark["call"]]
+
+    @staticmethod
+    def interrupted(worker, new_task):
+        """The orchestrator made the restart that moved this worker on. With a new T3 task, the interrupted turn's end
+        is an older run's and means nothing. Without one, an end of the task that was running is taken as that
+        interrupted turn's: one recorded already is dropped, and the next to come is not recorded (interrupt_end)."""
+        mark = worker["movedOn"]
+        mark["made"] = True
+        end = worker.get("ended") or {}
+        if not new_task and end.get("taskId") == mark["taskId"] and not end.get("seen"):
+            mark["ended"], worker["ended"] = end.get("at") or now(), None
+
+    @staticmethod
+    def interrupt_end(worker, run, at):
+        """Whether this end of T3 task `run` is that of the turn the workflow interrupted to move the worker on: the
+        first end of the task that ran then, once the restart was made, and that same notice read again (written by
+        `at`). Its work is not handed back for it and nobody replaces it. Any later end of the task is the worker's."""
+        mark = worker.get("movedOn") or {}
+        if not mark.get("made") or mark.get("taskId") != run:
+            return False
+        if not mark.get("ended"):
+            mark["ended"] = at or now()
+            return True
+        moment, seen = instant(at), instant(mark["ended"])
+        return bool(moment and seen and moment <= seen)
+
     def status(self, project, req):
         config, state = self.load(project)
         return {"control": state["control"], "repo": config["github"]["repo"],
@@ -1870,12 +2024,14 @@ class Flow:
             return
         self.move(task, "confirmed", "the orchestrator's rule holds")
 
-    def send(self, state, worker, kind, message):
-        """A follow-up to a worker's child thread; it starts a new run there, which wakes the orchestrator when it ends."""
+    def send(self, state, worker, kind, message, mode="queue"):
+        """A follow-up to a worker's child thread; it starts a new run there, which wakes the orchestrator when it ends.
+        Queued after a turn still going, or with mode "restart" interrupting it. Returns the call's id."""
         count = sum(1 for c in state["calls"].values() if c["worker"] == worker["id"])
         call_id = f"{worker['id']}-{kind}-{state['version']}-{count}"
         state["calls"][call_id] = {"call": call_id, "worker": worker["id"], "tool": "t3_thread_send", "arguments": {
-            "threadId": worker["childThreadId"], "message": message, "mode": "queue", "clientRequestId": call_id}}
+            "threadId": worker["childThreadId"], "message": message, "mode": mode, "clientRequestId": call_id}}
+        return call_id
 
     def send_fix(self, config, state, task):
         worker = state["workers"][task["implementer"]]

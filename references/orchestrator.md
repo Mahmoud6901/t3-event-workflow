@@ -18,7 +18,7 @@ new sessions. Every operation is in the [protocol](protocol.md).
 These wake you:
 - the user's message
 - a finished worker: T3's "Delegated task … [completed]:" notice (or `[failed]`, `[cancelled]`)
-- the watcher's message about a quiet worker, or a merge step without DevOps
+- the watcher's message about a quiet worker, one waiting for an approval, or a merge step without DevOps
 
 Each wake gets the same step:
 

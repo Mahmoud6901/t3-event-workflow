@@ -42,7 +42,8 @@ restarts with a new one, or is dropped.
 [harness.py](scripts/harness.py) owns every transition, and the binding lives in `state/`. Finished
 workers wake the orchestrator. One background process runs: the watcher, which notices workers that
 have been quiet too long. Each is replaced once without the user; if the new one goes quiet too, its task
-waits for the user.
+waits for the user. A worker that has waited 15 minutes for the user's approval is told to go on without
+it, once per job, and keeps its work.
 
 - **Setup:** [setup.md](references/setup.md)
 - **The orchestrator:** [orchestrator.md](references/orchestrator.md) and the

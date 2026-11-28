@@ -108,7 +108,7 @@ In Codex's PowerShell, pipe a here-string instead, and keep the JSON ASCII (writ
 | `checks` | Local checks `worker pr` runs, each `{"name","argv","cwd","timeoutSeconds"}`. Give `argv` as a list, not shell text; `cwd` is relative to the project folder. |
 | `noChecksReason` | Why there are no local checks, when `checks` is empty |
 | `defaults` | Models and efforts without the user's choice: implementer Opus 5.5 at `xhigh` (taking turns with Gemini 4 Neon), reviewer GPT-6.2 Astra at `xhigh`, DevOps Sonnet 5.5 at `high`, lead Fable 5.2 at `high`, docs worker Kimi K3.1 Pro at `high`. The implementer's model is always the shipped one; the user's own is a pick. |
-| `quietMinutes` | Minutes before a quiet worker is replaced (default 30) |
+| `quietMinutes` | Minutes before a quiet worker is replaced (default 30). One that waited 15 minutes for the user's approval is told to go on without it instead. |
 | `picks` | The user's model and effort per role, from step 2 |
 | `devops` | `false` merges without a DevOps worker (default `true`), from step 2 |
 | `docs` | `false` for no docs worker, or the paths it may change (default on, with `README.md`, `CHANGELOG.md`, `docs/`), from step 2 |

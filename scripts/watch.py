@@ -5,6 +5,10 @@ worker whose T3 run is still going but has not moved for its binding's quietMinu
 quiet spell naming it. While the binding is active, that wake's `next` replaces the worker without the user, once per
 piece of work; when the replacement goes quiet too, its task is blocked for the user (Flow.quiet). A paused or stopped
 binding replaces nobody: the quiet worker is only told to the user.
+A working worker that has waited WAIT_MINUTES for the user's approval (of a command, say) gets the orchestrator one
+message too. While the binding is active, that wake's `next` interrupts the worker's waiting turn and tells it to go
+on without the approval, once per job (Flow.move_on); it keeps its thread and its work, and nobody replaces it. A
+paused or stopped binding moves nobody on: the wait is only told to the user.
 A worker whose run ended is not watched: T3 wakes the orchestrator for that, and its hook records the end. An end the
 hook missed (T3 reworded its notice, say) is recorded once its notice is LATE old, and the orchestrator is woken once
 for it (Flow.late_wake). An orchestrator whose own turn stopped at its usage limit is woken once that limit resets,
@@ -39,7 +43,7 @@ INTERVAL = 60
 LATE = timedelta(minutes=10)  # Long enough for the orchestrator's own turn to read a notice first.
 ACTIVE = ("starting", "running", "waiting")
 T3_HOME = places.T3_HOME
-NATIVE_DB = T3_HOME / "userdata" / "statev2.sqlite"
+NATIVE_DB = flow.T3_STATE
 T3_CLI = T3_HOME / "bin" / ("t3.cmd" if os.name == "nt" else "t3")
 DEFAULT_DB = flow.DEFAULT_DB
 LOG = DEFAULT_DB.parent / "watch.log"
@@ -76,8 +80,8 @@ def scan(engine, native, send, now=None):
     for project, config, state in engine.projects():
         minutes = config.get("quietMinutes", flow.QUIET_MINUTES)
         for worker in state["workers"].values():
-            if worker["state"] != "working" or not worker.get("childThreadId"):
-                continue
+            if worker["state"] != "working" or not worker.get("childThreadId") or flow.Flow.wait_due(worker):
+                continue  # A worker due to be moved on past an approval is not also quiet: next moves it on.
             running, since = activity(native, worker["childThreadId"])
             if not running or not since or now - instant(since) < timedelta(minutes=minutes):
                 continue
@@ -98,11 +102,65 @@ def scan(engine, native, send, now=None):
     return told
 
 
-def notice(native, thread_id, task):
-    """T3's notice on the orchestrator's thread that the run of `task` ended: (status, its text, when), or None."""
+def approvals(native, thread_id):
+    """The thread's requests for the user's approval still pending in T3, oldest first: [(request, kind, asked at)].
+    None from a T3 that keeps no such table."""
+    table = "orchestration_v2_projection_runtime_requests"
+    if not native.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        return None
+    rows = native.execute(f"SELECT runtime_request_id, kind, created_at FROM {table} WHERE thread_id=? AND status='pending' "
+                          f"AND kind IN ({','.join('?' * len(flow.APPROVALS))})", (thread_id, *flow.APPROVALS)).fetchall()
+    return sorted((row for row in rows if row[2]), key=lambda row: instant(row[2]))
+
+
+def waits(engine, native, send, now=None):
+    """One pass over every binding for working workers that wait for the user's approval. One whose oldest pending
+    approval is WAIT_MINUTES old gets the orchestrator one message naming it, so its `next` moves it on (Flow.waited);
+    once per job, and never for a request older than the one it was last moved on past (T3 may leave that pending). A
+    wait the user answered before `next` acted is withdrawn. Returns the workers the orchestrator was just told about."""
+    now = now or datetime.now(timezone.utc)
+    told = []
+    for project, config, state in engine.projects():
+        for worker in state["workers"].values():
+            if worker["state"] != "working" or not worker.get("childThreadId"):
+                continue
+            pending = approvals(native, worker["childThreadId"])
+            if pending is None:
+                continue
+            wait = worker.get("wait") or {}
+            if flow.Flow.wait_due(worker) and wait["request"] not in {row[0] for row in pending}:
+                engine.wait_over(project, worker["id"], wait["request"])
+                continue
+            after = instant((worker.get("movedOn") or {}).get("since") or "0001-01-01T00:00:00Z")
+            pending = [row for row in pending if instant(row[2]) > after]
+            if (worker.get("job") or {}).get("movedOn") or not pending \
+                    or now - instant(pending[0][2]) < timedelta(minutes=flow.WAIT_MINUTES):
+                continue
+            request, kind, since = pending[0]
+            if wait.get("request") == request and wait.get("sent"):
+                continue
+            result = engine.waited(project, worker["id"], request, kind, since)
+            if not result["send"]:
+                continue
+            try:
+                send(config["orchestrator"], result["message"])
+            except Exception as error:  # The wait stays unsent, so the next pass tries again.
+                health.failed(engine.path.parent, "send", f"{type(error).__name__}: {error}")
+                continue
+            health.ok(engine.path.parent, "send")
+            engine.wait_sent(project, worker["id"], request)
+            told.append(worker["id"])
+    return told
+
+
+def notice(native, thread_id, task, after=None):
+    """T3's notice on the orchestrator's thread that the run of `task` ended: (status, its text, when), or None. With
+    `after`, only one written later counts."""
     for created, payload in native.execute(
             "SELECT created_at, payload_json FROM orchestration_v2_projection_messages WHERE thread_id=? AND role='user' "
             "AND instr(payload_json, ?) > 0 ORDER BY created_at", (thread_id, task)):
+        if after and instant(created) <= instant(after):
+            continue
         found = notices.of(json.loads(payload)).get(task)
         if found:
             return (*found, created)
@@ -120,7 +178,8 @@ def repair(engine, native, now=None):
             if worker["state"] != "working" or not task or (worker.get("ended") or {}).get("taskId") == task \
                     or not config.get("orchestrator"):
                 continue
-            found = notice(native, config["orchestrator"], task)
+            mark = worker.get("movedOn") or {}  # The end of a turn the workflow interrupted is not the worker's.
+            found = notice(native, config["orchestrator"], task, mark.get("ended") if mark.get("taskId") == task else None)
             if not found or now - instant(found[2]) < LATE:
                 continue
             status, words, written = found
@@ -250,6 +309,8 @@ def main():
                     try:
                         for worker in scan(engine, native, t3_send):
                             log(f"told the orchestrator {worker} is quiet")
+                        for worker in waits(engine, native, t3_send):
+                            log(f"told the orchestrator {worker} waits for the user's approval")
                         for worker in repair(engine, native):
                             log(f"recorded the end of {worker}'s run, which the hook missed")
                         for project in lates(engine, t3_send):

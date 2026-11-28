@@ -122,6 +122,11 @@ version, and any background part that keeps failing; it exits 1 if one does. `t3
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
 its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once.
 
+The watcher also wakes the orchestrator for a worker quiet for 30 minutes, which is replaced once, and
+for a worker that has waited 15 minutes for your approval of a command (or a file change). That worker
+is told to go on without it, once per job: it keeps its thread and its work, says what it left undone,
+and you are told in one line. A paused binding only tells you.
+
 The workflow has only been tried on Windows so far. The macOS and Linux parts are covered by tests, not
 yet by a real login; reports are welcome.
 
