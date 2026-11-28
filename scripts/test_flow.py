@@ -300,7 +300,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(call["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5",
                                                        "options": {"effort": "xhigh"}})
 
-    def test_the_implementer_runs_on_the_pair_and_on_jevs_stand_in_while_neither_has_a_route_with_capacity(self):
+    def test_with_both_of_the_pair_at_their_limits_a_task_waits_for_the_first_reset_and_starts_then(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST)
         self.bind()
         self.queue("Fix the login typo")
@@ -309,23 +309,26 @@ class FlowTests(unittest.TestCase):
                                                        "options": {"effort": "xhigh"}})
         self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on claude-opus-5-5 at "
                                                   "xhigh (taking turns with gemini-4-neon)."])
-        self.assertEqual(getattr(self, "jev_asked", 0), 0)
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"claudeAgent": SPENT, "antigravity": SPENT})
+        soon = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        later = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat(timespec="seconds")
+        windows = lambda at: [{"id": "five_hour", "usedPercent": 100, "resetsAt": at}]  # noqa: E731
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"claudeAgent": windows(later), "antigravity": windows(soon)})
         self.jev_answer = {"implementer": "gpt-6.2-sol"}
         self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a footer", "brief": "Add it."}])["ok"])
+        self.assertEqual(self.start(), [], "no stand-in and no paid route: the task waits")
+        self.assertEqual(getattr(self, "jev_asked", 0), 0)
+        self.assertIn(f"Add a footer (M30) waits until {soon}: every model its implementer could run on is at its usage "
+                      "limit. It starts by itself then.", self.last_step["tell"], "the first reset, Antigravity's")
+        self.assertEqual([t["held"] for t in self.status()["tasks"]], [None, soon])
+        self.assertEqual(self.reset_wakes(), [])
+        self.reset_comes()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"claudeAgent": windows(later)})  # Antigravity's limit reset.
+        (wake,) = self.reset_wakes()
+        self.assertEqual(wake[0], ORCH)
         (call,) = self.start()
-        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-sol", "Jev's stand-in")
-        self.assertEqual(self.jev_roles, ["implementer"])
-        self.assertEqual(set(self.jev_models), {"gpt-6.2-sol", "gpt-6.2-astra"}, "the other options with capacity")
-        self.assertIn("gemini-4-neon is at its usage limit, so a new implementer runs on gpt-6.2-sol until it resets.",
-                      self.last_step["tell"], "Opus holds a task, so it was Neon's turn")
-        self.assertEqual(self.last_done["tell"], ["Implementer for Add a footer (M30) started on gpt-6.2-sol at xhigh "
-                                                  "(a stand-in for gemini-4-neon)."])
+        self.assertEqual(call["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                                                       "options": {"thought_level": "xhigh"}}, "Neon, which has capacity")
         self.assertEqual(self.status()["models"]["implementer"]["models"], list(flow.PAIR), "the role's own models stay")
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST)  # The limits reset.
-        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a header", "brief": "Add it."}])["ok"])
-        (call,) = self.start()
-        self.assertEqual(call["arguments"]["target"]["model"], "gemini-4-neon", "new workers go back to the pair")
 
     def test_opus_and_neon_take_turns_so_tasks_that_start_together_are_split_between_them(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST)
@@ -374,10 +377,22 @@ class FlowTests(unittest.TestCase):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"claudeAgent": SPENT, "antigravity": SPENT})
         self.jev_answer = {"implementer": "gpt-6.2-sol"}
         self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a header", "brief": "Add it."}])["ok"])
-        (call,) = self.start()
-        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-sol", "with neither able to start, Jev's stand-in")
-        self.assertIn("gemini-4-neon is at its usage limit, so a new implementer runs on gpt-6.2-sol until it resets.",
-                      self.last_step["tell"], "it stands in for the one whose turn it was")
+        self.assertEqual(self.start(), [], "with neither able to start, nothing stands in: the task waits")
+        self.assertEqual(getattr(self, "jev_asked", 0), 0)
+        self.assertTrue(any(line.startswith("Add a header (M30) waits until") for line in self.last_step["tell"]),
+                        self.last_step["tell"])
+
+    def test_one_of_the_pair_at_its_limit_leaves_every_task_to_the_other_on_its_subscription(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST[:1], usage={"claudeAgent": SPENT})
+        self.bind()
+        self.queue("Fix the login typo", "Add a footer", "Add a header")
+        calls = self.start()
+        self.assertEqual([c["arguments"]["target"] for c in calls], [{"providerInstanceId": "antigravity",
+                                                                      "model": "gemini-4-neon",
+                                                                      "options": {"thought_level": "xhigh"}}] * 3,
+                         "neither Opus's paid route nor a stand-in: Neon takes them all")
+        self.assertEqual(getattr(self, "jev_asked", 0), 0)
+        self.assertFalse([line for line in self.last_step["tell"] if "usage limit" in line], self.last_step["tell"])
 
     def test_the_users_pick_for_the_implementer_overrides_the_turns(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST)
@@ -405,8 +420,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-astra")
 
     def test_jev_advises_only_among_the_models_t3_can_run(self):
-        self.t3_caches(goose=None, usage={"claudeAgent": SPENT})  # Opus has no route with capacity.
-        self.bind()
+        self.t3_caches(goose=None, claude=CLAUDE_LIST[1:])  # T3 runs neither of the pair, so a stand-in implements.
+        self.bind(picks={"lead": "claude-sonnet-5-5"})  # Neither lead runs here.
         self.orchestrator("queue_set", plans=[{"plan": "M30", "owns": ["src/"], "tasks": [{"task": "Fix the login typo"}]}])
         self.orchestrator("next")
         self.assertIn("gpt-6.2-sol", self.jev_models)
@@ -508,18 +523,29 @@ class FlowTests(unittest.TestCase):
         self.assertEqual((fresh["arguments"]["target"]["providerInstanceId"], fresh["arguments"]["target"]["model"]),
                          ("antigravity", "claude-opus-5-5"))
 
-    def test_paid_routes_are_offered_only_while_no_subscription_route_has_capacity(self):
-        # Opus runs here through Claude alone, which is spent, and Neon only through goose; their goose routes are paid.
+    def test_an_implementer_on_the_pair_never_runs_on_a_paid_route_and_waits_instead(self):
+        # Opus runs here through Claude, which is spent, and Neon only through goose; their goose routes are paid.
         self.t3_caches(goose=GOOSE_LIST + PAID_LIST, usage={"claudeAgent": SPENT})
         self.bind()
         self.jev_answer = {"implementer": "gpt-6.2-sol"}
         self.queue("Fix the login typo")
-        (call,) = self.start()
-        self.assertEqual(set(self.jev_models), {"gpt-6.2-sol", "gpt-6.2-astra"},
-                         "no paid route while a subscription has capacity, so a stand-in runs instead of the pair")
-        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-sol")
+        self.assertEqual(self.start(), [], "neither a stand-in nor a paid route")
         everything = {"codex": SPENT, "claudeAgent": SPENT, "antigravity": SPENT}
         self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST, usage=everything)
+        self.assertEqual(self.start(), [], "with every subscription spent, the paid routes still do not count")
+        self.assertEqual(getattr(self, "jev_asked", 0), 0)
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["waiting"])
+        self.assertTrue(self.status()["tasks"][0]["held"])
+
+    def test_paid_routes_still_serve_a_stand_in_while_t3_runs_neither_of_the_pair(self):
+        # T3 lists neither Opus nor Neon on a subscription, only their paid goose routes: other users' setups work as before.
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, claude=CLAUDE_LIST[1:], codex=None)
+        self.jev_answer = {}
+        self.bind(picks={"reviewer": "claude-sonnet-5-5"})
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertEqual(call["arguments"]["target"]["model"], "claude-sonnet-5-5", "a subscription stand-in comes first")
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, claude=CLAUDE_LIST[1:], codex=None, usage={"claudeAgent": SPENT})
         self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a footer", "brief": "Add it."}])["ok"])
         (call,) = self.start()
         self.assertEqual(call["arguments"]["target"], {"providerInstanceId": "acpRegistry_goose", "model": "anthropic/claude-opus-5.5",
@@ -554,10 +580,10 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on qwen/qwen4-max at "
                                                   "xhigh (your choice)."])
 
-    def test_without_jevs_answer_the_best_scored_option_stands_in_for_opus(self):
+    def test_without_jevs_answer_the_best_scored_option_stands_in_for_the_users_opus(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"claudeAgent": SPENT, "antigravity": SPENT})
         self.jev_answer = {"implementer": "made-up/model"}  # An option Jev was not offered counts as no answer.
-        self.bind()
+        self.bind(picks={"implementer": "claude-opus-5-5"})  # The user's own pick keeps its stand-ins.
         self.queue("Fix the login typo")
         (call,) = self.start()
         self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-astra", "the best scored of the options")
@@ -576,10 +602,11 @@ class FlowTests(unittest.TestCase):
         self.assertFalse([line for line in self.last_step["tell"] if "usage limit" in line], self.last_step["tell"])
 
     def test_a_merged_task_adds_its_counts_to_the_record_jev_reads_next(self):
-        # Neither Opus nor Neon has a route with capacity, so Jev's stand-ins implement and read the record.
-        self.t3_caches(usage={"claudeAgent": SPENT})
+        # T3 runs neither Opus nor Neon, so Jev's stand-ins implement and read the record; Sonnet is spent, so the
+        # reviewer has no other family to move to.
+        self.t3_caches(claude=CLAUDE_LIST[1:], usage={"claudeAgent": SPENT})
         self.jev_answer["implementer"] = "gpt-6.2-sol"
-        call, devops, _ = self.to_devops()
+        call, devops, _ = self.to_devops(picks={"lead": "claude-sonnet-5-5"})  # Neither lead runs here.
         job = self.worker("take", *devops)
         self.worker("update", *devops)
         self.green(job["head"])
@@ -655,7 +682,8 @@ class FlowTests(unittest.TestCase):
                                                   "(a different family than the implementer's claude-opus-5-5)."])
 
     def test_with_no_reviewer_of_another_family_that_can_run_the_reviewer_runs_as_it_would_have(self):
-        self.t3_caches(usage={"claudeAgent": SPENT})  # No Antigravity, and every Claude model is at its limit.
+        # Opus implements through Antigravity, which lists no Neon, and every Claude model is at its limit.
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[1:], usage={"claudeAgent": SPENT})
         _, review, _ = self.to_review()
         self.assertEqual(review["arguments"]["target"]["model"], "gpt-6.2-astra")
         self.assertEqual(self.last_done["tell"],
@@ -767,9 +795,9 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(call["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
                                                        "options": {"thought_level": "xhigh"}})
 
-    def test_a_task_restarted_after_the_limit_reset_leaves_its_stand_in_for_the_default(self):
-        self.t3_caches(usage={"claudeAgent": SPENT})  # Neither Opus nor Neon can start.
-        self.bind()
+    def test_a_task_restarted_once_t3_runs_the_pair_leaves_its_stand_in_for_the_pair(self):
+        self.t3_caches(claude=CLAUDE_LIST[1:])  # T3 runs neither Opus nor Neon, so a stand-in implements.
+        self.bind(picks={"lead": "claude-sonnet-5-5"})  # Neither lead runs here.
         self.jev_answer["implementer"] = "gpt-6.2-sol"
         self.queue("Fix the login typo")
         (call,) = self.start()
@@ -780,8 +808,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([c["arguments"]["target"]["model"] for c in fresh], ["claude-opus-5-5"])
         self.assertEqual(self.jev_roles, ["implementer"], "no stand-in once the pair can start")
 
-    def test_an_implementer_stopped_by_its_models_quota_is_replaced_at_once_on_jevs_stand_in_with_capacity(self):
-        self.t3_caches()  # Opus runs here through Claude alone, and Neon not at all.
+    def test_an_implementer_stopped_by_its_models_quota_hands_its_task_at_once_to_the_other_of_the_pair(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])  # Opus runs here through Claude alone, Neon through Antigravity.
         self.bind()
         self.queue("Fix the login typo")
         (call,) = self.start()
@@ -791,11 +819,28 @@ class FlowTests(unittest.TestCase):
         (fresh,) = self.start()
         self.assertEqual(fresh["tool"], "delegate_task", "no follow-up: it would stop at the same quota")
         self.assertNotEqual(fresh["worker"], call["worker"])
-        self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-astra")
-        self.assertNotIn("claude-opus-5-5", self.jev_models, "Jev chooses among the models with capacity")
+        self.assertEqual(fresh["arguments"]["target"]["model"], "gemini-4-neon", "the other of the pair, not Jev's choice")
+        self.assertEqual(getattr(self, "jev_asked", 0), 0)
         self.assertTrue(any("Fix the login typo" in line and "claude-opus-5-5" in line for line in self.last_step["tell"]),
                         self.last_step["tell"])
         self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
+        self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on gemini-4-neon at "
+                                                  "xhigh (taking turns with claude-opus-5-5)."])
+
+    def test_an_implementer_stopped_by_its_quota_while_the_other_is_spent_waits_for_the_first_reset(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1], usage={"antigravity": SPENT})
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.end(call, "failed", CLAUDE_STOP)
+        self.assertEqual(self.start(), [], "neither of the pair has capacity, and nothing stands in")
+        self.assertTrue(any(line.startswith("Fix the login typo (M30) waits until") for line in self.last_step["tell"]),
+                        self.last_step["tell"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["waiting"])
+        self.reset_comes()
+        self.assertTrue(self.reset_wakes())
+        (fresh,) = self.start()
+        self.assertEqual(fresh["arguments"]["target"]["model"], "claude-opus-5-5", "Claude's 5-hour limit reset")
 
     def test_a_quota_notice_read_after_its_reset_puts_the_work_back_and_keeps_the_model_in(self):
         self.t3_caches()  # Opus runs here through Claude alone, and Neon not at all.
@@ -814,7 +859,7 @@ class FlowTests(unittest.TestCase):
                         self.last_step["tell"])
 
     def test_an_implementer_stopped_by_its_quota_mid_fix_tells_its_successor_why_the_pr_came_back(self):
-        self.t3_caches()  # Opus runs here through Claude alone, and Neon not at all.
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])  # Opus runs here through Claude alone, Neon through Antigravity.
         _, review, tree = self.to_review()
         self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
@@ -823,7 +868,7 @@ class FlowTests(unittest.TestCase):
         self.end(fix, "failed", CLAUDE_STOP)
         (fresh,) = self.start()
         brief = fresh["arguments"]["task"]
-        self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-astra")
+        self.assertEqual(fresh["arguments"]["target"]["model"], "gemini-4-neon", "the other of the pair, on the same PR")
         self.assertIn("PR #7 already holds this task's work", brief)
         self.assertIn("It came back because: The reviewer asked for changes on PR #7.", brief)
         self.assertIn("gh pr view 7 --comments", brief)
@@ -1762,80 +1807,238 @@ class FlowTests(unittest.TestCase):
             self.assertTrue(self.worker("pr", worker, token, "--pr", str(number), path=tree)["ok"])
             (review,) = self.start()
 
-    def rounds_ask(self, **kwargs):
-        """A task whose third review asked for changes. Returns (implementer call, worktree, ask)."""
-        call, review, tree = self.to_review(**kwargs)
-        self.rounds(call, review, tree, 3)  # The first two go back to the implementer as before.
-        step = self.orchestrator("next")
-        self.assertEqual(step["calls"], [], "the third round does not go back to its implementer")
-        self.assertIn("Fix the login typo (M30) stopped after 3 review rounds: each asked for changes.", step["tell"])
-        (ask,) = step["ask"]
-        self.assertEqual(ask["options"], ["carry on", "restart", "drop"])
-        self.assertIn("PR #7", ask["question"])
-        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["asking"])
-        return call, tree, ask
+    # The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting
+    # these tests, with the blocks marked so in flow.py, brings it back.
+    # def rounds_ask(self, **kwargs):
+    #     """A task whose third review asked for changes. Returns (implementer call, worktree, ask)."""
+    #     call, review, tree = self.to_review(**kwargs)
+    #     self.rounds(call, review, tree, 3)  # The first two go back to the implementer as before.
+    #     step = self.orchestrator("next")
+    #     self.assertEqual(step["calls"], [], "the third round does not go back to its implementer")
+    #     self.assertIn("Fix the login typo (M30) stopped after 3 review rounds: each asked for changes.", step["tell"])
+    #     (ask,) = step["ask"]
+    #     self.assertEqual(ask["options"], ["carry on", "restart", "drop"])
+    #     self.assertIn("PR #7", ask["question"])
+    #     self.assertEqual([t["state"] for t in self.status()["tasks"]], ["asking"])
+    #     return call, tree, ask
 
-    def test_after_three_review_rounds_carry_on_sends_it_back_and_the_count_starts_again(self):
-        call, tree, ask = self.rounds_ask()
-        self.assertFalse(self.orchestrator("answer", ask=ask["id"], answer="merge")["ok"])
-        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="carry on")["ok"])
-        (fix,) = self.start()
-        self.assertEqual((fix["tool"], fix["arguments"]["threadId"]), ("t3_thread_send", f"child-{worker_command(call)[0]}"))
-        self.assertIn("asked for changes", fix["arguments"]["message"])
-        worker, token, tree = self.implement(call, "export const name = 'again';\n", 7)
-        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+    # def test_after_three_review_rounds_carry_on_sends_it_back_and_the_count_starts_again(self):
+    #     call, tree, ask = self.rounds_ask()
+    #     self.assertFalse(self.orchestrator("answer", ask=ask["id"], answer="merge")["ok"])
+    #     self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="carry on")["ok"])
+    #     (fix,) = self.start()
+    #     self.assertEqual((fix["tool"], fix["arguments"]["threadId"]), ("t3_thread_send", f"child-{worker_command(call)[0]}"))
+    #     self.assertIn("asked for changes", fix["arguments"]["message"])
+    #     worker, token, tree = self.implement(call, "export const name = 'again';\n", 7)
+    #     self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+    #     (review,) = self.start()
+    #     self.rounds(call, review, tree, 2)
+    #     step = self.orchestrator("next")
+    #     self.assertEqual(step["ask"], [], "two more rounds after carry on go back without asking")
+    #     self.assertEqual([c["tool"] for c in step["calls"]], ["t3_thread_send"])
+    #     self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
+
+    # def test_after_three_review_rounds_restart_gives_the_pr_to_a_new_implementer_on_another_model(self):
+    #     call, tree, ask = self.rounds_ask()
+    #     self.assertEqual(call["arguments"]["target"]["model"], "claude-opus-5-5")
+    #     self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
+    #     cancel, fresh = self.start()  # The old implementer's run had not ended here, so it is cancelled.
+    #     self.assertEqual((cancel["tool"], cancel["worker"]), ("task_cancel", call["worker"]))
+    #     self.assertEqual(fresh["tool"], "delegate_task")
+    #     self.assertNotEqual(fresh["worker"], call["worker"])
+    #     self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-astra", "Jev's choice")
+    #     self.assertNotIn("claude-opus-5-5", self.jev_models, "Jev weighs only the other models")
+    #     self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on gpt-6.2-astra at "
+    #                                               "xhigh (Jev's choice)."])
+    #     brief = fresh["arguments"]["task"]
+    #     self.assertIn("PR #7 already holds this task's work", brief)
+    #     self.assertIn("It came back because: The reviewer asked for changes on PR #7 3 times", brief)
+    #     self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
+
+    # def test_after_three_review_rounds_restart_without_jevs_answer_runs_the_best_scored_other_model(self):
+    #     call, tree, ask = self.rounds_ask()
+    #     self.jev_answer = {"implementer": "claude-opus-5-5"}  # The model that held it is not an option, so no answer.
+    #     self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
+    #     _, fresh = self.start()
+    #     self.assertEqual(fresh["arguments"]["target"]["model"], "gemini-4-neon", "the best average of the other models")
+    #     self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on gemini-4-neon at "
+    #                                               "xhigh (the best-scored model that could start, as Jev gave no answer)."])
+
+    # def test_after_three_review_rounds_restart_keeps_the_implementer_model_the_user_picked(self):
+    #     self.t3_caches()
+    #     call, tree, ask = self.rounds_ask(picks={"implementer": "gpt-6.2-sol"})
+    #     self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
+    #     cancel, fresh = self.start()  # The old implementer's run had not ended here, so it is cancelled.
+    #     self.assertEqual((cancel["tool"], cancel["worker"]), ("task_cancel", call["worker"]))
+    #     self.assertNotEqual(fresh["worker"], call["worker"])
+    #     self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-sol")
+
+    # def test_three_review_rounds_ask_you_while_t3_runs_the_paid_models_too(self):
+    #     self.t3_caches(goose=GOOSE_LIST + PAID_LIST)
+    #     self.rounds_ask()  # No model takes the task over by itself: only your answer moves it on.
+
+    # def test_after_three_review_rounds_drop_ends_the_task(self):
+    #     _, _, ask = self.rounds_ask()
+    #     self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="drop")["ok"])
+    #     step = self.orchestrator("next")
+    #     self.assertEqual(step["calls"], [])
+    #     self.assertIn("Plan M30 done: 0 merged, 1 dropped.", step["tell"])
+
+    def pushed(self, call, content, number=7):
+        """The implementer this call started pushes its work and opens (or updates) the PR; its reviewer starts. Returns
+        (reviewer call, worktree)."""
+        worker, token, tree = self.implement(call, content, number)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", str(number), path=tree)["ok"])
         (review,) = self.start()
-        self.rounds(call, review, tree, 2)
-        step = self.orchestrator("next")
-        self.assertEqual(step["ask"], [], "two more rounds after carry on go back without asking")
-        self.assertEqual([c["tool"] for c in step["calls"]], ["t3_thread_send"])
-        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
+        return review, tree
 
-    def test_after_three_review_rounds_restart_gives_the_pr_to_a_new_implementer_on_another_model(self):
-        call, tree, ask = self.rounds_ask()
-        self.assertEqual(call["arguments"]["target"]["model"], "claude-opus-5-5")
-        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
+    def taken_over(self, caches, first, other):
+        """A task on `first` that came back from review 3 times while `other` of the pair had capacity. Returns the new
+        implementer's call."""
+        call, review, tree = self.to_review()
+        self.assertEqual(call["arguments"]["target"]["model"], first)
+        self.t3_caches(**caches)
+        self.rounds(call, review, tree, 3)
         cancel, fresh = self.start()  # The old implementer's run had not ended here, so it is cancelled.
         self.assertEqual((cancel["tool"], cancel["worker"]), ("task_cancel", call["worker"]))
         self.assertEqual(fresh["tool"], "delegate_task")
-        self.assertNotEqual(fresh["worker"], call["worker"])
-        self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-astra", "Jev's choice")
-        self.assertNotIn("claude-opus-5-5", self.jev_models, "Jev weighs only the other models")
-        self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on gpt-6.2-astra at "
-                                                  "xhigh (Jev's choice)."])
+        self.assertEqual(fresh["arguments"]["target"]["model"], other)
+        self.assertEqual(self.last_step["ask"], [], "nobody is asked")
+        self.assertIn(f"Fix the login typo (M30) came back from review 3 times, so {other} took PR #7 over from {first}.",
+                      self.last_step["tell"])
+        self.assertEqual(self.last_done["tell"], [f"Implementer for Fix the login typo (M30) started on {other} at xhigh "
+                                                  "(taking it over after 3 review rounds)."])
         brief = fresh["arguments"]["task"]
         self.assertIn("PR #7 already holds this task's work", brief)
-        self.assertIn("It came back because: The reviewer asked for changes on PR #7 3 times", brief)
+        self.assertIn("It came back because: The reviewer asked for changes on PR #7 3 times, and the workflow gave the "
+                      "task to a new implementer.", brief)
+        self.assertIn("gh pr view 7 --comments", brief)
+        self.assertEqual(getattr(self, "jev_asked", 0), 0, "the other of the pair, by rule")
         self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
+        return fresh
 
-    def test_after_three_review_rounds_restart_without_jevs_answer_runs_the_best_scored_other_model(self):
-        call, tree, ask = self.rounds_ask()
-        self.jev_answer = {"implementer": "claude-opus-5-5"}  # The model that held it is not an option, so no answer.
-        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
-        _, fresh = self.start()
-        self.assertEqual(fresh["arguments"]["target"]["model"], "gemini-4-neon", "the best average of the other models")
-        self.assertEqual(self.last_done["tell"], ["Implementer for Fix the login typo (M30) started on gemini-4-neon at "
-                                                  "xhigh (the best-scored model that could start, as Jev gave no answer)."])
+    def test_after_three_review_rounds_neon_takes_opus_task_over_on_the_same_pr(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "claude-opus-5-5", "gemini-4-neon")
 
-    def test_after_three_review_rounds_restart_keeps_the_implementer_model_the_user_picked(self):
-        self.t3_caches()
-        call, tree, ask = self.rounds_ask(picks={"implementer": "gpt-6.2-sol"})
-        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="restart")["ok"])
-        cancel, fresh = self.start()  # The old implementer's run had not ended here, so it is cancelled.
-        self.assertEqual((cancel["tool"], cancel["worker"]), ("task_cancel", call["worker"]))
+    def test_after_three_review_rounds_opus_takes_neons_task_over_on_the_same_pr(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1], usage={"claudeAgent": SPENT})  # Neon starts the task.
+        self.taken_over({"antigravity": ANTIGRAVITY_LIST[:1]}, "gemini-4-neon", "claude-opus-5-5")
+
+    def test_three_more_returns_after_the_takeover_block_the_task_and_your_restart_starts_it_afresh(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        fresh = self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "claude-opus-5-5", "gemini-4-neon")
+        review, tree = self.pushed(fresh, "export const name = 'taken over';\n")
+        self.rounds(fresh, review, tree, 3)
+        self.assertEqual(self.start(), [], "its run reported, so it is left to end; no third implementer starts")
+        self.assertEqual(self.last_step["ask"], [])
+        self.assertIn("Fix the login typo (M30) is blocked: it came back from review 3 more times after the takeover. Say "
+                      "restart to give it a new implementer, or drop it.", self.last_step["tell"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["blocked"])
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", authorization="Restart it.")["ok"])
+        (again,) = self.start()
+        self.assertEqual((again["tool"], again["arguments"]["target"]["model"]), ("delegate_task", "claude-opus-5-5"))
+        self.assertIn("It came back because: The reviewer asked for changes on PR #7 3 times, and the user gave the task "
+                      "to a new implementer.", again["arguments"]["task"])
+        review, tree = self.pushed(again, "export const name = 'restarted';\n")
+        self.rounds(again, review, tree, 3)
+        _, taken = self.start()
+        self.assertEqual(taken["arguments"]["target"]["model"], "gemini-4-neon", "the count and the takeover started afresh")
+        self.assertIn("Fix the login typo (M30) came back from review 3 times, so gemini-4-neon took PR #7 over from "
+                      "claude-opus-5-5.", self.last_step["tell"])
+
+    def test_while_the_other_is_at_its_limit_the_implementer_carries_on_and_the_takeover_comes_after_the_reset(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])
+        call, review, tree = self.to_review()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1], usage={"antigravity": SPENT})
+        self.rounds(call, review, tree, 3)
+        (fix,) = self.start()
+        self.assertEqual((fix["tool"], fix["arguments"]["threadId"]), ("t3_thread_send", f"child-{call['worker']}"))
+        self.assertIn("asked for changes", fix["arguments"]["message"])
+        self.assertEqual(self.last_step["ask"], [])
+        self.assertIn("Fix the login typo (M30) came back from review 3 times, but gemini-4-neon is at its usage limit: "
+                      "claude-opus-5-5 carries on, and gemini-4-neon takes PR #7 over at its next return after that limit "
+                      "resets.", self.last_step["tell"])
+        review, tree = self.pushed(call, "export const name = 'round 3';\n")
+        self.rounds(call, review, tree, 1)
+        (fix,) = self.start()
+        self.assertEqual(fix["tool"], "t3_thread_send", "still at its limit: it carries on again")
+        self.assertFalse([line for line in self.last_step["tell"] if "came back from review" in line], "told once")
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])  # Neon's limit reset during the fix: nobody is cancelled for it.
+        review, tree = self.pushed(call, "export const name = 'round 4';\n")
+        self.rounds(call, review, tree, 1)
+        cancel, fresh = self.start()
+        self.assertEqual((cancel["tool"], fresh["arguments"]["target"]["model"]), ("task_cancel", "gemini-4-neon"))
+        self.assertIn("Fix the login typo (M30) came back from review 3 times, so gemini-4-neon took PR #7 over from "
+                      "claude-opus-5-5.", self.last_step["tell"])
+
+    def test_a_task_approved_before_the_other_comes_back_from_its_limit_is_never_taken_over(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])
+        call, review, tree = self.to_review()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1], usage={"antigravity": SPENT})
+        self.rounds(call, review, tree, 3)
+        self.start()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])
+        review, tree = self.pushed(call, "export const name = 'round 3';\n")
+        self.approve(review, tree)
+        (devops,) = self.start()
+        self.assertEqual(devops["arguments"]["role"], "general")
+        self.assertFalse([line for line in self.last_step["tell"] if "took PR #7 over" in line])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["confirmed"])
+
+    def blocked_at_once(self, why, **binding):
+        """A task that came back from review 3 times and is blocked at once, told why. Returns its implementer's call."""
+        call, review, tree = self.to_review(**binding)
+        self.rounds(call, review, tree, 3)
+        self.assertEqual(self.start(), [], "its implementer's run reported, so it is left to end")
+        self.assertEqual(self.last_step["ask"], [])
+        self.assertIn(f"Fix the login typo (M30) is blocked: it came back from review 3 times, and {why}. Say restart to "
+                      f"give it a new implementer, or drop it.", self.last_step["tell"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["blocked"])
+        return call
+
+    def test_a_task_on_the_users_own_implementer_model_is_blocked_at_once_after_three_returns(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        call = self.blocked_at_once("its implementer runs on your own model, so no other takes it over",
+                                    picks={"implementer": "gpt-6.2-sol"})
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", authorization="Restart it.")["ok"])
+        (fresh,) = self.start()
         self.assertNotEqual(fresh["worker"], call["worker"])
-        self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-sol")
+        self.assertEqual(fresh["arguments"]["target"]["model"], "gpt-6.2-sol", "the user's pick stays")
 
-    def test_three_review_rounds_ask_you_while_t3_runs_the_paid_models_too(self):
-        self.t3_caches(goose=GOOSE_LIST + PAID_LIST)
-        self.rounds_ask()  # No model takes the task over by itself: only your answer moves it on.
+    def test_a_task_is_blocked_at_once_when_t3_does_not_run_the_other_of_the_pair(self):
+        self.t3_caches()  # Opus runs here, Neon not at all.
+        self.blocked_at_once("T3 does not run gemini-4-neon to take it over")
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix the login typo")["ok"])
+        self.assertIn("Plan M30 done: 0 merged, 1 dropped.", self.orchestrator("next")["tell"])
 
-    def test_after_three_review_rounds_drop_ends_the_task(self):
-        _, _, ask = self.rounds_ask()
-        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="drop")["ok"])
-        step = self.orchestrator("next")
-        self.assertEqual(step["calls"], [])
-        self.assertIn("Plan M30 done: 0 merged, 1 dropped.", step["tell"])
+    def test_a_pipeline_fix_that_comes_back_three_times_is_blocked_at_once_and_its_devops_worker_stays(self):
+        self.t3_caches()
+        _, devops, _ = self.to_devops(picks={"reviewer": "claude-opus-5-5"})
+        job = self.worker("take", *devops)
+        self.hub.checks_on[job["head"]] = {"acceptance": "failure"}
+        self.assertTrue(self.worker("failed", *devops, "--cause", "pipeline", "--detail", "The runner image lost Node")["ok"])
+        git(self.workspace, "fetch", "origin")
+        fix_tree = Path(self.tmp.name) / "wt-devops"
+        git(self.workspace, "worktree", "add", "-b", "t3/devops", str(fix_tree), "origin/main")
+        (fix_tree / ".github").mkdir()
+        (fix_tree / ".github" / "ci.yml").write_text("node: 24\n")
+        git(fix_tree, "add", ".")
+        git(fix_tree, "commit", "-m", "Pin Node")
+        git(fix_tree, "push", "-u", "origin", "HEAD")
+        self.hub.open(9, "t3/devops", [".github/ci.yml"], body="Pins Node.")
+        self.assertTrue(self.worker("pipeline", *devops, "--pr", "9", path=fix_tree)["ok"])
+        (review,) = self.start()
+        # Its first two reviews asked for changes already.
+        self.edited_state(lambda state: [t.update(rounds=2) for t in state["tasks"].values() if t.get("kind") == "pipeline"])
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+                                    "--sha", git(fix_tree, "rev-parse", "HEAD"))["ok"])
+        self.assertEqual(self.start(), [], "no takeover, and its DevOps worker is not cancelled")
+        self.assertEqual(self.last_step["ask"], [])
+        self.assertIn("Fix the pipeline (PR #9) (M30) is blocked: it came back from review 3 times, and a pipeline fix is "
+                      "not taken over. Say restart to give it a new implementer, or drop it.", self.last_step["tell"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["pipeline_wait", "blocked"])
+        self.assertIn(devops[0], self.status()["working"])
 
     def test_a_stuck_implementer_gets_your_answer_as_a_follow_up(self):
         self.bind()
@@ -2633,7 +2836,7 @@ class FlowTests(unittest.TestCase):
         self.assertIn("#9 Add a footer", again["arguments"]["task"])
         self.assertNotIn("#7", again["arguments"]["task"], "only the work no docs task covered")
 
-    def test_a_docs_task_that_comes_back_three_times_asks_you(self):
+    def test_a_docs_task_that_comes_back_three_times_is_blocked_at_once(self):
         self.t3_caches(goose=GOOSE_LIST + PAID_LIST)
         (docs,) = self.to_docs()
         self.assertEqual(docs["arguments"]["target"]["model"], "moonshotai/kimi-k3.1-pro")
@@ -2651,9 +2854,44 @@ class FlowTests(unittest.TestCase):
                 git(tree, "commit", "-am", f"round {round_}")
                 git(tree, "push")
         step = self.orchestrator("next")
-        self.assertEqual(step["calls"], [], "the third round does not go back to the docs worker")
-        (ask,) = step["ask"]
-        self.assertEqual(ask["options"], ["carry on", "restart", "drop"])
+        self.assertEqual(step["calls"], [], "the third round does not go back to the docs worker, nor to another")
+        self.assertEqual(step["ask"], [])
+        self.assertIn("Update the docs of M30 (M30) is blocked: it came back from review 3 times, and a docs task is not "
+                      "taken over. Say restart to give it a new docs worker, or drop it.", step["tell"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["merged", "blocked"])
+        self.assertTrue(self.orchestrator("restart", task="Update the docs of M30", authorization="Restart it.")["ok"])
+        (fresh,) = self.start()
+        self.assertEqual((fresh["tool"], fresh["arguments"]["target"]["model"]), ("delegate_task", "moonshotai/kimi-k3.1-pro"))
+        self.assertIn("It came back because: The reviewer asked for changes on PR #8 3 times, and the user gave the task "
+                      "to a new docs worker.", fresh["arguments"]["task"])
+
+    def test_a_task_an_earlier_version_left_waiting_on_its_rounds_question_is_taken_over_on_the_next_next(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        call, review, tree = self.to_review()
+        self.rounds(call, review, tree, 2)
+        (fix,) = self.start()
+        review, tree = self.pushed(call, "export const name = 'round 2';\n")
+
+        def asked(engine, config, state, task):  # As 1.2.0 asked the user after the review rounds.
+            state["asks"]["a90"] = {"id": "a90", "task": task["id"], "kind": "rounds", "options": ["carry on", "restart", "drop"],
+                                    "question": "The reviewer asked for changes on PR #7 (Fix the login typo) 3 times. ..."}
+            engine.move(task, "asking", "3 review rounds asked for changes")
+        with patch.object(flow.Flow, "rounds_over", asked):
+            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+                                        "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a footer", "brief": "Add it."}])["ok"])
+        self.assertTrue(self.orchestrator("queue_edit", drop="Add a footer")["ok"])
+        footer = next(t["id"] for t in self.status()["tasks"] if t["task"] == "Add a footer")
+        self.edited_state(lambda state: state["asks"].update(a91={  # A question whose task was dropped meanwhile.
+            "id": "a91", "task": footer, "kind": "rounds", "options": ["carry on", "restart", "drop"], "question": "..."}))
+        self.assertEqual([a["id"] for a in self.status()["openAsks"]], ["a90", "a91"])
+        cancel, fresh = self.start()
+        self.assertEqual((cancel["tool"], fresh["arguments"]["target"]["model"]), ("task_cancel", "gemini-4-neon"))
+        self.assertEqual(self.last_step["ask"], [], "neither question is asked again")
+        self.assertIn("Fix the login typo (M30) came back from review 3 times, so gemini-4-neon took PR #7 over from "
+                      "claude-opus-5-5.", self.last_step["tell"])
+        self.assertEqual(self.status()["openAsks"], [])
+        self.assertFalse(self.orchestrator("answer", ask="a90", answer="carry on")["ok"], "it is closed")
 
     def test_a_plan_whose_only_merged_work_is_a_pipeline_fix_gets_no_docs_task(self):
         self.bind(docs=True)

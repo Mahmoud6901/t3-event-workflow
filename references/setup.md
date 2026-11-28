@@ -57,6 +57,9 @@ step 1:
   capacity (T3 shows it spent, or a run stopped at its quota), Jev starts that role's new workers on an
   approved model with capacity, over the user's choice too, until the limit resets. It reads the ability
   cards, the record and the task's size. Without its answer, the best-scored one starts.
+- The pair alone implements, on their subscriptions: one at its limit leaves every task to the other,
+  and with both at theirs the task waits for the first reset. Nothing stands in and nothing is paid,
+  unless T3 runs neither of them at all.
 
 Add the choices to `init`, leaving out what the user skipped:
 `"picks":{"reviewer":{"model":"<model>","effort":"max"},"implementer":{"effort":"xhigh"}}`.

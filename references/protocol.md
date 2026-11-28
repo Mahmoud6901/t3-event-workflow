@@ -50,8 +50,6 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   - A spec takes `approve` (its plan joins the queue), `drop`, or the user's words, sent to its lead.
   - A PR outside its task's paths or under a guarded path takes `merge`, `back` (to its implementer)
     or `drop`.
-  - After 3 review rounds: `carry on`, `restart` (a new implementer, on another model unless the
-    implementer's model is picked) or `drop`.
   - A stuck implementer's question takes the user's own words, sent to it.
 - **restart** gives a task a new worker in the role of the one that holds it; with `spec` (a plan), a new lead.
 - **control**: `activate`, `pause`, `resume` or `stop`. All but `pause` need the user's own words.
@@ -81,12 +79,12 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 | `review_needed` | A PR commit waits for review | `next` starts a reviewer |
 | `reviewing` | A reviewer reads it | `worker review` |
 | `approved` | `t3/review` is on the reviewed commit | `next` applies the rule below |
-| `asking` | The PR changes files outside its paths or under a guarded path, or 3 review rounds asked for changes | Your `answer` |
+| `asking` | The PR changes files outside its paths or under a guarded path | Your `answer` |
 | `ci_failed` | CI failed on the approved commit | DevOps triages it |
 | `confirmed` | Ready to merge | `worker take` |
 | `merging` | DevOps holds it (or `next`, without DevOps) | `worker merge`, `worker failed`, `worker update` |
 | `pipeline_wait` | Waits for DevOps's pipeline fix to merge | That fix's merge |
-| `blocked` | A question for the user, or its worker ended twice without reporting or went quiet twice | `answer`, `restart`, or a drop |
+| `blocked` | A question for the user, its worker ended twice without reporting or went quiet twice, or review rounds ran out | `answer`, `restart`, or a drop |
 | `merged`, `dropped`, `unchanged` | Finished | |
 
 **The confirmation rule**, which `next` applies to each approved task:
@@ -97,12 +95,14 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 - Otherwise the task is `confirmed`.
 
 A review asking for changes, a conflict, a failed CI check in the task's code, or your `back` sends
-the task back to its implementer, with a follow-up naming the fix. A task's third review asking for
-changes, counted from your last answer, asks you instead.
+the task back to its implementer, with a follow-up naming the fix. The third gives it once to the other
+of the implementer pair, same PR (once its limit resets). 3 more block it; so do the first 3
+for a docs task, a pipeline fix, your own implementer model, or no other T3 runs. `restart` starts it
+afresh.
 
 **A worker that ends without its closing command** gets one follow-up asking it to finish. If it ends
 that way again, its task is `blocked`, and `tell` says so. One stopped at its quota is replaced at
-once on a model with capacity, or its task waits for the reset.
+once on a model with capacity, or waits for the reset.
 
 **A worker quiet for `quietMinutes`** is replaced once while the binding is active. If the new one goes
 quiet before that work reports, the task is `blocked`.
@@ -137,7 +137,7 @@ A refused command changes nothing. Its error says what to do.
 
 `init` creates a binding, paused; [setup](setup.md#3-bind-it) lists its fields.
 
-Jev picks stand-ins at a limit (no effort). No answer: the best-scored with capacity.
+Jev picks stand-ins at a limit (no effort), not for the implementer pair. No answer: the best-scored.
 
 **Problems:** `status` lists any background part (watcher scan, its sends, hooks, Jev, GitHub, a
 checkout, the record) that failed three times in a row, until it next succeeds.

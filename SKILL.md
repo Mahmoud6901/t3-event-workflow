@@ -23,11 +23,14 @@ best-scored approved reviewer of another family that can run, over the user's ch
 Only a model with an ability card (`assets/cards.json`) is approved. A model may have several routes
 (Opus: Claude, Antigravity, then goose); a worker starts on the first with capacity, at the nearest
 effort it offers. Paid goose routes are offered only while no subscription route has capacity, except
-for a default that runs only on goose (the docs worker's Kimi K3.1 Pro). When one of the implementer
-pair cannot start, the other takes its turn. While a model has no route with capacity (T3 shows it spent, or a run stopped at its quota), Jev starts
+for a default that runs only on goose (the docs worker's Kimi K3.1 Pro). While a model has no route with capacity (T3 shows it spent, or a run stopped at its quota), Jev starts
 that role's new workers on an approved model with capacity, over the user's choice too, until the limit
 resets. Without Jev's answer, the best-scored one does. A worker stopped at its quota is replaced at
 once; with no model left with capacity, its task waits for the reset and then starts by itself.
+
+The implementer pair alone implements, on their subscriptions: when one cannot start, the other takes
+every task, and with both at their limits a task waits for the first reset. Nothing stands in for them
+and nothing is paid, unless T3 runs neither of them at all.
 
 A task merges only when all of these hold:
 - the reviewer approved the PR's exact head commit (the `t3/review` status)
@@ -36,8 +39,11 @@ A task merges only when all of these hold:
 - GitHub's protection on the main branch passes: the required checks and `t3/review` are green on an
   up-to-date branch
 
-A task whose reviewer asked for changes 3 times waits for the user: it carries on with its implementer,
-restarts with a new one, or is dropped.
+A task whose reviewer asked for changes 3 times goes once, by itself, to the other of the implementer
+pair on the same PR (Opus to Neon, Neon to Opus); while that one is at its limit, the implementer
+carries on until a return after the reset. 3 more returns block the task for the user, who restarts or
+drops it. A docs task, a pipeline fix, an implementer on the user's own model, or one T3 cannot hand to
+the other is blocked after its first 3.
 
 [harness.py](scripts/harness.py) owns every transition, and the binding lives in `state/`. Finished
 workers wake the orchestrator. One background process runs: the watcher, which notices workers that

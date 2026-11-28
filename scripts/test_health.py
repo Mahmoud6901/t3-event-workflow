@@ -113,6 +113,9 @@ class PartsReportTests(unittest.TestCase):
         spent = patch.object(flow, "t3_limits", return_value={"claudeAgent": {""}, "antigravity": {""}})
         spent.start()  # Opus has no route with capacity, so each implementer asks Jev for a stand-in.
         self.addCleanup(spent.stop)
+        neither = patch.object(flow, "pair_runs", return_value=[])  # T3 runs neither of the pair, so stand-ins serve.
+        neither.start()
+        self.addCleanup(neither.stop)
 
         self.op(down, "init", workspace=str(self.state / "app"), repo="owner/app", requiredChecks=["acceptance"], noChecksReason="Test")
         self.op(down, "control", action="activate", authorization="Go.")

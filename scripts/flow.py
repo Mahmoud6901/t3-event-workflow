@@ -66,7 +66,9 @@ DEFAULTS = {"implementer": "claude-opus-5-5", "implementerEffort": "xhigh",
             "reviewer": "gpt-6.2-astra", "reviewerEffort": "xhigh", "devops": "claude-sonnet-5-5", "devopsEffort": "high",
             "lead": "claude-fable-5-2", "leadEffort": "high", "docs": "moonshotai/kimi-k3.1-pro", "docsEffort": "high"}
 # The implementers that share the tasks while the user has no model of their own for the role: each new one runs on
-# the one holding fewer unfinished tasks. The first is the implementer's default in the binding.
+# the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
+# every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
+# them at all do other models stand in. The first is the implementer's default in the binding.
 PAIR = ("claude-opus-5-5", "gemini-4-neon")
 SHIPPED = {"reviewer": "claude-opus-5-5", "docs": "gemini-4-neon"}  # Defaults an earlier version shipped, which a binding it made still stores.
 QUIET_MINUTES = 30
@@ -77,8 +79,12 @@ APPROVALS = {"command": "a command", "file-change": "a file change", "file-read"
              "permission": "a permission"}
 T3_STATE = places.T3_HOME / "userdata" / "statev2.sqlite"  # T3's own database, read only.
 NUDGES = 1  # Follow-ups asking a worker that ended without its closing command to finish; then the task is blocked.
-REVIEW_ROUNDS = 3  # Reviews asking for changes before the user decides how the task goes on.
-ROUND_OPTIONS = ["carry on", "restart", "drop"]
+# Reviews asking for changes before the other of the pair takes an implementer's task over, once; as many more after
+# that, or where no takeover can be, block the task for the user.
+REVIEW_ROUNDS = 3
+# The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting this,
+# the blocks marked so below and their tests brings it back.
+# ROUND_OPTIONS = ["carry on", "restart", "drop"]
 OPEN = ("waiting", "ready", "implementing", "review_needed", "reviewing", "approved", "asking", "confirmed",
         "merging", "ci_failed", "pipeline_wait", "blocked")
 FINISHED = ("merged", "dropped", "unchanged")  # A docs task whose worker found nothing to update ends unchanged.
@@ -308,10 +314,18 @@ def runs(lists, model, provider):
 
 
 def t3_limits():
-    """The usage limits T3 shows as spent: {provider: the model families covered, "" standing for every model}. A window
-    counts while it is full and its reset is still ahead. T3 names a family's own window after the general one
-    (seven_day_fable beside seven_day), and that one covers only the models named so."""
+    """The usage limits T3 shows as spent: {provider: the model families covered, "" standing for every model}."""
     spent = {}
+    for provider, covered, _ in t3_windows():
+        spent.setdefault(provider, set()).add(covered)
+    return spent
+
+
+def t3_windows():
+    """The usage windows T3 shows as spent: (provider, the model family covered or "" for every model, when it resets as
+    T3 wrote it). A window counts while it is full and its reset is still ahead. T3 names a family's own window after
+    the general one (seven_day_fable beside seven_day), and that one covers only the models named so."""
+    found = []
     for provider in PROVIDERS:
         try:
             cache = json.loads((Path(T3_CACHES) / f"{provider}.json").read_text(encoding="utf-8"))
@@ -325,8 +339,8 @@ def t3_limits():
             if isinstance(used, bool) or not isinstance(used, (int, float)) or used < 100 or passed(window.get("resetsAt")):
                 continue
             base, _, family = str(window.get("id") or "").rpartition("_")
-            spent.setdefault(provider, set()).add(family if base in ids else "")
-    return spent
+            found.append((provider, family if base in ids else "", window.get("resetsAt")))
+    return found
 
 
 def instant(moment):
@@ -429,7 +443,10 @@ def limits_now(state):
 def out_until(config, state, role, spent, lists):
     """When no model a new worker in the role could run on has capacity, and a quota a run stopped at is what keeps
     them out: the earliest of those resets, which its work waits for. None while one has capacity, or when only T3's
-    limits keep them out (that worker starts as before)."""
+    limits keep them out (that worker starts as before). An implementer on the pair waits while neither of them has
+    capacity, whichever limits keep them out (pair_until)."""
+    if paired(config, state, role, lists):
+        return None if pair_options(config, lists, spent) else pair_until(config, state, lists)
     model, provider = usual(config, state, role)
     able = {(r["model"], r["provider"]) for m, item in config["models"].items() if role in item.get("roles", [])
             for r in routes(item, m) if runs(lists, r["model"], r["provider"]) is not False}
@@ -470,6 +487,50 @@ def turn(state, found):
             held[worker["model"]] += 1
     able = [m for m in PAIR if m in found] or list(PAIR)
     return min(able, key=lambda m: (held[m], m == last, PAIR.index(m)))
+
+
+def pair_runs(config, lists):
+    """The ones of the pair T3 runs on a subscription route (both while T3's lists are not here to check)."""
+    return [m for m in PAIR if any(not r["paid"] and runs(lists, r["model"], r["provider"]) is not False
+                                   for r in routes(config["models"].get(m) or {}, m))]
+
+
+def paired(config, state, role, lists):
+    """Whether a new worker in the role runs on the pair alone: an implementer the user left open, while T3 runs one of
+    the pair. While T3 runs neither, the role's stand-ins serve it as they serve every other role."""
+    return in_turns(state, role) and bool(pair_runs(config, lists))
+
+
+def pair_options(config, lists, spent):
+    """What a new implementer on the pair may start on now: {model: its first subscription route T3 runs that has
+    capacity}. A paid route never counts: nothing is paid for an implementer on the pair."""
+    found = {}
+    for m in PAIR:
+        free = [r for r in routes(config["models"].get(m) or {}, m) if not r["paid"]
+                and runs(lists, r["model"], r["provider"]) is not False and not at_limit(spent or {}, r["model"], r["provider"])]
+        if free:
+            found[m] = free[0]
+    return found
+
+
+def pair_until(config, state, lists):
+    """When the first of the pair comes back from its usage limits: of the pair's subscription routes T3 runs, the one
+    whose limits (a quota a run stopped at, a window T3 shows full) all reset first. A limit that names no reset counts
+    as one at the next half hour, so the wait is told once and looked at again then. None when no limit is known."""
+    at = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    soon = at + timedelta(minutes=30 - at.minute % 30)
+    limits = [(provider, covered, instant(until) if until else None) for provider, covered, until in t3_windows()]
+    limits += [(limit["provider"], limit.get("model", key), instant(limit["until"]))
+               for key, limit in (state.get("limits") or {}).items() if not passed(limit["until"])]
+    ends = []
+    for m in PAIR:
+        for r in routes(config["models"].get(m) or {}, m):
+            if r["paid"] or runs(lists, r["model"], r["provider"]) is False:
+                continue
+            keep = [until or soon for provider, covered, until in limits if provider == r["provider"] and covered in r["model"]]
+            if keep:
+                ends.append(max(keep))
+    return min(ends).isoformat(timespec="seconds") if ends else None
 
 
 def described(task):
@@ -579,8 +640,8 @@ def update_fix(config, outcome, number):
 
 def role_model(config, state, role):
     """What a new worker in this role starts on: the user's model and effort where set, else the defaults. Jev stands in
-    for a model that is at its usage limit. Jev sets no effort. An implementer the user left open runs on the pair in
-    turns, so it shows both ("models")."""
+    for a model that is at its usage limit, except for the pair. Jev sets no effort. An implementer the user left open
+    runs on the pair in turns, so it shows both ("models")."""
     pick = (state.get("picks") or {}).get(role) or {}
     model = {"models": list(PAIR)} if in_turns(state, role) else {"model": pick.get("model") or config["defaults"][role]}
     return {**model,
@@ -1246,6 +1307,7 @@ class Flow:
                     act = self.quiet_act(state, worker, task)
                     if act:
                         self.quiet_over(state, worker, task, act)
+            self.rounds_asked(config, state)
             if state["control"] == "active":
                 for task in state["tasks"].values():
                     label = f"{task['task']} ({task['plan']})"
@@ -1270,7 +1332,7 @@ class Flow:
             summary = self.stop_summary(state)
             calls = list(state["calls"].values())
             told, state["tell"] = state["tell"] + ([summary] if summary else []), []
-            asks = [a for a in state["asks"].values() if not a.get("asked")]
+            asks = [a for a in state["asks"].values() if not a.get("asked") and not a.get("answered")]
             for ask in asks:
                 ask["asked"] = True
             return {"calls": calls, "tell": told, "ask": asks}
@@ -1367,16 +1429,20 @@ class Flow:
         # With a limit spent the new worker may need a stand-in; a stand-in, or a choice an earlier version made while a
         # limit narrowed it, is advised afresh.
         stale = kept.get("limit") or kept.get("narrowed")
+        lists = t3_lists()[0]
         if (spent or stale) and role_of(task) in (*AUTHORS, "reviewer"):
-            advice = self.advise(config, state, role_of(task), described(task), t3_lists()[0], spent)
+            advice = self.advise(config, state, role_of(task), described(task), lists, spent)
         kept = {} if stale else kept
+        # Neither of the pair has capacity: the new implementer waits for the first reset, as a new task does.
+        out = role_of(task) == "implementer" and paired(config, state, "implementer", lists) \
+            and not pair_options(config, lists, spent)
 
         def change(config, state):
             task = state["tasks"][self.task_id(state, name)]
             role = role_of(task)
             require(role, f"{task['id']} is {task['state']}; no worker of it can be restarted")
             old = state["workers"].get(task.get("blockedWorker") or task.get("implementer" if role in AUTHORS else role))
-            if old:
+            if old and (role not in AUTHORS or old["role"] in AUTHORS):  # A pipeline fix's DevOps worker stays.
                 self.retire(state, old, "restarted on the user's word")
             uncount(task, role)  # The user's restart starts the count of quiet replacements again.
             for key in ("blockedFrom", "blockedWorker", "fix"):
@@ -1384,7 +1450,15 @@ class Flow:
             for ask in state["asks"].values():
                 if ask["task"] == task["id"] and not ask.get("answered"):
                     ask["answered"] = "restarted"
-            if role in AUTHORS:
+            if role in AUTHORS and task.get("rounds", 0) >= REVIEW_ROUNDS:
+                task["returned"] = (f"The reviewer asked for changes on PR #{task['pr']} {REVIEW_ROUNDS} times, and the user "
+                                    f"gave the task to a new {NAMES.get(role, role)}.")
+            if role in AUTHORS:  # The task starts afresh: its review rounds and its takeover are behind it.
+                for key in ("rounds", "takenOver", "takeoverDue"):
+                    task.pop(key, None)
+            if role in AUTHORS and out:
+                self.move(task, "waiting", "restarted on the user's word, while neither of the pair has capacity")
+            elif role in AUTHORS:
                 self.start_implementer(config, state, task, advice or kept)
             elif role == "reviewer":
                 self.start_reviewer(config, state, task, advice)
@@ -1501,14 +1575,16 @@ class Flow:
             self.move(task, "ci_failed" if task.get("job") == "triage" else "confirmed", why)
 
     def answer(self, project, req):
-        """Your answer to a question from `ask`: merge, back or drop for a PR outside its paths; carry on, restart or
-        drop for a task after its review rounds; any words for a stuck implementer, which get sent to it."""
+        """Your answer to a question from `ask`: merge, back or drop for a PR outside its paths; any words for a stuck
+        implementer, which get sent to it."""
         ask_id, reply = text(req.get("ask"), "ask"), text(req.get("answer"), "answer")
-        config, state = self.load(project)
-        asked = state["asks"].get(ask_id) or {}
-        advice = {}
-        if asked.get("kind") == "rounds" and reply == "restart" and not asked.get("answered"):
-            advice = self.other_model(config, state, state["tasks"][asked["task"]])
+        # The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting
+        # this block, the ones marked so below and their tests brings it back.
+        # config, state = self.load(project)
+        # asked = state["asks"].get(ask_id) or {}
+        # advice = {}
+        # if asked.get("kind") == "rounds" and reply == "restart" and not asked.get("answered"):
+        #     advice = self.other_model(config, state, state["tasks"][asked["task"]])
 
         def change(config, state):
             ask = state["asks"].get(ask_id)
@@ -1516,19 +1592,21 @@ class Flow:
             if ask["kind"] == "spec":
                 return self.answer_spec(state, ask, reply)
             task = state["tasks"][ask["task"]]
-            if ask["kind"] in {"outside", "rounds"}:
+            if ask["kind"] in {"outside"}:  # With the question after the review rounds back: {"outside", "rounds"}.
                 require(reply in ask["options"], f"Answer {ask_id} with {', '.join(ask['options'])}")
                 require(task["state"] == "asking", f"{task['id']} is no longer waiting for this answer")
-            if ask["kind"] == "rounds":
-                task["rounds"] = 0  # The count starts again from the user's answer.
-                if reply == "carry on":
-                    task["fix"] = review_fix(task)
-                    self.move(task, "implementing", "you said carry on")
-                elif reply == "restart":
-                    self.take_over(config, state, task, advice)
-                else:
-                    self.drop(state, task, "you dropped it")
-            elif ask["kind"] == "outside":
+            # The question after the review rounds is switched off since the automatic takeover replaced it;
+            # uncommenting this block (its `elif` below back to `if`) and its tests brings it back.
+            # if ask["kind"] == "rounds":
+            #     task["rounds"] = 0  # The count starts again from the user's answer.
+            #     if reply == "carry on":
+            #         task["fix"] = review_fix(task)
+            #         self.move(task, "implementing", "you said carry on")
+            #     elif reply == "restart":
+            #         self.take_over(config, state, task, advice)
+            #     else:
+            #         self.drop(state, task, "you dropped it")
+            if ask["kind"] == "outside":
                 if reply == "merge":
                     self.move(task, "confirmed", "you said merge")
                 elif reply == "back":
@@ -1566,40 +1644,108 @@ class Flow:
         ask["answered"] = reply
         return {"spec": spec["plan"], "state": spec["state"]}
 
-    def ask_rounds(self, state, task):
-        """The reviewer asked for changes REVIEW_ROUNDS times since the user last decided: the task waits for them."""
-        ask_id = next_id(state, "a")
-        state["asks"][ask_id] = {"id": ask_id, "task": task["id"], "kind": "rounds", "question": (
-            f"The reviewer asked for changes on PR #{task['pr']} ({task['task']}) {REVIEW_ROUNDS} times. Carry on with "
-            f"its implementer for {REVIEW_ROUNDS} more rounds, restart it with a new implementer, or drop it?"),
-            "options": list(ROUND_OPTIONS)}
-        self.move(task, "asking", f"{REVIEW_ROUNDS} review rounds asked for changes")
-        state["tell"].append(f"{task['task']} ({task['plan']}) stopped after {REVIEW_ROUNDS} review rounds: each asked "
-                             f"for changes.")
+    # The question after the review rounds is switched off since the automatic takeover replaced it (rounds_over);
+    # uncommenting this block, the ones marked so above and their tests brings it back.
+    # def ask_rounds(self, state, task):
+    #     """The reviewer asked for changes REVIEW_ROUNDS times since the user last decided: the task waits for them."""
+    #     ask_id = next_id(state, "a")
+    #     state["asks"][ask_id] = {"id": ask_id, "task": task["id"], "kind": "rounds", "question": (
+    #         f"The reviewer asked for changes on PR #{task['pr']} ({task['task']}) {REVIEW_ROUNDS} times. Carry on with "
+    #         f"its implementer for {REVIEW_ROUNDS} more rounds, restart it with a new implementer, or drop it?"),
+    #         "options": list(ROUND_OPTIONS)}
+    #     self.move(task, "asking", f"{REVIEW_ROUNDS} review rounds asked for changes")
+    #     state["tell"].append(f"{task['task']} ({task['plan']}) stopped after {REVIEW_ROUNDS} review rounds: each asked "
+    #                          f"for changes.")
 
-    def take_over(self, config, state, task, advice):
+    def rounds_over(self, config, state, task):
+        """The reviewer asked for changes REVIEW_ROUNDS times on the task (since it started, or since its takeover). Once
+        per task, the other of the pair takes an implementer's task over by rule, on the same PR: Opus from Neon, Neon
+        from Opus, and the one whose turn it is from a model outside the pair. While that one is at its usage limit, the
+        implementer carries on and the takeover comes at the first return after the limit resets. Blocked for the user
+        instead, told why: after REVIEW_ROUNDS more returns since the takeover, and at once for a docs task, a pipeline
+        fix, an implementer on the user's own model, or when T3 does not run the other at all."""
+        author = state["workers"].get(task.get("implementer")) or {}
+        label, name = f"{task['task']} ({task['plan']})", NAMES.get(maker(task), maker(task))
+        lists, spent = t3_lists()[0], limits_now(state)
+        free = pair_options(config, lists, spent)
+        other = next((m for m in PAIR if m != author.get("model")), None) if author.get("model") in PAIR else \
+            turn(state, free or dict.fromkeys(pair_runs(config, lists)))
+        back = f"it came back from review {REVIEW_ROUNDS} times"
+        if task.get("takenOver"):
+            why = f"it came back from review {REVIEW_ROUNDS} more times after the takeover"
+        elif task.get("kind") == "docs":
+            why = f"{back}, and a docs task is not taken over"
+        elif task.get("kind") == "pipeline":
+            why = f"{back}, and a pipeline fix is not taken over"
+        elif not in_turns(state, "implementer"):
+            why = f"{back}, and its implementer runs on your own model, so no other takes it over"
+        elif other not in pair_runs(config, lists):
+            why = f"{back}, and T3 does not run {other} to take it over"
+        elif other in free:
+            task["rounds"], task["takenOver"] = 0, other
+            task.pop("takeoverDue", None)
+            self.take_over(config, state, task, {"implementer": other, "source": "takeover"}, who="the workflow")
+            task["choice"] = {}  # A restart later starts afresh, on the pair's turns.
+            state["tell"].append(f"{label} came back from review {REVIEW_ROUNDS} times, so {other} took PR #{task['pr']} "
+                                 f"over from {author.get('model')}.")
+            return
+        else:
+            task["fix"] = review_fix(task)
+            self.move(task, "implementing", "changes requested")
+            if task.get("takeoverDue") != other:
+                task["takeoverDue"] = other
+                state["tell"].append(f"{label} came back from review {REVIEW_ROUNDS} times, but {other} is at its usage "
+                                     f"limit: {author.get('model')} carries on, and {other} takes PR #{task['pr']} over at "
+                                     "its next return after that limit resets.")
+            return
+        old = state["workers"].get(task.get("implementer"))
+        if old and old["role"] in AUTHORS:  # Its run reported: it is left to end, and a restart replaces it.
+            self.retire(state, old, f"{label} is blocked after its review rounds", let_finish=True)
+        task["blockedFrom"], task["blockedWorker"] = "implementing", old["id"] if old and old["role"] in AUTHORS else None
+        task.pop("fix", None)
+        self.move(task, "blocked", why)
+        state["tell"].append(f"{label} is blocked: {why}. Say restart to give it a new {name}, or drop it.")
+
+    def rounds_asked(self, config, state):
+        """An earlier version asked the user after a task's review rounds. Each such question still open is closed: a
+        task that still waits on it goes on as if it had just come back REVIEW_ROUNDS times (rounds_over), once the
+        binding is active, since that may start a worker; one that no longer waits on it (dropped, or moved on) is not
+        listed any more."""
+        for ask in state["asks"].values():
+            if ask["kind"] != "rounds" or ask.get("answered"):
+                continue
+            task = state["tasks"].get(ask["task"]) or {}
+            if task.get("state") != "asking":
+                ask["answered"] = "closed"
+            elif state["control"] == "active":
+                ask["answered"] = "closed"
+                self.rounds_over(config, state, task)
+
+    def take_over(self, config, state, task, advice, who="the user"):
         """A new implementer takes the task after its review rounds, told why its PR came back. The author of a
         pipeline fix is its plan's DevOps worker, which stays."""
         old = state["workers"].get(task.get("implementer"))
         if old and old["role"] in AUTHORS:
             self.retire(state, old, "replaced after its review rounds")
         task.pop("fix", None)
-        task["returned"] = (f"The reviewer asked for changes on PR #{task['pr']} {REVIEW_ROUNDS} times, and the user gave "
+        task["returned"] = (f"The reviewer asked for changes on PR #{task['pr']} {REVIEW_ROUNDS} times, and {who} gave "
                             f"the task to a new {NAMES.get(maker(task), maker(task))}.")
         self.start_implementer(config, state, task, advice)
 
-    def other_model(self, config, state, task):
-        """Advice for the new implementer (or docs worker) that takes a task after its review rounds. Where the user left
-        the model open, it runs on another model than the one that held the task: Jev's choice among the other options,
-        else the best scored of them. With the user's model, or no other to run on, the usual advice."""
-        role = maker(task)
-        lists, spent = t3_lists()[0], limits_now(state)
-        last = (state["workers"].get(task.get("implementer")) or {}).get("model")
-        others = {m: route for m, route in options(config, role, lists, spent).items() if m != last}
-        if ((state.get("picks") or {}).get(role) or {}).get("model") or not others:
-            return self.advise(config, state, role, described(task), lists, spent)
-        choice = self.ask_jev(config, state, role, described(task), others)
-        return choice or {role: jev.ranked(list(others))[0], "source": "scores"}
+    # The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting this
+    # block, the ones marked so above and their tests brings it back.
+    # def other_model(self, config, state, task):
+    #     """Advice for the new implementer (or docs worker) that takes a task after its review rounds. Where the user left
+    #     the model open, it runs on another model than the one that held the task: Jev's choice among the other options,
+    #     else the best scored of them. With the user's model, or no other to run on, the usual advice."""
+    #     role = maker(task)
+    #     lists, spent = t3_lists()[0], limits_now(state)
+    #     last = (state["workers"].get(task.get("implementer")) or {}).get("model")
+    #     others = {m: route for m, route in options(config, role, lists, spent).items() if m != last}
+    #     if ((state.get("picks") or {}).get(role) or {}).get("model") or not others:
+    #         return self.advise(config, state, role, described(task), lists, spent)
+    #     choice = self.ask_jev(config, state, role, described(task), others)
+    #     return choice or {role: jev.ranked(list(others))[0], "source": "scores"}
 
     def drop(self, state, task, note):
         """The task ends unmerged: its unmade calls are withdrawn, its workers still on it are cancelled."""
@@ -1865,23 +2011,28 @@ class Flow:
         scored of the options does, and with none, the worker starts on its own model.
         A model the user picked runs on the provider they picked it from; any other runs on its first route among the
         options (see options()), at the effort that route takes. The worker keeps its model entry, so a later change
-        never reaches a worker already started."""
+        never reaches a worker already started.
+        An implementer on the pair (paired()) runs on one of the pair and its subscription routes alone: the one whose
+        turn it is, or the one the takeover after the review rounds names. Nothing stands in for it."""
         pick = (state.get("picks") or {}).get(role) or {}
         choice = choice or {}
         lists, spent = t3_lists()[0], limits_now(state)
-        found = options(config, role, lists, spent)
+        pair = paired(config, state, role, lists)
+        found = pair_options(config, lists, spent) if pair else options(config, role, lists, spent)
         own, provider = usual(config, state, role)
         if in_turns(state, role):  # The one of the pair whose turn it is, or the other while it cannot start.
-            own = turn(state, found)
+            own = turn(state, found or dict.fromkeys(pair_runs(config, lists) if pair else ()))
             provider = config["models"][own]["provider"]
         advised = choice.get(role) if role in (config["models"].get(choice.get(role)) or {}).get("roles", []) else None
+        if pair and not (advised in found and choice.get("source") == "takeover"):
+            advised = None
         standing = None  # The model a stand-in stands in for.
         if advised and (choice.get("limit") or not pick.get("model")):
             model, source, standing = advised, "limit" if choice.get("limit") else choice.get("source", "jev"), choice.get("limit")
         else:  # The user's pick, else the default, unless it cannot start now.
             model, source = own, "pick" if pick.get("model") else "turn" if in_turns(state, role) else "default"
             out = at_limit(spent, own, provider) if pick.get("model") else own not in found
-            best = next(iter(jev.ranked([m for m in found if m != own])), None) if out else None
+            best = next(iter(jev.ranked([m for m in found if m != own])), None) if out and not pair else None
             if best:
                 model, source, standing = best, "limit", own
         effort = pick.get("effort") or config["defaults"][role + "Effort"]
@@ -1894,8 +2045,8 @@ class Flow:
             if effort not in EFFORTS:  # A level only the user's own model has does not carry to another.
                 effort = config["defaults"][role + "Effort"]
             item = config["models"][model]
-            route = found.get(model) or next((r for r in routes(item, model) if runs(lists, r["model"], r["provider"])),
-                                             routes(item, model)[0])
+            route = found.get(model) or next((r for r in routes(item, model) if runs(lists, r["model"], r["provider"])
+                                              and not (pair and r["paid"])), routes(item, model)[0])
             worker.update({k: v for k, v in placed(config, model, route, effort, lists).items() if v})
         if standing:
             worker["standsInFor"] = standing
@@ -1912,7 +2063,9 @@ class Flow:
     def advise(self, config, state, role, context, lists, spent):
         """Jev's advice for one new worker, {} without any. Jev replaces the role's model, the user's or the default,
         only while it cannot start now (the default's later routes come first): then with a stand-in among the options
-        (see options()), marked "limit"."""
+        (see options()), marked "limit". Nothing stands in for an implementer on the pair (paired())."""
+        if paired(config, state, role, lists):
+            return {}
         model, provider = usual(config, state, role)
         picked = bool(((state.get("picks") or {}).get(role) or {}).get("model"))
         found = options(config, role, lists, spent)
@@ -2374,7 +2527,7 @@ class Flow:
             else:
                 task["rounds"] = task.get("rounds", 0) + 1
                 if task["rounds"] >= REVIEW_ROUNDS:
-                    self.ask_rounds(state, task)
+                    self.rounds_over(config, state, task)  # With the question after the rounds back: ask_rounds.
                 else:
                     task["fix"] = review_fix(task)
                     self.move(task, "implementing", "changes requested")
@@ -2838,8 +2991,10 @@ def ask_words(state, ask):
     task = state["tasks"][ask["task"]]
     if ask["kind"] == "outside":
         return f"PR #{task.get('pr')} of {task['task']}: merge, back or drop"
-    if ask["kind"] == "rounds":
-        return f"{task['task']} after {REVIEW_ROUNDS} review rounds: carry on, restart or drop"
+    # The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting this
+    # block, the ones marked so in Flow and their tests brings it back.
+    # if ask["kind"] == "rounds":
+    #     return f"{task['task']} after {REVIEW_ROUNDS} review rounds: carry on, restart or drop"
     words = ask["question"].split(" asks: ", 1)[-1]
     return f"{task['task']} asks: " + (words if len(words) <= 80 else words[:77].rstrip() + "...")
 
@@ -2961,6 +3116,7 @@ def worker_label(state, worker):
 
 
 WHY_MODEL = {"pick": "your choice", "default": "the default", "jev": "Jev's choice", "turn": "taking turns with",
+             "takeover": f"taking it over after {REVIEW_ROUNDS} review rounds",
              "fallback": "the fallback, as Jev gave no answer",  # A worker an earlier version prepared.
              "scores": "the best-scored model that could start, as Jev gave no answer"}
 PAID = "paid through OpenRouter, as the subscription models are at their limits"

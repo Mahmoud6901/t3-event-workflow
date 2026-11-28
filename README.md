@@ -28,8 +28,10 @@ Astra, Opus, Sonnet, Neon and Gemini 4 Carbon can review; Sonnet, Opus and Neon 
 5.2 and Opus can lead; Kimi K3.1 Pro, Neon, Sonnet and Opus can write the docs. By default, Opus 5.5
 and Gemini 4 Neon take turns as the implementers, at `xhigh` effort: each new implementer runs on the
 one that holds fewer unfinished tasks, so tasks that start together are split between them, and tasks
-that run one after another alternate. When one of them cannot start, the other takes its turn. The
-other defaults are GPT-6.2 Astra for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
+that run one after another alternate. Only they implement, and only on their subscriptions: when one
+of them cannot start, the other takes every task, and when both are at their limits a task waits for
+the first reset. Nothing stands in for them and nothing is paid, unless T3 runs neither of them at all.
+The other defaults are GPT-6.2 Astra for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
 A model you choose for the implementer replaces the pair. Setup checks which models your T3 can run,
@@ -40,8 +42,8 @@ OpenRouter; Sonnet 5.5 through Claude, then Antigravity; Astra through Codex, th
 Antigravity, then goose. A worker starts on the first route T3 runs that has capacity, at the nearest
 effort that route offers at or below the one asked for, and its start line names the route when it is
 not the first. Goose routes, and the models that run only on goose, are paid per token. They are offered
-only while no subscription route of an approved model for the role has capacity, and the start line
-then says so. One goose model is chosen paid on purpose: Kimi K3.1 Pro. As the docs worker's default
+only while no subscription route of an approved model for the role has capacity, never to the
+implementer pair, and the start line then says so. One goose model is chosen paid on purpose: Kimi K3.1 Pro. As the docs worker's default
 it runs whenever T3 runs it and it has capacity, and the start line says it is paid through OpenRouter.
 When it cannot start, another docs model stands in. A model you pick runs as you picked it.
 
@@ -51,8 +53,16 @@ in your projects, its [LiveBench 2.0](https://livebench.ai/) scores and whether 
 paid. It sizes the change from the task, fits the strengths and weaknesses to it, and lets the record
 outweigh scores and claims once it holds several tasks of that size. Without Jev's answer (no key, Jev
 unreachable, an invalid reply, or a model it was not offered), the best-scored option stands in. New
-workers go back to your model or the default when the limit resets. For the implementer, Jev stands
-in only while neither Opus nor Neon can start. Jev never sets an effort.
+workers go back to your model or the default when the limit resets. For the implementer pair, Jev
+stands in only while T3 runs neither Opus nor Neon. Jev never sets an effort.
+
+When the reviewer asks for changes on an implementer's task for the third time, the other of the pair
+takes it over by itself, on the same PR: Neon from Opus, Opus from Neon. Its new implementer is told why
+and reads the PR's comments, and you get one line saying so. While the other is at its limit, the
+implementer carries on, and the takeover comes at the first return after that limit resets. A task
+takes over once: 3 more returns block it, and you say restart (it starts afresh) or drop. A docs task,
+a pipeline fix, an implementer on your own model, or a task T3 cannot hand to the other is blocked after
+its first 3.
 
 A reviewer is never of the same family as the model that wrote its PR. The family is the model's maker,
 whichever provider runs it: Anthropic for Claude, OpenAI for GPT, Google for Gemini. When the reviewer's
@@ -62,7 +72,8 @@ reviewer of another family that T3 runs and that has capacity. When there is non
 A limit counts when T3 shows it as spent, or when a worker's run stopped at the model's quota, as
 in "Individual quota reached… Resets in 4h11m25s". It holds for that route alone. That worker is not
 asked to finish, since it would stop the same way. A new one takes over its task at once, on the
-model's next route or on Jev's choice among the models with capacity. When no model the role can run
+model's next route or on Jev's choice among the models with capacity; an implementer's goes to the
+other of the pair, on the same PR. When no model the role can run
 on has capacity, the task waits for the reset, and the watcher wakes the orchestrator to start it
 then. A quota that names no reset is tried again after 30 minutes. An account's limit, such as
 Claude's "You've hit your 5-hour limit", keeps every model on that route out, not only the one that
