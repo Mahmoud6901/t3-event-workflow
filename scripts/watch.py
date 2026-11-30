@@ -13,8 +13,10 @@ A worker whose run ended is not watched: T3 wakes the orchestrator for that, and
 hook missed (T3 reworded its notice, say) is recorded once its notice is LATE old, and the orchestrator is woken once
 for it (Flow.late_wake). An orchestrator whose own turn stopped at its usage limit is woken once that limit resets,
 when work waits for it (Flow.stall_wake). For a plan without DevOps it also wakes the orchestrator once per merge step
-the harness can take (see Flow.merge_wake), and once when a quota some work waits for resets (Flow.reset_wake). Nothing
-else is sent or changed.
+the harness can take (see Flow.merge_wake), and once when a quota some work waits for resets (Flow.reset_wake).
+At most once every sweep.SWEEP_MINUTES per binding, whatever its control state, it removes the worktrees of the
+binding's workers that nobody uses any more and that hold nothing that would be lost (sweep.py): it writes down what it removed
+and what it keeps and why, for status, and tells nobody. Nothing else is sent or changed.
 Each project with its own copy (homes.py) has its own watcher, running that copy: the shared one keeps them alive.
 A watcher whose code changed (an upgrade) ends, so the next start runs the new code.
 
@@ -37,6 +39,7 @@ import health  # noqa: E402
 import homes  # noqa: E402
 import notices  # noqa: E402
 import places  # noqa: E402
+import sweep  # noqa: E402
 import watcher  # noqa: E402
 
 INTERVAL = 60
@@ -228,6 +231,29 @@ def resets(engine, send):
     return wake(engine, send, engine.reset_wake, engine.reset_woken, "scan")
 
 
+def sweeps(engine, native, swept, now=None):
+    """Each binding's unused worktrees are removed (sweep.py), at most once every sweep.SWEEP_MINUTES: `swept` holds
+    when this watcher last swept each, so its first pass sweeps them all. A sweep that fails is counted and tried again
+    then; one held back by a sweep the user runs is tried on the next pass, and so is one that left worktrees for later
+    (each removes sweep.SWEEP_BATCH at most, so the watcher's other work never waits long). Returns (project, folder) for
+    each removed."""
+    now = now or datetime.now(timezone.utc)
+    removed = []
+    for project, _, _ in engine.projects():
+        if project in swept and now - swept[project] < timedelta(minutes=sweep.SWEEP_MINUTES):
+            continue
+        swept[project] = now
+        try:
+            result = sweep.run(engine, native, project, now=now, activity=activity, limit=sweep.SWEEP_BATCH)
+        except Exception as error:  # noqa: BLE001 - housekeeping never stops the watcher's other work
+            health.failed(engine.path.parent, "worktree", f"{type(error).__name__}: {error}")
+            continue
+        if result.get("busy") or result.get("more"):
+            del swept[project]
+        removed += [(project, path) for path in result.get("removed", [])]
+    return removed
+
+
 def wake(engine, send, check, woken, problem):
     """Each project whose `check` says so gets its orchestrator woken, and `woken` records it so it happens once."""
     done = []
@@ -300,6 +326,7 @@ def main():
         return 0
     log("watcher started")
     version = code_version()
+    swept = {}  # When this watcher last swept each binding's worktrees.
     while True:
         try:  # A bad pass must not end the watcher; it is logged, counted and tried again.
             if t3_running() and NATIVE_DB.exists() and DEFAULT_DB.exists():
@@ -321,6 +348,8 @@ def main():
                             log(f"woke {project}'s orchestrator for a merge step")
                         for project in resets(engine, t3_send):
                             log(f"woke {project}'s orchestrator: a usage limit its work waits for has reset")
+                        for project, folder in sweeps(engine, native, swept):
+                            log(f"removed {project}'s unused worktree {folder}")
                     finally:
                         native.close()
                 finally:

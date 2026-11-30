@@ -11,10 +11,11 @@ SCRIPT = Path(__file__).resolve().with_name("watch.py")
 LOCK = "watch.lock"  # Not the old capacity watcher's lock, so a leftover one cannot keep this from starting.
 
 
-def hold(state_dir):
-    """The watcher's lock, held for as long as the returned handle stays open; None when another holds it."""
+def hold(state_dir, name=LOCK):
+    """The watcher's lock (or another named one), held for as long as the returned handle stays open; None when another
+    holds it."""
     Path(state_dir).mkdir(parents=True, exist_ok=True)
-    handle = open(Path(state_dir) / LOCK, "a+")
+    handle = open(Path(state_dir) / name, "a+")
     try:
         if os.name == "nt":
             import msvcrt

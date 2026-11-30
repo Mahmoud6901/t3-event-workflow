@@ -6,6 +6,8 @@
     t3-workflow upgrade     after updating the package: move each project into its own copy and bring every copy
                             to this version (each bound project runs its own copy of the code, with its own data)
     t3-workflow uninstall   remove them again
+    t3-workflow sweep       remove the workers' worktrees nobody uses now, as the watcher does every 30 minutes;
+                            --dry-run only shows which would go and which stay, and why
 
 From a clone without the command, `python install.py <action>` does the same.
 Standard library only. The workflow runs from where it is installed; the installer only
@@ -358,20 +360,84 @@ def project_status(state):
     return rows
 
 
+def worktree_lines(state):
+    """Per project with its own copy, what the watcher's sweeps left to say: how many of its workers' worktrees they
+    removed, and each unused one they keep, with why. Nothing when there is nothing to say."""
+    lines = []
+    for home, data in homes.listing(Path(state) / "homes"):
+        try:
+            found = homes.rows(home)
+        except Exception:  # noqa: BLE001 - an unreadable copy is status's problem line, not this one's
+            continue
+        name = Path(data["workspace"]).name
+        for _, project_state in found:
+            swept = project_state.get("sweep") or {}
+            count = swept.get("removed", 0)
+            if count:
+                lines.append(f"{name}: the workflow removed {count} unused worktree{'s' if count != 1 else ''}")
+            lines += [f"{name} keeps the unused worktree {kept['path']}: {kept['why']}" for kept in swept.get("kept") or []]
+    return lines
+
+
+def sweep(state, dry_run=False):
+    """Each project's sweep of its workers' unused worktrees now, run by the copy that serves it (sweep.py), with the
+    same rules as the watcher's but not waiting for its next one. Returns the lines to show and whether every project
+    was swept."""
+    jobs = [(ROOT, Path(state) / "harness.sqlite3", None)] if shared_bindings(state) else []
+    jobs += [(home, homes.database(home), Path(data["workspace"]).name) for home, data in homes.listing(Path(state) / "homes")]
+    lines, ok = [], True
+    for code, db, name in jobs:
+        script = Path(code) / "scripts" / "sweep.py"
+        if not script.exists():
+            ok = False
+            lines.append(f"{name}: its own copy is older than this command: run t3-workflow upgrade")
+            continue
+        done = subprocess.run([sys.executable, "-B", str(script), "--db", str(db), *(["--dry-run"] if dry_run else [])],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        try:
+            results = json.loads(done.stdout)
+        except ValueError:
+            ok = False
+            lines.append(f"{name or 'shared data'}: not swept: {(done.stderr or done.stdout).strip()[-300:]}")
+            continue
+        for result in results.values():
+            lines += swept_lines(name or Path(result["workspace"]).name, result, dry_run)
+            ok = ok and not (result.get("error") or result.get("unfinished"))
+    return lines or ["No project is bound."], ok
+
+
+def swept_lines(name, result, dry_run):
+    """The lines for one project's sweep."""
+    if result.get("error"):
+        return [f"{name}: not swept: {result['error']}"]
+    if result.get("busy"):
+        return [f"{name}: another sweep is running; try again in a minute"]
+    lines = [*(f"{name}: {'would remove' if dry_run else 'removed'} {path}" for path in result["removed"]),
+             *(f"{name}: could not delete all of {path} (a file in use?); the watcher tries again"
+               for path in result["unfinished"]),
+             *(f"{name}: keeps {kept['path']}: {kept['why']}" for kept in result["kept"])]
+    if result.get("unknown"):
+        lines.append(f"{name}: T3's data does not say which thread works in which folder, so none was judged")
+    return lines or [f"{name}: no unused worktree to remove"]
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["hook"]:  # t3-workflow hook <runtime> <hook>: what the installed hooks run.
         import t3_hooks
         return t3_hooks.main(argv[1:])
     parser = argparse.ArgumentParser(prog="t3-workflow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["install", "status", "upgrade", "uninstall"])
+    parser.add_argument("action", choices=["install", "status", "upgrade", "sweep", "uninstall"])
     parser.add_argument("--home", default=Path.home(), help=argparse.SUPPRESS)  # For tests.
-    parser.add_argument("--dry-run", action="store_true", help="show which files would change")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show which files would change; for sweep, which worktrees would go and which stay")
     args = parser.parse_args(argv)
     installer = Installer(args.home, args.dry_run)
     if args.action == "status":
         for name, ok in installer.status() + project_status(STATE):
             print(f"  [{'x' if ok else ' '}] {name}")
+        for line in worktree_lines(STATE):
+            print(f"  {line}")
         problems = [(None, p) for p in health.problems(STATE, scanning=watcher.running(STATE))]
         for home, data in homes.listing(STATE / "homes"):
             problems += [(Path(data["workspace"]).name, p) for p in
@@ -380,8 +446,8 @@ def main(argv=None):
             print(f"  Problem{f' in {name}' if name else ''}: {problem['part']} failed {problem['failures']} times in a row "
                   f"since {problem['since']}: {problem['lastError']}")
         return 1 if problems else 0
-    if args.action == "upgrade":
-        lines, ok = upgrade(STATE)
+    if args.action in ("upgrade", "sweep"):
+        lines, ok = upgrade(STATE) if args.action == "upgrade" else sweep(STATE, args.dry_run)
         for line in lines:
             print(f"  {line}")
         return 0 if ok else 1

@@ -1952,7 +1952,10 @@ class Flow:
         return bool(moment and seen and moment <= seen)
 
     def status(self, project, req):
+        """The binding at a glance. `worktrees` (only when there is something to say) counts the workers' worktrees the
+        watcher removed and the unused ones it keeps (sweep.py); `t3-workflow status` says why each of those stays."""
         config, state = self.load(project)
+        swept = state.get("sweep") or {}
         return {"control": state["control"], "repo": config["github"]["repo"],
                 "plans": {name: p["status"] for name, p in state["plans"].items()},
                 "dependsOn": {name: p["dependsOn"] for name, p in state["plans"].items() if p["dependsOn"]},
@@ -1965,7 +1968,9 @@ class Flow:
                 "models": {role: role_model(config, state, role) for role in ROLES}, "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": state.get("docsPaths") or list(DOCS_PATHS)},
                 "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [], "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
-                "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent))}
+                "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent)),
+                **({"worktrees": {"removed": swept.get("removed", 0), "kept": len(swept.get("kept") or [])}}
+                   if swept.get("removed") or swept.get("kept") else {})}
 
     def unblocked(self, state, task):
         plan = state["plans"][task["plan"]]

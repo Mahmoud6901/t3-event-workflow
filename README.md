@@ -115,7 +115,8 @@ Then:
    can move that thread between Claude and Codex models in T3 at any time.
 
 `t3-workflow status` shows what is installed, each project's own copy and whether it is at this
-version, and any background part that keeps failing; it exits 1 if one does. `t3-workflow uninstall` removes it all again. Every file it edits is backed up to
+version, the workers' worktrees the watcher removed or keeps, and any background part that keeps
+failing; it exits 1 if one does. `t3-workflow uninstall` removes it all again. Every file it edits is backed up to
 `~/.t3-workflow/state/backups/` first.
 
 ## What the installer changes
@@ -137,6 +138,23 @@ The watcher also wakes the orchestrator for a worker quiet for 30 minutes, which
 for a worker that has waited 15 minutes for your approval of a command (or a file change). That worker
 is told to go on without it, once per job: it keeps its thread and its work, says what it left undone,
 and you are told in one line. A paused binding only tells you.
+
+The watcher also removes the git worktrees T3 made for the workers, once nobody uses them: each worker
+in it is done (its task finished; for DevOps, its plan; for the lead, its spec), none of their runs is
+going, and none has moved for an hour. It looks every 30 minutes, whether the binding is active, paused
+or stopped, and it never removes a worktree where something would be lost. It keeps:
+
+- the project folder, and any worktree a thread of your own works in;
+- a locked worktree, and one with submodules;
+- one with uncommitted changes, untracked files included;
+- one on no branch whose commits are not on GitHub (on a branch there, or the head of one of the project's
+  PRs).
+
+Ignored files such as `node_modules` and build output go with the folder. The branch stays, with every
+commit on it, pushed or not.
+`t3-workflow status` says how many worktrees it removed, and why each unused one it keeps stays.
+`t3-workflow sweep` removes them now, by the same rules, and `t3-workflow sweep --dry-run` only shows
+which would go and which would stay, and why.
 
 The workflow has only been tried on Windows so far. The macOS and Linux parts are covered by tests, not
 yet by a real login; reports are welcome.
