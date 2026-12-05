@@ -3736,9 +3736,9 @@ class FlowTests(unittest.TestCase):
                 "dashboard:lead", "dashboard:reviewer", "dashboard:devops", "dashboard:docs",
                 "dashboard:ci", "dashboard:guarded", "dashboard:quiet", "dashboard:skip",
                 "dashboard:skip", "dashboard:pick", "dashboard:pick"])
-            # Stop keeps its existing behavior (does not cancel running workers).
+            # Stop cancels the running worker and reports wake=True with the count.
             stopped = engine.dashboard(PROJECT, {"op": "control", "action": "stop"})
-            self.assertEqual((stopped["control"], stopped["wake"]), ("stopped", False))
+            self.assertEqual((stopped["control"], stopped["cancelled"], stopped["wake"]), ("stopped", 1, True))
         finally:
             engine.close()
         # Next delivers every "From the dashboard:" line once, and not again on the following next.
@@ -3797,6 +3797,7 @@ class FlowTests(unittest.TestCase):
             snap = engine.settings(PROJECT)
             self.assertEqual(self.stored()["version"], before_version, "settings is read-only")
             self.assertEqual(snap["control"], "active")
+            self.assertEqual(snap["workingWorkers"], 1)
             self.assertEqual(snap["fixed"]["repo"], REPO)
             self.assertEqual(snap["fixed"]["branch"], "main")
             self.assertEqual(snap["fixed"]["requiredChecks"], ["acceptance"])
@@ -4182,6 +4183,72 @@ class FlowTests(unittest.TestCase):
         (docs3,) = self.start()
         self.assertEqual(self.stored()["workers"][docs3["worker"]]["role"], "docs")
         self.assertIn("PR #8 already holds this task's work", docs3["arguments"]["task"])
+
+    def test_dashboard_stop_reports_wake_count_tell_dry_run_and_settings_working_workers(self):
+        self.bind()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            # Active with no working workers: stop reports cancelled=0 and wake=False.
+            self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 0)
+            dry0 = engine.dashboard(PROJECT, {"op": "control", "action": "stop", "dryRun": True})
+            self.assertEqual(dry0, {"control": "stopped", "cancelled": 0, "wake": False})
+            stop0 = engine.dashboard(PROJECT, {"op": "control", "action": "stop"})
+            self.assertEqual(stop0, {"control": "stopped", "cancelled": 0, "wake": False})
+            self.assertEqual(engine.dashboard(PROJECT, {"op": "control", "action": "resume"}),
+                             {"control": "active", "wake": True})
+        finally:
+            engine.close()
+        self.orchestrator("next")  # Drain earlier dashboard tell lines.
+        # Queue 3 tasks: start 2 working workers and leave 1 prepared (unmade start).
+        self.queue("Task A", "Task B")
+        self.start()
+        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Task C", "brief": "C."}])["ok"])
+        self.assertEqual(len(self.orchestrator("next")["calls"]), 1)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 2, "prepared workers do not count as working")
+            before_version = self.stored()["version"]
+            before_calls = dict(self.stored()["calls"])
+            # dryRun previews the count and wake=True without changing anything.
+            dry = engine.dashboard(PROJECT, {"op": "control", "action": "stop", "dryRun": True})
+            self.assertEqual(dry, {"control": "stopped", "cancelled": 2, "wake": True})
+            self.assertEqual(self.stored()["version"], before_version)
+            self.assertEqual(self.stored()["control"], "active")
+            self.assertEqual(self.stored()["calls"], before_calls)
+            self.assertEqual(self.stored()["tell"], [])
+            self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 2)
+            # Real dashboard stop cancels 2 working workers, withdraws the prepared start, and sets wake=True.
+            stopped = engine.dashboard(PROJECT, {"op": "control", "action": "stop"})
+            self.assertEqual(stopped, {"control": "stopped", "cancelled": 2, "wake": True})
+            self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 0)
+            # Stopping again from the dashboard cancels nothing more and sets wake=False.
+            dry_again = engine.dashboard(PROJECT, {"op": "control", "action": "stop", "dryRun": True})
+            self.assertEqual(dry_again, {"control": "stopped", "cancelled": 0, "wake": False})
+            again = engine.dashboard(PROJECT, {"op": "control", "action": "stop"})
+            self.assertEqual(again, {"control": "stopped", "cancelled": 0, "wake": False})
+        finally:
+            engine.close()
+        # next delivers 2 task_cancel calls (not the withdrawn delegate_task) and the dashboard tell lines.
+        step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel", "task_cancel"])
+        self.assertEqual(step["tell"], [
+            "From the dashboard: stopped the workflow (2 running workers will be cancelled).",
+            "From the dashboard: stopped the workflow (no running workers to cancel)."])
+        self.assertTrue(self.orchestrator("done", results=[{"call": c["call"]} for c in step["calls"]])["ok"])
+        # Resuming from the dashboard wakes and restarts all 3 tasks (2 cancelled + 1 withdrawn).
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            resumed = engine.dashboard(PROJECT, {"op": "control", "action": "resume"})
+            self.assertEqual(resumed, {"control": "active", "wake": True})
+        finally:
+            engine.close()
+        restarted = self.start()
+        self.assertEqual([c["tool"] for c in restarted], ["delegate_task"] * 3)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 3)
+        finally:
+            engine.close()
 
 
 class QuotaTests(unittest.TestCase):

@@ -1188,6 +1188,7 @@ class Flow:
         return {
             "projectId": project,
             "control": state["control"],
+            "workingWorkers": sum(1 for w in state["workers"].values() if w["state"] == "working"),
             "fixed": {"repo": config["github"]["repo"], "branch": config["branch"],
                       "requiredChecks": list(config["github"]["requiredChecks"]),
                       "checks": [copy.deepcopy(c) for c in config.get("checks") or []],
@@ -1212,9 +1213,15 @@ class Flow:
         if op == "control":
             result = self.apply_control(config, state, item, tell=False)
             action = item["action"]
-            wake = action in {"activate", "resume"}
-            verbs = {"activate": "activated", "pause": "paused", "resume": "resumed", "stop": "stopped"}
-            note = f"From the dashboard: {verbs[action]} the workflow."
+            if action == "stop":
+                n = result["cancelled"]
+                wake = n > 0
+                what = f"{n} running worker{'s' if n != 1 else ''} will be cancelled" if n else "no running workers to cancel"
+                note = f"From the dashboard: stopped the workflow ({what})."
+            else:
+                wake = action in {"activate", "resume"}
+                verbs = {"activate": "activated", "pause": "paused", "resume": "resumed"}
+                note = f"From the dashboard: {verbs[action]} the workflow."
         elif op == "lead":
             result = self.apply_lead(config, state, item)
             note = f"From the dashboard: turned the lead {'on' if result['lead'] else 'off'}."
