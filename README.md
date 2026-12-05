@@ -119,9 +119,10 @@ Then:
    tasks and PRs, and activating or resuming starts new workers for them. You can move that thread
    between Claude and Codex models in T3 at any time.
 
-`t3-workflow status` shows what is installed, each project's own copy and whether it is at this
-version, the workers' worktrees the watcher removed or keeps, and any background part that keeps
-failing; it exits 1 if one does. `t3-workflow uninstall` removes it all again. Every file it edits is backed up to
+`t3-workflow status` shows what is installed, the dashboard's address and whether it is running, each
+project's own copy and whether it is at this version, the workers' worktrees the watcher removed or
+keeps, and any background part that keeps failing; it exits 1 if one does. `t3-workflow uninstall`
+stops the dashboard server and removes it all again. Every file it edits is backed up to
 `~/.t3-workflow/state/backups/` first.
 
 ## What the installer changes
@@ -162,12 +163,15 @@ commit on it, pushed or not.
 `t3-workflow sweep` removes them now, by the same rules, and `t3-workflow sweep --dry-run` only shows
 which would go and which would stay, and why.
 
+The shared watcher also keeps one local dashboard server (`scripts/dashboard.py`, with its own lock
+`state/dashboard.lock`) running in the background, whether or not T3 is running.
+
 The workflow has only been tried on Windows so far. The macOS and Linux parts are covered by tests, not
 yet by a real login; reports are welcome.
 
-Everything else stays in `~/.t3-workflow/`: `state/` (logs, health, backups, and each project's own
-copy in `state/homes/`) and `secrets/` belong to each computer. A clone that already has its own `state/`
-folder keeps using it instead.
+Everything else stays in `~/.t3-workflow/`: `state/` (logs, health, backups, the dashboard's
+`dashboard.json` and `dashboard.lock`, and each project's own copy in `state/homes/`) and `secrets/`
+belong to each computer. A clone that already has its own `state/` folder keeps using it instead.
 
 ## The record
 
@@ -215,6 +219,25 @@ accounts would be a hard wall.
 After `uv tool upgrade t3-event-workflow`, run `t3-workflow upgrade`. It moves each binding an older
 version kept in the shared data into its own copy, and brings every copy to the new version. `t3-workflow status` names a copy that
 is older. Workers that started before keep working, and each project's watcher restarts on the new code.
+
+## The dashboard server
+
+The shared install runs one local background server per computer (`scripts/dashboard.py`), bound only
+to `127.0.0.1` on a fixed default port (falling back to a free port when that one is taken, and keeping
+the chosen port across restarts). The shared watcher keeps it alive whether or not T3 is running, its
+lock (`state/dashboard.lock`) keeps a second copy from starting, and it ends by itself when its code
+changes so the next start runs the new code. It never opens a project's database itself: every read and
+every change for a bound project goes through that project's own copy. Run `t3-workflow dashboard` to
+start it and open it in your default browser, `t3-workflow status` to see its address and state, and
+`t3-workflow uninstall` to stop it and remove its files.
+
+The server is locked so agent sessions cannot change their own settings. One secret per computer is
+created on first need and kept beside the port in `state/dashboard.json`, inside the fenced `state/`
+folder, and nothing ever prints or logs it. `t3-workflow dashboard` opens the unlock address once to
+set a long-lived `HttpOnly`, `SameSite=Strict` cookie derived from that secret with HMAC; every other
+route needs that cookie, every request checks `Host`, and every `POST` checks `Origin` and a JSON body.
+The hooks deny fenced T3 sessions from reading `state/dashboard.json`, running the dashboard commands
+or contacting the server's address.
 
 ## Alerts on your phone
 
