@@ -24,7 +24,9 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # About 5% over 2026-11-10; raised 2026-11-23. The orchestrator's rose by 490 for the lead (spec, submit), after its
 # planning text moved to lead.md, by 260 for the one-task rule (noSpec), and by 430 for the docs worker (docs, unchanged).
 # Raised by 262 on 2026-11-28 for moving on a worker that waits for an approval (the restart mode it must keep).
-BUDGET = {"orchestrator": 16372, "implementer": 2700, "reviewer": 2080, "devops": 3150, "lead": 2000,
+# Raised on 2026-12-05 for the scope rules: the implementer's by 320 (the smallest change, what to ask before, secrets and
+# production), the reviewer's by 350 (what alone blocks a PR, and follow-ups that nobody builds in it).
+BUDGET = {"orchestrator": 16372, "implementer": 3020, "reviewer": 2430, "devops": 3150, "lead": 2000,
           "docs": 2000}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.

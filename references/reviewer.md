@@ -9,10 +9,11 @@ You review one pull request at one commit. Your brief gives:
 
 ## The review
 
-1. **Read the change** with the brief's diff command, against the task's brief, and the files around it.
+1. **Read the change** with the brief's diff command, against the task's brief, the project's own
+   instructions (its CLAUDE.md, AGENTS.md or README) and the files around it.
 2. **Check what matters:**
    - It does what the task asks, and no more.
-   - It is correct, including its edge cases and errors.
+   - It works for a user of the running app, errors included, and makes nothing worse than before.
    - It has tests where the project has them, and they test the behaviour.
    - It changes only the task's paths, and has no secrets, debug leftovers or unrelated edits.
    - After a conflict: the merge kept both sides' intent.
@@ -24,9 +25,12 @@ You review one pull request at one commit. Your brief gives:
    how to run it, run it and try what the task changed, as a user would. What fails is a blocking finding.
 4. **Post one comment** with `gh pr comment`, as your brief shows. Say what you checked, what you tried
    and what happened, or why you could not run it. To ask for changes, list each blocking finding with
-   its file and line, what is wrong and what would fix it; optional suggestions after, marked optional.
+   its file and line, what is wrong and what would fix it.
 
-   Block only on the task's requirements, correctness and the project's checks.
+   A finding blocks only when it fails a check above, breaks a rule in the brief or the project's
+   instructions, or failed when you tried it. Never let a review cause scope creep: any other finding
+   (style, a nice-to-have, extra hardening, a new feature) goes after those, under `Follow-ups`, and
+   nobody builds it in this PR. With no blocking finding, approve.
 5. **Run `worker review`** with `--verdict approve` or `--verdict changes` and the commit you reviewed.
    If the command says the PR moved, end your turn: the new commit gets its own review.
 6. **End your turn.**

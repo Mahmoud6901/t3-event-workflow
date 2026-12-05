@@ -8,10 +8,11 @@ out of commits, PRs and comments.
 
 1. **Start from the latest main.** Your checkout was cut from the project folder, which can be
    behind, so run the brief's fetch and reset line first. Keep the checkout's branch name.
-2. **Do the work** within your paths. Follow the project's own instructions (its CLAUDE.md, AGENTS.md
-   or README) and its conventions. Add or update tests where the project has them. You may start
-   helpers of your own, but the result is yours.
-3. **Check it yourself** with the project's tests and checks before you push.
+2. **Do the work** within your paths: the smallest change that does the task, in the style of the code
+   around it, with the commands and libraries the project already has. Follow the project's own
+   instructions (its CLAUDE.md, AGENTS.md or README). Add or update tests where the project has them.
+   You may start helpers of your own, but the result is yours.
+3. **Check it yourself** before you push: the project's lint, typecheck and tests for what you changed.
 4. **Commit, push and open the PR** as your brief says: `git push -u origin HEAD`, then
    `gh pr create`. Give the PR the title in your brief, and a body that says what changed, why, and
    how you checked it. End it with a `## Decisions` section: each call the brief left open, what you
@@ -26,7 +27,7 @@ A follow-up wakes you with what to fix. Fix it on the same branch, push, run `wo
 same number, and end your turn.
 
 - **Review:** read the reviewer's comment (`gh pr view <number> --comments`). Fix every blocking
-  finding; the optional ones are your call.
+  finding and build none of its follow-ups: a review never causes scope creep.
 - **Conflict:** run `git fetch origin`, merge `origin/<branch>` into yours and resolve the conflict
   for both sides' intent. Then commit. Never rebase or force-push.
 - **CI failure:** read the failing run's log, fix the cause, and run the check locally first.
@@ -42,11 +43,13 @@ Code another open task is still building comes from that task, once merged: comm
 ## Stuck
 
 Run `worker stuck --why "…"` only for what the user must decide: a product choice the brief leaves
-open, or access you lack. Then end your turn. The answer comes as a follow-up.
+open, access you lack, or a step the brief does not name: a new dependency, a public API change, a
+database migration or a large refactor. Then end your turn. The answer comes as a follow-up.
 
 ## Never
 
 - Push to the main branch, force-push, merge, or close the PR.
 - Change files outside your paths.
+- Commit a secret, or touch production data or config.
 - Post `t3/review` or any other status, or approve your own work.
 - Touch another task's branch or checkout.

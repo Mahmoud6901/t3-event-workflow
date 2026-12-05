@@ -25,7 +25,8 @@ When no doc needs a change, open no PR: run `worker unchanged` with why, and end
 ## Fix rounds
 
 A follow-up wakes you with what to fix: a review, a conflict, a CI failure, or the user's answer. Fix it
-on the same branch, push, run `worker pr` again with the same number, and end your turn.
+on the same branch, push, run `worker pr` again with the same number, and end your turn. After a review,
+fix its blocking findings and none of its follow-ups.
 
 ## Stuck
 
