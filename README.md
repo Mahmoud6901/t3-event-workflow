@@ -11,9 +11,8 @@ last word. When a plan's tasks are finished, the docs worker updates the README,
 changes only `AGENTS.md`. A project with no `AGENTS.md` gets it first: plans that have not started
 wait for it. You can turn the lead, reviewer, DevOps or docs worker off for the project, or skip the
 reviewer or DevOps for one task or docs for one plan; with DevOps off or skipped, the workflow merges
-confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing
-stops Actions, you can turn CI off: PRs then merge on their local checks and review, until you turn it
-back on.
+confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing stops Actions,
+you can turn CI off: PRs then merge on their local checks and review, until you turn it back on.
 
 Website: [mahmoud6901.github.io/t3-event-workflow](https://mahmoud6901.github.io/t3-event-workflow/)
 ([العربية](https://mahmoud6901.github.io/t3-event-workflow/ar/)).
@@ -38,8 +37,8 @@ The other defaults are GPT-6.2 Astra for reviewers at `xhigh`, Sonnet 5.5 for De
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
 You can also set an effort for each model of the implementer pair, or choose a model or effort for one
-task's implementer or reviewer. A project model you choose for the implementer replaces the pair. Setup checks which models your T3 can run,
-and asks you to pick one for any role it cannot start.
+task's implementer or reviewer. A model you choose for the project's implementer replaces the pair.
+Setup checks which models your T3 can run, and asks you to pick one for any role it cannot start.
 
 A model can have more than one route. Opus 5.5 runs through Claude, then Antigravity, then goose on
 OpenRouter; Sonnet 5.5 through Claude, then Antigravity; Astra through Codex, then goose; Neon through
@@ -138,11 +137,11 @@ failing; it exits 1 if one does. `t3-workflow uninstall` removes it all again. E
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
 its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once.
 
-The watcher also wakes the orchestrator for a worker quiet for `quietMinutes` (30 by default, changeable
-later), which is replaced once, and
-for a worker that has waited 15 minutes for your approval of a command (or a file change). That worker
-is told to go on without it, once per job: it keeps its thread and its work, says what it left undone,
-and you are told in one line. A paused binding only tells you.
+The watcher also wakes the orchestrator for a worker quiet for the binding's quiet minutes (30 by
+default, and you can change them later), which is replaced once, and for a worker that has waited 15
+minutes for your approval of a command (or a file change). That worker is told to go on without it,
+once per job: it keeps its thread and its work, says what it left undone, and you are told in one
+line. A paused binding only tells you.
 
 The watcher also removes the git worktrees T3 made for the workers, once nobody uses them: each worker
 in it is done (its task finished; for DevOps, its plan; for the lead, its spec), none of their runs is

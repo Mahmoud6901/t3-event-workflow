@@ -141,10 +141,23 @@ private on a plan without it: tell the user.
 Tell the user:
 - the binding: the repo, the branch, and both kinds of checks
 - what `setup_github` changed
-- the model and effort each role starts on, and that they can change either later (per role, per model of
-  the implementer pair, or for one task's implementer or reviewer) with `pick`
-- that they can turn the lead, reviewer, DevOps, docs worker or CI off or on later, skip the reviewer or
-  DevOps for one task or docs for one plan, change `quietMinutes`, and change guarded or docs paths
+- the model and effort each role starts on, and that they can change either later with "use t3
+  workflow: use <model> for the reviewer" or "use t3 workflow: use max effort for the implementer",
+  or go back with "use t3 workflow: back to default for the reviewer"
+- that each model of the implementer pair can have its own effort, and that one task can have its own
+  model or effort for its implementer or reviewer: "use t3 workflow: use <model> for <task>'s reviewer"
+- that "use t3 workflow: turn the lead off" (or on) lets work of several tasks start without a spec,
+  and "use t3 workflow: turn the reviewer off" (or on) lets PRs merge on their checks, unread
+- whether DevOps merges, and that "use t3 workflow: turn DevOps off" (or on) changes it for plans that
+  start later
+- whether the docs worker runs and on which paths, and that "use t3 workflow: turn the docs worker off"
+  (or on, or new paths) changes it for plans that start later
+- that "use t3 workflow: skip the reviewer for <task>" (or DevOps) skips that step for one task, and
+  "use t3 workflow: skip docs for <plan>" for one plan
+- the guarded paths, if any, and that "use t3 workflow: guard <path>" (or stop guarding it) changes
+  them
+- that when GitHub cannot run CI, as when its billing stops Actions, "use t3 workflow: turn CI off"
+  lets PRs merge on their local checks and review, and "turn CI on" brings CI back
 - that the binding is paused, and work starts once they say to activate it
 - that they choose this thread's model and effort in T3, and can change them at any time. Any Claude
   or Codex model works: T3 keeps the thread's id when it moves between them, and the binding and its
