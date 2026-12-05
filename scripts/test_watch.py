@@ -454,6 +454,39 @@ class WatchTests(unittest.TestCase):
         self.watch_once()
         self.assertEqual(health.problems(self.db.parent), [])
 
+    def test_watcher_stays_silent_for_workers_cancelled_by_stop_while_stopped_and_after_resume(self):
+        self.op("control", action="stop", authorization="Stop the workflow.")
+        # Even when T3 still shows the cancelled worker as running, quiet, waiting for approval, or with a late end:
+        self.asked(2)
+        self.assertEqual(self.scan(40), [])
+        self.assertEqual(self.waits(20), [])
+        self.ended(30)
+        self.assertEqual(self.repair(45), ([], []))
+        self.stopped(30)
+        self.assertEqual(self.stalls(101), [])
+        engine = flow.Flow(self.db)
+        try:
+            self.assertFalse(engine.quiet(PROJECT, self.worker, at(1), 30)["send"])
+            self.assertFalse(engine.waited(PROJECT, self.worker, "req-1", "command", at(2))["send"])
+            self.assertFalse(engine.late_wake(PROJECT)["send"])
+            self.assertFalse(engine.stall_wake(PROJECT, "run-orch-2")["send"])
+            self.assertFalse(engine.reset_wake(PROJECT)["send"])
+        finally:
+            engine.close()
+        self.assertEqual(self.sent, [])
+        # Record the cancel call and resume: watcher still stays silent about the old stop-cancelled worker.
+        (cancel,) = self.op("next")["calls"]
+        self.assertEqual(cancel["tool"], "task_cancel")
+        self.op("done", results=[{"call": cancel["call"]}])
+        self.op("control", action="resume", authorization="Resume.")
+        (fresh,) = self.op("next")["calls"]
+        self.op("done", results=[{"call": fresh["call"], "taskId": "task-2", "childThreadId": "child-2"}])
+        self.assertEqual(self.scan(40), [])
+        self.assertEqual(self.waits(20), [])
+        self.assertEqual(self.repair(45), ([], []))
+        self.assertEqual(self.stalls(101), [])
+        self.assertEqual(self.sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -691,9 +691,10 @@ def tally(state, task):
     reviews = task.get("reviews") or []
     first = int(bool(reviews) and reviews[0]["verdict"] == "approve")
     author = state["workers"].get(task.get("implementer")) or {}
-    count(author.get("model"), author.get("role"), tasks=1, **end, first_approved=first,
-          rounds=sum(r["verdict"] == "changes" for r in reviews),
-          blocked=int(any(h["to"] == "blocked" for h in task["history"])))
+    if not author.get("stopCancelled"):
+        count(author.get("model"), author.get("role"), tasks=1, **end, first_approved=first,
+              rounds=sum(r["verdict"] == "changes" for r in reviews),
+              blocked=int(any(h["to"] == "blocked" for h in task["history"])))
     for model in dict.fromkeys(r["model"] for r in reviews if r.get("model")):
         count(model, "reviewer", tasks=1, **end, first_approved=int(first and reviews[0].get("model") == model),
               rounds=sum(r["verdict"] == "changes" and r.get("model") == model for r in reviews))
@@ -1209,7 +1210,7 @@ class Flow:
         require(op in DASHBOARD_OPS, f"The dashboard cannot run {op}")
         wake = False
         if op == "control":
-            result = self.apply_control(config, state, item)
+            result = self.apply_control(config, state, item, tell=False)
             action = item["action"]
             wake = action in {"activate", "resume"}
             verbs = {"activate": "activated", "pause": "paused", "resume": "resumed", "stop": "stopped"}
@@ -1547,11 +1548,85 @@ class Flow:
         ci_result = self.prepare_ci(project, req)
         return self.transact(project, lambda config, state: self.apply_ci(config, state, req, ci_result), "ci")
 
-    def apply_control(self, config, state, req):
-        """Apply a validated control action (activate, pause, resume or stop) to state."""
+    def stop_workers(self, state):
+        """Cancel every working worker and withdraw every unmade start or follow-up call. Tasks and specs keep their
+        state and PRs while stopped. Returns how many working workers were cancelled."""
+        cancelled = 0
+        pending = {c["worker"] for c in state["calls"].values() if c["tool"] in {"delegate_task", "t3_thread_send"}}
+        for worker in sorted(state["workers"].values(), key=lambda w: int(w["id"][1:])):
+            if worker["state"] == "working":
+                worker["stopCancelled"] = True
+                worker["ended"] = None
+                self.retire(state, worker, "the workflow was stopped")
+                cancelled += 1
+            elif worker["state"] == "prepared" or (worker["state"] == "idle" and worker["id"] in pending):
+                worker["stopCancelled"] = True
+                worker["ended"] = None
+                self.retire(state, worker, "the workflow was stopped")
+        for task in state["tasks"].values():
+            if task["state"] == "merging" and task.get("merger") == "harness":
+                task["stopHeld"] = True
+        return cancelled
+
+    def recover_stopped(self, state):
+        """After activate or resume: each open task, open spec or plan DevOps entry that lost its worker (or the
+        harness's merge hold) to a stop goes back to where `next` starts a new worker in that role."""
+        workers = state["workers"]
+        for task in state["tasks"].values():
+            if task["state"] == "implementing":
+                author = workers.get(task.get("implementer"))
+                if author and author.get("stopCancelled"):
+                    fix = task.pop("fix", None)
+                    if fix and fix.get("kind") != "resume" and not task.get("returned"):
+                        task["returned"] = fix["detail"]
+                    self.move(task, "waiting", "restarted after stop")
+            elif task["state"] == "reviewing":
+                rev = workers.get(task.get("reviewer"))
+                if rev and rev.get("stopCancelled"):
+                    self.move(task, "review_needed", "restarted after stop")
+            elif task["state"] == "merging":
+                if task.pop("stopHeld", False):
+                    task.pop("merger", None)
+                    self.move(task, "confirmed", "restarted after stop")
+                else:
+                    dev = workers.get(task.get("devops"))
+                    if dev and dev.get("stopCancelled"):
+                        if not state.get("ciOn", True) and task.get("job") == "triage":
+                            task.pop("ciFailed", None)
+                            task.pop("job", None)
+                        self.devops_back(state, task["plan"], task, "restarted after stop")
+        for spec in (state.get("specs") or {}).values():
+            if spec["state"] == "writing":
+                lead = workers.get(spec.get("lead"))
+                if lead and lead.get("stopCancelled"):
+                    spec.pop("fix", None)
+                    self.move(spec, "waiting", "restarted after stop")
+        for name, entry in list(state["devops"].items()):
+            dev = workers.get(entry.get("worker"))
+            if dev and dev.get("stopCancelled"):
+                state["devops"][name] = {"worker": None, "state": "none"}
+
+    def apply_control(self, config, state, req, tell=True):
+        """Apply a validated control action (activate, pause, resume or stop) to state. Stopping cancels every working
+        worker and withdraws unmade starts while keeping tasks, specs and PRs; activating or resuming starts new
+        workers for open work that lost its worker to a stop."""
         action = req.get("action")
         require(action in {"activate", "pause", "resume", "stop"}, "action is activate, pause, resume or stop")
+        was = state["control"]
         state["control"] = {"activate": "active", "resume": "active", "pause": "paused", "stop": "stopped"}[action]
+        if action == "stop":
+            if was == "stopped":
+                return {"control": "stopped", "cancelled": 0}
+            cancelled = self.stop_workers(state)
+            if tell:
+                if cancelled:
+                    state["tell"].append(
+                        f"Stopped the workflow: cancelled {cancelled} running worker{'s' if cancelled != 1 else ''}.")
+                else:
+                    state["tell"].append("Stopped the workflow: no running workers to cancel.")
+            return {"control": "stopped", "cancelled": cancelled}
+        if action in {"activate", "resume"}:
+            self.recover_stopped(state)
         return {"control": state["control"]}
 
     def control(self, project, req):
@@ -1800,9 +1875,15 @@ class Flow:
                     and self.quiet_act(state, worker, self.owing(state, worker)) == "replace":
                 task = self.owing(state, worker)
                 back.add((worker["role"], task and task["id"]))
-        ready |= {task_id for role, task_id in back if role in AUTHORS}
+        fix_restarts = {t["id"] for t in state["tasks"].values()
+                        if t["state"] == "implementing" and t.get("fix")
+                        and (state["workers"].get(t.get("implementer")) or {}).get("state") == "cancelled"}
+        spec_fix_restarts = {name for name, spec in (state.get("specs") or {}).items()
+                             if spec["state"] == "writing" and spec.get("fix")
+                             and (state["workers"].get(spec.get("lead")) or {}).get("state") == "cancelled"}
+        ready |= {task_id for role, task_id in back if role in AUTHORS} | fix_restarts
         leads = sorted({name for name, spec in (state.get("specs") or {}).items() if spec["state"] == "waiting"}
-                       | {name for role, name in back if role == "lead"})
+                       | {name for role, name in back if role == "lead"} | spec_fix_restarts)
         if state["control"] == "active":
             gh = self.hub_for(config["github"]["repo"])
             for task in state["tasks"].values():
@@ -1898,18 +1979,38 @@ class Flow:
                                 self.approve_unreviewed(state, task, task["pr"], task["head"], reason)
                                 self.confirm(state, task, pr, checks)
                                 if task["state"] == "implementing" and task.get("fix"):
-                                    self.send_fix(config, state, task)
+                                    if (state["workers"].get(task.get("implementer")) or {}).get("state") == "cancelled":
+                                        fix = task.pop("fix")
+                                        if fix.get("kind") != "resume":
+                                            task["returned"] = fix["detail"]
+                                        self.move(task, "waiting", "previous worker was cancelled")
+                                    else:
+                                        self.send_fix(config, state, task)
                         elif not held(task, "reviewer", label):
                             self.start_reviewer(config, state, task, choices.get(("reviewer", task["id"])))
                     elif task["state"] == "approved" and task["id"] in facts and facts[task["id"]][0] == task["rev"]:
                         self.confirm(state, task, *facts[task["id"]][1:])
                     elif task["state"] == "implementing" and task.get("fix"):
-                        self.send_fix(config, state, task)
+                        if (state["workers"].get(task.get("implementer")) or {}).get("state") == "cancelled":
+                            fix = task.pop("fix")
+                            if fix.get("kind") != "resume":
+                                task["returned"] = fix["detail"]
+                            self.move(task, "waiting", "previous worker was cancelled")
+                            if not held(task, maker(task), label):
+                                self.start_implementer(config, state, task, choices.get((maker(task), task["id"])))
+                        else:
+                            self.send_fix(config, state, task)
                 for spec in (state.get("specs") or {}).values():
                     if spec["state"] == "waiting" and not held(spec, "lead", f"The spec of plan {spec['plan']}"):
                         self.start_lead(config, state, spec, choices.get(("lead", spec["id"])))
                     elif spec["state"] == "writing" and spec.get("fix"):
-                        self.send_spec_fix(state, spec)
+                        if (state["workers"].get(spec.get("lead")) or {}).get("state") == "cancelled":
+                            spec.pop("fix")
+                            self.move(spec, "waiting", "previous lead was cancelled")
+                            if not held(spec, "lead", f"The spec of plan {spec['plan']}"):
+                                self.start_lead(config, state, spec, choices.get(("lead", spec["id"])))
+                        else:
+                            self.send_spec_fix(state, spec)
                 self.call_devops(config, state, choices.get("devops"), lambda entry, name: held(entry, "devops", f"Plan {name}"))
             summary = self.stop_summary(state)
             calls = list(state["calls"].values())
@@ -1977,6 +2078,8 @@ class Flow:
         def change(config, state):
             for worker in state["workers"].values():
                 if run in worker["taskIds"]:
+                    if worker.get("stopCancelled"):
+                        return {"worker": worker["id"], "new": False}
                     if until and not passed(until):
                         learn(config, state, worker, until, account)
                     if self.interrupt_end(worker, run, req.get("at")):
@@ -2864,6 +2967,7 @@ class Flow:
 
     def worker(self, command, args):
         project, worker = self.find_worker(args["worker"], args["token"])
+        require(not worker.get("stopCancelled"), "This worker was cancelled when the workflow stopped; end your turn")
         handler = {"pr": self.pr, "stuck": self.stuck, "waits": self.waits, "review": self.review, "take": self.take,
                    "update": self.update, "merge": self.merge, "failed": self.failed, "pipeline": self.pipeline,
                    "submit": self.submit, "unchanged": self.unchanged}.get(command)
@@ -3463,7 +3567,7 @@ class Flow:
         which no `next` has acted on yet. Once per set of such ends."""
         config, state = self.load(project)
         due = sorted(f"{w['id']}@{w['ended']['taskId']}" for w in state["workers"].values()
-                     if (w.get("ended") or {}).get("late") and not w["ended"].get("seen"))
+                     if w["state"] != "cancelled" and (w.get("ended") or {}).get("late") and not w["ended"].get("seen"))
         key = ",".join(due)
         if state["control"] != "active" or not due or state.get("lateWoken") == key:
             return {"send": False}
@@ -3475,7 +3579,8 @@ class Flow:
         """The watcher's check: the orchestrator's own turn `run` stopped at its usage limit, which has reset, and work
         waits for its `next` (a worker's end no `next` acted on, or calls from next not yet made). Once per such turn."""
         config, state = self.load(project)
-        owed = state["calls"] or any(w.get("ended") and not w["ended"].get("seen") for w in state["workers"].values())
+        owed = state["calls"] or any(w["state"] != "cancelled" and w.get("ended") and not w["ended"].get("seen")
+                                     for w in state["workers"].values())
         if state["control"] != "active" or not run or not owed or state.get("stallWoken") == run:
             return {"send": False}
         return {"send": True, "key": run, "message": (
@@ -3772,7 +3877,8 @@ def implementer_brief(config, state, task, worker):
                  f"git fetch origin {task['branch']} && git reset --hard origin/{task['branch']}.{came_back}",
                  f"When the work is done: commit and git push origin HEAD:{task['branch']}.")
     else:
-        start = (f"Your checkout is new. Start with: git fetch origin {branch} && git reset --hard origin/{branch}",
+        extra = f" {task['returned']}" if task.get("returned") else ""
+        start = (f"Your checkout is new. Start with: git fetch origin {branch} && git reset --hard origin/{branch}{extra}",
                  f"When the work is done: commit, git push -u origin HEAD, then gh pr create --base {branch} "
                  f"--title \"{task['plan']}: {task['task']}\" with a body saying what changed, why, and how you checked it, "
                  f"and a Decisions section.")

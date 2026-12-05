@@ -3,12 +3,12 @@
 While T3 runs, every INTERVAL seconds, it reads T3's database read-only for each working worker's latest activity. A
 worker whose T3 run is still going but has not moved for its binding's quietMinutes gets the orchestrator one message per
 quiet spell naming it. While the binding is active, that wake's `next` replaces the worker without the user, once per
-piece of work; when the replacement goes quiet too, its task is blocked for the user (Flow.quiet). A paused or stopped
-binding replaces nobody: the quiet worker is only told to the user.
+piece of work; when the replacement goes quiet too, its task is blocked for the user (Flow.quiet). A paused binding
+replaces nobody: the quiet worker is only told to the user. A stopped binding has already cancelled its running workers.
 A working worker that has waited WAIT_MINUTES for the user's approval (of a command, say) gets the orchestrator one
 message too. While the binding is active, that wake's `next` interrupts the worker's waiting turn and tells it to go
 on without the approval, once per job (Flow.move_on); it keeps its thread and its work, and nobody replaces it. A
-paused or stopped binding moves nobody on: the wait is only told to the user.
+paused binding moves nobody on: the wait is only told to the user.
 A worker whose run ended is not watched: T3 wakes the orchestrator for that, and its hook records the end. An end the
 hook missed (T3 reworded its notice, say) is recorded once its notice is LATE old, and the orchestrator is woken once
 for it (Flow.late_wake). An orchestrator whose own turn stopped at its usage limit is woken once that limit resets,

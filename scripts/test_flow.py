@@ -3746,7 +3746,7 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(step["ok"])
         dash_lines = [line for line in step["tell"] if line.startswith("From the dashboard:")]
         self.assertEqual(len(dash_lines), 15, dash_lines)
-        self.assertEqual([c for c in step["calls"] if c["tool"] == "task_cancel"], [], "stop cancels no workers")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel"], "stop cancels the running worker")
         again = self.orchestrator("next")
         self.assertEqual([line for line in again["tell"] if line.startswith("From the dashboard:")], [])
 
@@ -3841,6 +3841,347 @@ class FlowTests(unittest.TestCase):
         self.t3_caches(goose=GOOSE_LIST[:1], claude=None, codex=None, antigravity=None)
         fresh = flow.Flow.catalog()
         self.assertEqual([(m["provider"], m["model"]) for m in fresh["models"]], [("goose", "qwen/qwen3.8-flash")])
+
+    # Stop cancels running workers and restarts open work after activate or resume.
+
+    def test_stop_cancels_working_workers_of_every_role_withdraws_unmade_starts_and_tells_once(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        self.bind(docs=True)
+        # Plan M29: one merged task (all its workers ended) so M29 starts a working docs worker.
+        self.assertTrue(self.orchestrator("queue_set", plans=[{"plan": "M29", "owns": ["src/"], "tasks": [
+            {"task": "Seed M29", "brief": "Seed."}]}])["ok"])
+        (seed,) = self.start()
+        ws, toks, trees = self.implement(seed, "export const seed = 1;\n", 1)
+        self.assertTrue(self.worker("pr", ws, toks, "--pr", "1", path=trees)["ok"])
+        self.end(seed)
+        (seed_rev,) = self.start()
+        self.green(git(trees, "rev-parse", "HEAD"))
+        self.approve(seed_rev, trees)
+        self.end(seed_rev)
+        (seed_dev,) = self.start()
+        self.assertEqual(self.worker("take", *worker_command(seed_dev))["job"], "merge")
+        self.assertTrue(self.worker("merge", *worker_command(seed_dev))["ok"])
+        self.end(seed_dev)
+        (docs_call,) = self.start()
+        self.assertEqual(self.stored()["workers"][docs_call["worker"]]["role"], "docs")
+        # Plan M30: implementer (Task A), reviewer (Task B), DevOps (Task C), and an unmade start (Task D).
+        self.assertTrue(self.orchestrator("queue_edit", plans=[{"plan": "M30", "owns": ["src/"], "tasks": [
+            {"task": "Task A", "brief": "A."},
+            {"task": "Task B", "brief": "B."},
+            {"task": "Task C", "brief": "C."}]}], noSpec="No spec.")["ok"])
+        impl_a, impl_b, impl_c = self.start()
+        # Drive Task B into reviewing (reviewer working).
+        wb, tokb, treeb = self.work(impl_b, {"src/b.ts": "export const b = 1;\n"})
+        self.hub.open(2, f"t3/{wb}", ["src/b.ts"])
+        self.assertTrue(self.worker("pr", wb, tokb, "--pr", "2", path=treeb)["ok"])
+        self.end(impl_b)
+        # Drive Task C into merging held by DevOps (devops working).
+        wc, tokc, treec = self.work(impl_c, {"src/c.ts": "export const c = 1;\n"})
+        self.hub.open(3, f"t3/{wc}", ["src/c.ts"])
+        self.assertTrue(self.worker("pr", wc, tokc, "--pr", "3", path=treec)["ok"])
+        self.end(impl_c)
+        rev_b, rev_c = self.start()
+        head_c = git(treec, "rev-parse", "HEAD")
+        self.green(head_c)
+        self.approve(rev_c, treec)
+        self.end(rev_c)
+        (devops_call,) = self.start()
+        wd, tokd = worker_command(devops_call)
+        self.assertEqual(self.worker("take", wd, tokd)["job"], "merge")
+        # Spec M31: working lead.
+        self.assertTrue(self.orchestrator("spec", plan="M31", request="Plan M31.")["ok"])
+        (lead_call,) = self.start()
+        # Task D: prepared by next, start call NEVER made (no done).
+        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Task D", "brief": "D."}])["ok"])
+        prepared = self.orchestrator("next")
+        (unmade_d,) = prepared["calls"]
+        self.assertEqual(unmade_d["tool"], "delegate_task")
+        # Stop cancels all 5 working workers (docs, implementer, reviewer, devops, lead) and withdraws Task D's start.
+        stopped = self.orchestrator("control", action="stop", authorization="Stop the workflow now.")
+        self.assertEqual((stopped["ok"], stopped["control"], stopped["cancelled"]), (True, "stopped", 5), stopped)
+        # Tasks and specs keep their states and PRs while stopped. Nothing is dropped.
+        st = self.status()
+        by_name = {t["task"]: t for t in st["tasks"]}
+        self.assertEqual(by_name["Update the docs of M29"]["state"], "implementing")
+        self.assertEqual(by_name["Task A"]["state"], "implementing")
+        self.assertEqual((by_name["Task B"]["state"], by_name["Task B"]["pr"]), ("reviewing", 2))
+        self.assertEqual((by_name["Task C"]["state"], by_name["Task C"]["pr"]), ("merging", 3))
+        self.assertEqual(by_name["Task D"]["state"], "implementing")
+        self.assertEqual(st["specs"], [{"plan": "M31", "state": "writing", "lead": lead_call["worker"], "goal": None}])
+        # next returns one task_cancel for each of the 5 working workers, withdraws unmade_d, and tells once.
+        step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel"] * 5)
+        expected_workers = {docs_call["worker"], impl_a["worker"], rev_b["worker"], devops_call["worker"], lead_call["worker"]}
+        self.assertEqual({c["worker"] for c in step["calls"]}, expected_workers)
+        self.assertNotIn(unmade_d["worker"], {c["worker"] for c in step["calls"]}, "prepared worker is withdrawn")
+        self.assertEqual(step["tell"], ["Stopped the workflow: cancelled 5 running workers."])
+        self.assertTrue(self.orchestrator("done", results=[{"call": c["call"]} for c in step["calls"]])["ok"])
+        again = self.orchestrator("next")
+        self.assertEqual((again["calls"], again["tell"]), ([], []))
+        # Stopping an already stopped binding cancels nothing more and tells nothing more.
+        second_stop = self.orchestrator("control", action="stop", authorization="Stop again.")
+        self.assertEqual((second_stop["ok"], second_stop["control"], second_stop["cancelled"]), (True, "stopped", 0))
+        after_second = self.orchestrator("next")
+        self.assertEqual((after_second["calls"], after_second["tell"]), ([], []))
+
+    def test_stop_cancelled_worker_triggers_no_nudge_quiet_wait_quota_round_takeover_or_record(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fix login")
+        (call,) = self.start()
+        # Record both a quiet spell and an approval wait before stop so neither fires on next.
+        self.quiet(call)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            engine.waited(PROJECT, call["worker"], "req-1", "command", "2026-11-23T09:00:00Z")
+        finally:
+            engine.close()
+        stopped = self.orchestrator("control", action="stop", authorization="Stop.")
+        self.assertEqual((stopped["ok"], stopped["cancelled"]), (True, 1))
+        # Cancel calls delivered and recorded.
+        (cancel,) = self.start()
+        self.assertEqual(cancel["tool"], "task_cancel")
+        # Stop-cancelled worker cannot report worker commands.
+        w, tok = worker_command(call)
+        refused = self.worker("stuck", w, tok, "--why", "Should be refused")
+        self.assertFalse(refused["ok"])
+        self.assertIn("stopped", refused["error"])
+        # T3 delivers cancelled, quota-failed, and plain completed notices for the cancelled worker: all ignored.
+        for status, text in (("cancelled", "Cancelled."), ("failed", QUOTA_STOP), ("completed", "Done.")):
+            res = self.orchestrator("ended", taskId=self.runs[call["call"]], status=status, text=text)
+            self.assertEqual((res["ok"], res["new"]), (True, False))
+        # next produces no nudge, no replacement, no blocked task, no quota limit learned.
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+        st = self.stored()
+        task = st["tasks"]["t1"]
+        self.assertEqual(task["state"], "implementing")
+        self.assertFalse(st.get("limits"), "no quota learned from stop-cancelled worker")
+        self.assertFalse(task.get("stops"), "nothing added to task stops for the record")
+        self.assertFalse(task.get("quietReplaced"), "no quiet replacement counted")
+        self.assertEqual(task.get("rounds", 0), 0, "no review round used")
+        self.assertFalse(task.get("takenOver"), "no takeover counted")
+        # Even if dropped while stopped, nothing is added to the record for the stop-cancelled worker.
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix login")["ok"])
+        self.assertEqual(record.lines(self.db.parent / "record.sqlite3", "implementer"), {})
+
+    def test_stop_on_paused_binding_cancels_workers_while_pause_keeps_them_working(self):
+        self.bind()
+        self.queue("Task A", "Task B")
+        (a,) = [self.start()[0]]
+        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Task C", "brief": "C."}])["ok"])
+        (c_unmade,) = self.orchestrator("next")["calls"]
+        self.assertEqual(c_unmade["tool"], "delegate_task")
+        # Pause cancels nobody and leaves running workers able to finish their current step.
+        self.assertTrue(self.orchestrator("control", action="pause")["ok"])
+        step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["delegate_task"], "pause withdraws/cancels nothing")
+        # Stop on the paused binding cancels the 2 working workers and withdraws Task C's unmade start.
+        stopped = self.orchestrator("control", action="stop", authorization="Stop the paused workflow.")
+        self.assertEqual((stopped["ok"], stopped["control"], stopped["cancelled"]), (True, "stopped", 2))
+        cancels = self.start()
+        self.assertEqual([c["tool"] for c in cancels], ["task_cancel", "task_cancel"])
+        self.assertEqual(self.last_step["tell"], ["Stopped the workflow: cancelled 2 running workers."])
+        self.assertEqual(self.status()["working"], [])
+
+    def test_resume_and_activate_restart_every_role_preserving_prs_and_returning_merging_to_confirmed(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fresh task", "PR task", "Review task", "DevOps task")
+        fresh_call, pr_call, rev_impl_call, dev_impl_call = self.start()
+        # Drive PR task to review -> changes requested -> implementer working on PR #7.
+        w_pr, tok_pr, tree_pr = self.work(pr_call, {"src/pr.ts": "export const p = 1;\n"})
+        self.hub.open(7, f"t3/{w_pr}", ["src/pr.ts"])
+        self.assertTrue(self.worker("pr", w_pr, tok_pr, "--pr", "7", path=tree_pr)["ok"])
+        self.end(pr_call)
+        # Drive Review task to reviewing (PR #8).
+        w_rev, tok_rev, tree_rev = self.work(rev_impl_call, {"src/rev.ts": "export const r = 1;\n"})
+        self.hub.open(8, f"t3/{w_rev}", ["src/rev.ts"])
+        self.assertTrue(self.worker("pr", w_rev, tok_rev, "--pr", "8", path=tree_rev)["ok"])
+        self.end(rev_impl_call)
+        # Drive DevOps task to merging held by DevOps (PR #9).
+        w_dev, tok_dev, tree_dev = self.work(dev_impl_call, {"src/dev.ts": "export const d = 1;\n"})
+        self.hub.open(9, f"t3/{w_dev}", ["src/dev.ts"])
+        self.assertTrue(self.worker("pr", w_dev, tok_dev, "--pr", "9", path=tree_dev)["ok"])
+        self.end(dev_impl_call)
+        rev_for_pr, rev_for_rev, rev_for_dev = self.start()
+        # Reviewer requests changes on PR task -> send_fix wakes PR task's implementer.
+        self.assertTrue(self.worker("review", *worker_command(rev_for_pr), "--verdict", "changes",
+                                    "--sha", git(tree_pr, "rev-parse", "HEAD"))["ok"])
+        self.end(rev_for_pr)
+        # Reviewer approves DevOps task -> DevOps starts and takes PR #9 into merging.
+        self.green(git(tree_dev, "rev-parse", "HEAD"))
+        self.approve(rev_for_dev, tree_dev)
+        self.end(rev_for_dev)
+        calls = self.start()
+        (fix_call,) = [c for c in calls if c["tool"] == "t3_thread_send"]
+        (devops_call,) = [c for c in calls if c["tool"] == "delegate_task"]
+        wd, tokd = worker_command(devops_call)
+        self.assertEqual(self.worker("take", wd, tokd)["job"], "merge")
+        # Also open a spec with a working lead.
+        self.assertTrue(self.orchestrator("spec", plan="M31", request="Add search.")["ok"])
+        (lead_call,) = self.start()
+        # Stop cancels all 5 working workers (fresh impl, pr impl, reviewer, devops, lead).
+        stopped = self.orchestrator("control", action="stop", authorization="Stop.")
+        self.assertEqual(stopped["cancelled"], 5)
+        self.assertEqual(len(self.start()), 5)
+        # Resume recovers every task/spec; next starts fresh workers in each role with the usual start lines.
+        self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
+        by_name = {t["task"]: t for t in self.status()["tasks"]}
+        self.assertEqual(by_name["DevOps task"]["state"], "confirmed", "merging task returns to confirmed")
+        self.assertEqual(by_name["PR task"]["pr"], 7, "PR is preserved")
+        restarted = self.start()
+        self.assertEqual(len(restarted), 5)
+        self.assertTrue(all(c["tool"] == "delegate_task" for c in restarted))
+        by_title = {c["arguments"]["title"]: c for c in restarted}
+        # Fresh task starts afresh.
+        self.assertIn("Your checkout is new", by_title["M30: Fresh task"]["arguments"]["task"])
+        # PR task carries on from PR #7 without counting an extra review round or takeover.
+        pr_brief = by_title["M30: PR task"]["arguments"]["task"]
+        self.assertIn("PR #7 already holds this task's work", pr_brief)
+        self.assertIn("It came back because: The reviewer asked for changes on PR #7.", pr_brief)
+        self.assertEqual(self.stored()["tasks"]["t2"]["rounds"], 1)
+        self.assertFalse(self.stored()["tasks"]["t2"].get("takenOver"))
+        # Review task starts a new reviewer.
+        self.assertIn("Review PR #8", by_title["Review M30: Review task"]["arguments"]["task"])
+        # Lead starts again for M31.
+        self.assertIn("You are the lead of plan M31", by_title["Lead: M31"]["arguments"]["task"])
+        # Plan's DevOps worker starts again for confirmed work.
+        self.assertIn("You are the DevOps worker for plan M30", by_title["DevOps: M30"]["arguments"]["task"])
+        # Usual start lines tell the user.
+        self.assertEqual(len(self.last_done["tell"]), 5, self.last_done["tell"])
+        self.assertTrue(any("Implementer for Fresh task (M30) started" in line for line in self.last_done["tell"]))
+        self.assertTrue(any("Implementer for PR task (M30) started" in line for line in self.last_done["tell"]))
+        self.assertTrue(any("Reviewer for Review task (M30) started" in line for line in self.last_done["tell"]))
+        self.assertTrue(any("Lead for plan M31 started" in line for line in self.last_done["tell"]))
+        self.assertTrue(any("DevOps for plan M30 started" in line for line in self.last_done["tell"]))
+        # Also verify activate (not just resume) restarts after a second stop.
+        self.assertEqual(self.orchestrator("control", action="stop", authorization="Stop again.")["cancelled"], 5)
+        self.assertEqual(len(self.start()), 5)
+        self.assertTrue(self.orchestrator("control", action="activate", authorization="Activate again.")["ok"])
+        again = self.start()
+        self.assertEqual(len(again), 5)
+        self.assertTrue(all(c["tool"] == "delegate_task" for c in again))
+
+    def test_harness_merging_task_and_idle_plan_devops_recover_after_stop_and_activate(self):
+        self.bind(devops=False)
+        self.queue("Harness task")
+        (call,) = self.start()
+        w, tok, tree = self.work(call, {"src/login.ts": "export const h = 1;\n"})
+        self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+        self.end(call)
+        (rev,) = self.start()
+        head = git(tree, "rev-parse", "HEAD")
+        self.hub.checks_on[head] = {"acceptance": "pending"}
+        self.approve(rev, tree)
+        self.end(rev)
+        self.start()  # confirm -> confirmed
+        self.start()  # harness_merges moves it to merging while CI is pending
+        self.assertEqual(self.status()["tasks"][0]["state"], "merging")
+        # Stop keeps it in merging; activate returns it to confirmed; next resumes and merges when CI turns green.
+        stopped = self.orchestrator("control", action="stop", authorization="Stop.")
+        self.assertEqual((stopped["ok"], stopped["cancelled"]), (True, 0))
+        self.assertEqual(self.status()["tasks"][0]["state"], "merging")
+        self.assertTrue(self.orchestrator("control", action="activate", authorization="Activate.")["ok"])
+        self.assertEqual(self.status()["tasks"][0]["state"], "confirmed")
+        self.green(head)
+        self.start()
+        self.assertEqual(self.hub.merged, [7])
+        self.assertEqual(self.status()["tasks"][0]["state"], "merged")
+
+    def test_devops_worker_cancelled_without_merging_task_starts_again_when_work_arrives(self):
+        self.bind()
+        self.queue("First", "Second")
+        first, second = self.start()
+        w1, tok1, tree1 = self.work(first, {"src/a.ts": "export const a = 1;\n"})
+        self.hub.open(7, f"t3/{w1}", ["src/a.ts"])
+        self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+        self.end(first)
+        (rev1,) = self.start()
+        self.green(git(tree1, "rev-parse", "HEAD"))
+        self.approve(rev1, tree1)
+        self.end(rev1)
+        (devops,) = self.start()
+        wd, tokd = worker_command(devops)
+        self.assertEqual(self.worker("take", wd, tokd)["job"], "merge")
+        self.assertTrue(self.worker("update", wd, tokd)["ok"])
+        self.assertTrue(self.worker("merge", wd, tokd)["ok"])
+        # DevOps reported its merge but its turn has not ended yet when stop cancels it (along with Second's implementer).
+        stopped = self.orchestrator("control", action="stop", authorization="Stop.")
+        self.assertEqual(stopped["cancelled"], 2)
+        self.assertEqual(len(self.start()), 2)
+        self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
+        # No confirmed task yet, so only Second's new implementer starts — not DevOps.
+        (second2,) = self.start()
+        self.assertEqual(self.stored()["workers"][second2["worker"]]["role"], "implementer")
+        # Once Second is approved and confirmed, a new DevOps worker starts for plan M30.
+        w2, tok2, tree2 = self.work(second2, {"src/b.ts": "export const b = 1;\n"})
+        self.hub.open(8, f"t3/{w2}", ["src/b.ts"])
+        self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
+        self.end(second2)
+        (rev2,) = self.start()
+        self.green(git(tree2, "rev-parse", "HEAD"))
+        self.approve(rev2, tree2)
+        self.end(rev2)
+        (devops2,) = self.start()
+        self.assertEqual(self.stored()["workers"][devops2["worker"]]["role"], "devops")
+        self.assertNotEqual(devops2["worker"], devops["worker"])
+
+    def test_pr_returned_after_implementer_was_cancelled_on_stop_starts_new_implementer(self):
+        self.bind()
+        self.queue("Fix login")
+        (impl,) = self.start()
+        w, tok, tree = self.work(impl, {"src/login.ts": "export const a = 2;\n"})
+        self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+        # Implementer's turn has not ended yet when stop cancels it (task is already in review_needed).
+        self.assertEqual(self.orchestrator("control", action="stop", authorization="Stop.")["cancelled"], 1)
+        self.assertEqual([c["tool"] for c in self.start()], ["task_cancel"])
+        self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
+        (rev,) = self.start()
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+                                    "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        self.end(rev)
+        # Cannot follow up to cancelled implementer: starts a new implementer carrying on from PR #7.
+        (fresh,) = self.start()
+        self.assertEqual(fresh["tool"], "delegate_task")
+        self.assertNotEqual(fresh["worker"], impl["worker"])
+        self.assertIn("PR #7 already holds this task's work", fresh["arguments"]["task"])
+        self.assertIn("The reviewer asked for changes on PR #7", fresh["arguments"]["task"])
+
+    def test_docs_worker_restarts_after_stop_both_without_and_with_pr(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        (docs,) = self.to_docs()
+        # End earlier workers from to_docs so only the docs worker is working.
+        for wid, w in self.stored()["workers"].items():
+            if wid != docs["worker"] and w["state"] == "working":
+                self.orchestrator("ended", taskId=w["taskIds"][-1], status="completed")
+        self.start()
+        # Stop without a PR -> resume starts a fresh docs worker.
+        self.assertEqual(self.orchestrator("control", action="stop", authorization="Stop.")["cancelled"], 1)
+        self.assertEqual([c["tool"] for c in self.start()], ["task_cancel"])
+        self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
+        (docs2,) = self.start()
+        self.assertEqual(self.stored()["workers"][docs2["worker"]]["role"], "docs")
+        self.assertIn("Your checkout is new", docs2["arguments"]["task"])
+        self.assertTrue(any("Docs worker for plan M30 started" in line for line in self.last_done["tell"]))
+        # Open PR #8, reviewer asks for changes -> docs worker working on PR #8 -> stop & activate carries on from PR #8.
+        wd, tokd, treed = self.work(docs2, {"README.md": "# App\nDocs.\n"})
+        self.hub.open(8, f"t3/{wd}", ["README.md"])
+        self.assertTrue(self.worker("pr", wd, tokd, "--pr", "8", path=treed)["ok"])
+        self.end(docs2)
+        (rev,) = self.start()
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+                                    "--sha", git(treed, "rev-parse", "HEAD"))["ok"])
+        self.end(rev)
+        (fix,) = self.start()
+        self.assertEqual(fix["tool"], "t3_thread_send")
+        self.assertEqual(self.orchestrator("control", action="stop", authorization="Stop.")["cancelled"], 1)
+        self.assertEqual([c["tool"] for c in self.start()], ["task_cancel"])
+        self.assertTrue(self.orchestrator("control", action="activate", authorization="Activate.")["ok"])
+        (docs3,) = self.start()
+        self.assertEqual(self.stored()["workers"][docs3["worker"]]["role"], "docs")
+        self.assertIn("PR #8 already holds this task's work", docs3["arguments"]["task"])
 
 
 class QuotaTests(unittest.TestCase):
