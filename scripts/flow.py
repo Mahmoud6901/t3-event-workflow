@@ -993,11 +993,19 @@ class Flow:
         self.db.execute("BEGIN IMMEDIATE")
         self.finished = []
         try:
+            raw_row = self.db.execute("SELECT config FROM projects WHERE id=?", (project,)).fetchone()
+            require(raw_row, f"Project {project} has no binding")
+            raw_config = json.loads(raw_row[0])
             config, state = self.load(project)
             result = change(config, state)
             rows = [row for task_id in dict.fromkeys(self.finished) for row in tally(state, state["tasks"][task_id])]
             state["version"] += 1
-            self.db.execute("UPDATE projects SET state=? WHERE id=?", (store.packed(state), project))
+            if config.get("quietMinutes") != raw_config.get("quietMinutes"):
+                raw_config["quietMinutes"] = config["quietMinutes"]
+                self.db.execute("UPDATE projects SET config=?, state=? WHERE id=?",
+                                (store.packed(raw_config), store.packed(state), project))
+            else:
+                self.db.execute("UPDATE projects SET state=? WHERE id=?", (store.packed(state), project))
             self.db.execute("INSERT INTO audit(project,operation,version,detail) VALUES (?,?,?,?)",
                             (project, op, state["version"], store.packed(result if isinstance(result, dict) else {})))
             self.db.commit()
@@ -1043,7 +1051,7 @@ class Flow:
         handler = {"control": self.control, "queue_set": self.queue_set, "next": self.next, "done": self.done,
                    "status": self.status, "answer": self.answer, "ended": self.ended, "restart": self.restart,
                    "queue_edit": self.queue_edit, "setup_github": self.setup_github, "pick": self.pick,
-                   "lead": self.lead, "reviewer": self.reviewer, "skip": self.skip,
+                   "lead": self.lead, "reviewer": self.reviewer, "skip": self.skip, "quiet": self.quiet_minutes,
                    "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs}.get(op)
         require(handler, f"Unknown operation {op}")
         return handler(project, req)
@@ -1246,6 +1254,19 @@ class Flow:
         require(isinstance(on, bool), "on is true or false")
         text(req.get("authorization"), "authorization (the user's own words)")
         return self.transact(project, lambda config, state: self.apply_skip(state, role, on, req), "skip")
+
+    @staticmethod
+    def apply_quiet(config, req):
+        """Apply a validated quietMinutes change to config."""
+        minutes = req.get("minutes")
+        require(type(minutes) is int and minutes >= 1, "quietMinutes must be a whole number of minutes")
+        config["quietMinutes"] = minutes
+        return {"quietMinutes": minutes}
+
+    def quiet_minutes(self, project, req):
+        """Change the binding's quietMinutes from the watcher's next pass."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_quiet(config, req), "quiet")
 
     def devops(self, project, req):
         """The user turns DevOps on or off for plans that start from now on; running plans keep the mode they started with."""
@@ -2337,6 +2358,7 @@ class Flow:
                 "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
                 "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [],
+                "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
                 "skips": {"plans": {name: ["docs"] for name, p in state["plans"].items() if p.get("skipDocs")},
                           "tasks": {t["id"]: list(t["skips"]) for t in state["tasks"].values() if t.get("skips")}},
                 "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],

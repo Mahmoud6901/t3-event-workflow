@@ -3670,6 +3670,25 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.status()["models"]["implementer"],
                          {"models": list(flow.PAIR), "modelSource": "default", "effort": "xhigh", "effortSource": "default"})
 
+    # Quiet minutes.
+
+    def test_quiet_changes_quiet_minutes_within_bounds_for_the_watchers_next_pass(self):
+        self.bind()
+        self.assertEqual(self.status()["quietMinutes"], flow.QUIET_MINUTES)
+        self.assertFalse(self.orchestrator("quiet", minutes=45)["ok"], "needs authorization")
+        for bad in (0, -5, 1.5, True, "45", None):
+            self.assertFalse(self.orchestrator("quiet", minutes=bad, authorization="Set quiet minutes.")["ok"], repr(bad))
+        changed = self.orchestrator("quiet", minutes=45, authorization="Wait 45 minutes before replacing quiet workers.")
+        self.assertEqual((changed["ok"], changed["quietMinutes"]), (True, 45))
+        self.assertEqual(self.status()["quietMinutes"], 45)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            (_, config, _), = engine.projects()
+            self.assertEqual(config["quietMinutes"], 45)
+            self.assertNotIn("models", config, "stored config stays clean without runtime-only keys")
+        finally:
+            engine.close()
+
 
 class QuotaTests(unittest.TestCase):
     """How the end of a failed run, as T3's wake notice gives it, tells a quota from any other failure, and its reset."""
