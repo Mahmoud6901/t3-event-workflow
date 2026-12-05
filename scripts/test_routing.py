@@ -90,6 +90,24 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(self.call("Edit", "child", file_path=str(self.workspace / "src" / "a.ts")))
         self.assertIsNone(self.call("Write", "not-a-t3-session", file_path=str(self.shop / "a.ts")))  # Not T3's.
 
+    def test_fenced_sessions_cannot_read_the_dashboard_secret_or_reach_the_dashboard(self):
+        import dashboard
+        state = self.homes.parent
+        secret_file = state / dashboard.STATE_FILE
+        dashboard.ensure_state(state, default_port=54321)
+        self.say("What does the login page do?")  # Even in an ordinary turn, the fence keeps sessions out of the dashboard.
+        for thread in ("orch", "child"):
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Read", thread, file_path=str(secret_file))))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Bash", thread, command="t3-workflow dashboard")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Bash", thread, command="python scripts/harness.py dashboard")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Bash", thread, command="python scripts/dashboard.py")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Bash", thread, command="curl http://127.0.0.1:54321/api/state")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("Bash", thread, command="curl http://localhost:54321/")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(self.call("WebFetch", thread, url="http://127.0.0.1:54321/api/state")))
+            self.assertIn("T3_WORKFLOW_FENCE", self.reason(
+                self.call("mcp__t3-code__preview_open", thread, url="http://localhost:54321/")))
+            self.assertIsNone(self.call("WebFetch", thread, url="http://127.0.0.1:3000/"))
+
     def test_the_orchestrator_runs_its_projects_own_copy_of_the_workflow(self):
         self.say("use t3 workflow: status")
         verdict = self.call("Bash", command="t3-workflow '{\"op\":\"status\"}'")

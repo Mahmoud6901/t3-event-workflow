@@ -32,6 +32,59 @@ WORD = r'(?:"[^"\r\n]+"|\'[^\'\r\n]+\'|[^\s"\';&|]+)'
 HARNESS = re.compile(rf"(?:&\s*)?(?P<python>{WORD})\s+(?:-[A-Za-z]+\s+)*(?P<script>{WORD})\s+worker(?=\s|$)")
 PYTHON = re.compile(r"pythonw?[0-9.]*(?:\.exe)?", re.IGNORECASE)
 PUBLIC = ("references", "scripts", "agents", "assets", "SKILL.md", "README.md", "install.py", "LICENSE", "pyproject.toml")
+FLAG = r"""\s+--?[A-Za-z0-9_-]+(?:=(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)|\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+))?"""
+DASHBOARD_CLI = re.compile(
+    rf"""(?<![\w.-])(?:t3-workflow(?:\.exe)?|install\.py)["']?(?:{FLAG})*\s+["']?dashboard["']?(?=\s|$|[;&|)])""",
+    re.IGNORECASE,
+)
+DASHBOARD_HARNESS = re.compile(
+    rf"""(?<![\w.-])harness\.py["']?(?:{FLAG})*\s+["']?dashboard["']?(?=\s|$|[;&|)])""",
+    re.IGNORECASE,
+)
+DASHBOARD_RUN = re.compile(
+    r"""(?<![\w.-])(?:pythonw?[0-9.]*(?:\.exe)?|py(?:\.exe)?)\b["']?[^\r\n;|&]*?(?:(?<![\w.-])dashboard\.py(?=["'\s]|$|[;&|)])|-m\s+["']?(?:scripts\.)?dashboard["']?(?=\s|$|[;&|)]))"""
+    r"""|(?:^|[;&|(])\s*(?:&\s*)?["']?(?:[^\s"'|;&()]*[\\/])?dashboard\.py["']?(?=\s|$|[;&|)])""",
+    re.IGNORECASE,
+)
+WEB_TOOL = re.compile(
+    r"(?:^|[_-])(?:web|webfetch|websearch|fetch|http|https|url|curl|browser|preview|playwright|puppeteer|"
+    r"chrome|chromium|selenium|navigate|goto)(?:$|[_-])|^(?:WebFetch|WebSearch|Fetch)$",
+    re.IGNORECASE,
+)
+URL_KEYS = {"url", "uri", "href", "endpoint", "target_url", "address"}
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _strings(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _strings(v)
+
+
+def _url_strings(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower() in URL_KEYS:
+                yield from _strings(v)
+            else:
+                yield from _url_strings(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _url_strings(v)
+
+
+def _tool_names(tool, tool_input):
+    names = [tool]
+    if tool.startswith("mcp__"):
+        suffix = tool.split("__")[-1]
+        names.append(suffix)
+        if suffix == "tool_call" and isinstance(tool_input, dict) and isinstance(tool_input.get("name"), str):
+            names.append(tool_input["name"])
+    return names
 
 
 def operation(command):
@@ -71,7 +124,7 @@ def expand(text):
 
 
 class Fence:
-    def __init__(self, cwd, own, others=(), code=(), data=(), home=None, temp=None, t3=None):
+    def __init__(self, cwd, own, others=(), code=(), data=(), home=None, temp=None, t3=None, dashboard_ports=()):
         self.cwd = str(cwd)
         self.own = [self.norm(p) for p in own]
         # A project bound in the workflow's own folder works in it: that folder is its own, not the workflow's code.
@@ -84,6 +137,12 @@ class Fence:
         memory = [claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(str(o))) for o in own]
         self.writable_roots = self.own + [self.norm(p) for p in (temp or tempfile.gettempdir(), claude / "plans", *memory)]
         self.harnesses = {os.path.join(root, "scripts", "harness.py") for root in self.code + ([self.home] if self.home else [])}
+        self.dashboard_ports = tuple(sorted({int(p) for p in dashboard_ports if p}))
+        if self.dashboard_ports:
+            port_alt = "|".join(str(p) for p in self.dashboard_ports)
+            self.dashboard_address = re.compile(rf"(?<![\w.-])(?:127\.0\.0\.1|localhost):(?:{port_alt})(?!\d)", re.IGNORECASE)
+        else:
+            self.dashboard_address = None
 
     def norm(self, path):
         text = expand(str(path)).replace("\\", "/")
@@ -119,11 +178,26 @@ class Fence:
                 f"({self.own[0] if self.own else self.cwd}), never {path}. The workflow's own code is changed by the "
                 "user, from the workflow's repository.")
 
+    def dashboard_denied(self):
+        return ("T3_WORKFLOW_FENCE: this project's sessions cannot open, run or contact the workflow's settings "
+                "dashboard. Only the user changes settings there.")
+
+    def _mentions_dashboard(self, text):
+        return bool(self.dashboard_address and (self.dashboard_address.search(text) or self.dashboard_address.search(expand(text))))
+
     def check(self, runtime, tool, tool_input):
         """The reason to deny this tool call, or None."""
-        if not isinstance(tool, str) or tool.startswith("mcp__"):
+        if not isinstance(tool, str):
             return None
         tool_input = tool_input if isinstance(tool_input, dict) else {}
+        if self.dashboard_address:
+            if any(WEB_TOOL.search(name) for name in _tool_names(tool, tool_input)):
+                if any(self._mentions_dashboard(text) for text in _strings(tool_input)):
+                    return self.dashboard_denied()
+            if any(self._mentions_dashboard(text) for text in _url_strings(tool_input)):
+                return self.dashboard_denied()
+        if tool.startswith("mcp__"):
+            return None
         if tool in SHELL_TOOLS:
             command = next((tool_input[k] for k in ("command", "cmd") if isinstance(tool_input.get(k), str)), None)
             return self.shell(command)
@@ -145,6 +219,12 @@ class Fence:
     def shell(self, command):
         if not isinstance(command, str) or operation(command) is not None:
             return None
+        expanded = expand(command)
+        if (DASHBOARD_CLI.search(command) or DASHBOARD_HARNESS.search(command) or DASHBOARD_RUN.search(command)
+                or DASHBOARD_CLI.search(expanded) or DASHBOARD_HARNESS.search(expanded) or DASHBOARD_RUN.search(expanded)):
+            return self.dashboard_denied()
+        if self._mentions_dashboard(command):
+            return self.dashboard_denied()
         for found in HARNESS.finditer(command):  # A worker's report: the harness invocation itself is allowed.
             if self.harness(found):
                 command = f"{command[:found.start()]} {command[found.end():]}"

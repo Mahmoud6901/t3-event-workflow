@@ -21,7 +21,7 @@ class FenceTests(unittest.TestCase):
         self.python = root / "python" / "python.exe"
         self.fence = fence.Fence(cwd=self.mine, own=[self.mine, self.tree], others=[self.other], code=[self.code],
                                  data=[self.code / "state", self.code / "secrets"], home=self.home, temp=self.scratch,
-                                 t3=root / "t3" / "userdata")
+                                 t3=root / "t3" / "userdata", dashboard_ports=(47319, 51234))
 
     def check(self, tool, runtime="claude", **tool_input):
         return self.fence.check(runtime, tool, tool_input)
@@ -116,6 +116,62 @@ class FenceTests(unittest.TestCase):
         self.assertIn("T3_WORKFLOW_FENCE", self.shell(
             f"{python} {self.home / 'scripts' / 'harness.py'} worker pr --worker w1 --token abc; cat {self.other / 'a.ts'}"))
         self.assertIsNone(self.shell("t3-workflow '{\"op\":\"queue_set\",\"text\":\"compare with " + str(self.other).replace("\\", "/") + "\"}'"))
+
+    def test_dashboard_commands_secret_file_address_and_web_tools_are_denied(self):
+        secret_file = self.code / "state" / "dashboard.json"
+        self.assertIn("T3_WORKFLOW_FENCE", self.check("Read", file_path=str(secret_file)))
+        self.assertIn("T3_WORKFLOW_FENCE", self.shell(f"cat {str(secret_file).replace(chr(92), '/')}"))
+        self.assertIn("T3_WORKFLOW_FENCE", self.check("PowerShell", command=f'Get-Content "{secret_file}"'))
+
+        harness_py = str(self.code / "scripts" / "harness.py").replace("\\", "/")
+        dash_py = str(self.code / "scripts" / "dashboard.py").replace("\\", "/")
+        install_py = str(self.code / "install.py").replace("\\", "/")
+        python = str(self.python).replace("\\", "/")
+        for command in (
+            "t3-workflow dashboard",
+            't3-workflow "dashboard"',
+            "t3-workflow.exe dashboard",
+            f"{python} {install_py} dashboard",
+            f"{python} {harness_py} dashboard",
+            f'{python} -B {harness_py} --db "C:/my path/db.sqlite3" "dashboard"',
+            f"{python} -B {harness_py} --ascii dashboard",
+            "python scripts/harness.py dashboard",
+            f"{python} {dash_py}",
+            f'"{self.python}" -B "{self.code / "scripts" / "dashboard.py"}"',
+            "python scripts/dashboard.py",
+            "python -m dashboard",
+            "python -m scripts.dashboard",
+            "./scripts/dashboard.py",
+            "curl http://127.0.0.1:47319/api/state",
+            "curl http://localhost:47319/unlock?key=abc",
+            "curl http://127.0.0.1:51234/",
+            "Invoke-WebRequest http://localhost:51234/api/catalog",
+        ):
+            self.assertIn("T3_WORKFLOW_FENCE", self.shell(command), command)
+        self.assertIn("T3_WORKFLOW_FENCE", self.check("PowerShell", command="Invoke-RestMethod http://127.0.0.1:47319/api/state"))
+
+        # Reading published dashboard.py or contacting unrelated ports is still allowed.
+        self.assertIsNone(self.check("Read", file_path=str(self.code / "scripts" / "dashboard.py")))
+        self.assertIsNone(self.shell(f"cat {dash_py}"))
+        self.assertIsNone(self.shell("curl http://127.0.0.1:3000/"))
+        self.assertIsNone(self.shell("curl http://localhost:473190/"))
+
+        # Web and browser tool calls aimed at the dashboard's address are denied; other addresses are allowed.
+        for tool, kwargs in (
+            ("WebFetch", {"url": "http://127.0.0.1:47319/api/state"}),
+            ("WebFetch", {"url": "http://localhost:51234/"}),
+            ("WebSearch", {"query": "http://127.0.0.1:47319/"}),
+            ("mcp__t3-code__preview_open", {"url": "http://127.0.0.1:47319/"}),
+            ("mcp__t3-code__tool_call", {"name": "preview_open", "arguments": {"url": "http://localhost:51234/api/state"}}),
+            ("mcp__playwright__browser_navigate", {"url": "http://127.0.0.1:47319/unlock?key=x"}),
+        ):
+            self.assertIn("T3_WORKFLOW_FENCE", self.check(tool, **kwargs), (tool, kwargs))
+        for tool, kwargs in (
+            ("WebFetch", {"url": "http://localhost:3000/"}),
+            ("mcp__t3-code__preview_open", {"url": "http://127.0.0.1:8080/"}),
+            ("mcp__t3-code__tool_call", {"name": "preview_open", "arguments": {"url": "https://example.com"}}),
+        ):
+            self.assertIsNone(self.check(tool, **kwargs), (tool, kwargs))
 
 
 if __name__ == "__main__":

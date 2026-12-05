@@ -22,6 +22,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 from fence import Fence, operation  # noqa: E402 - standard library only, like this file
+import dashboard  # noqa: E402
 import harness  # noqa: E402
 import health  # noqa: E402 - standard library only, like this file
 import homes  # noqa: E402
@@ -309,7 +310,7 @@ def fence_for(cwd, workspace, home=None):
     others += [folder for config, _ in bindings() if config["workspace"] != workspace for folder in worktrees(config["workspace"])]
     return Fence(cwd, worktrees(workspace), others, code=[places.CODE],
                  data=[Path(HARNESS_DB).parent, places.SECRETS, *([HOMES] if HOMES else [])], home=home,
-                 t3=Path(NATIVE_DB).parent)
+                 t3=Path(NATIVE_DB).parent, dashboard_ports=dashboard.ports(Path(HARNESS_DB).parent))
 
 
 def delegate(home, runtime, hook, data):
