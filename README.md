@@ -114,8 +114,10 @@ Then:
 4. **Quit and reopen T3 Code.** If T3 was running during the install, run `t3-workflow install`
    again while it is closed, so goose gets the OpenRouter models T3 does not list.
 5. **In a T3 project on GitHub,** open a Claude or Codex session and say "use t3 workflow: set up this
-   project". It becomes the orchestrator, and the binding starts paused until you activate it. You
-   can move that thread between Claude and Codex models in T3 at any time.
+   project". It becomes the orchestrator, and the binding starts paused until you activate it. Pausing
+   lets running workers finish their current step; stopping also cancels running workers while keeping
+   tasks and PRs, and activating or resuming starts new workers for them. You can move that thread
+   between Claude and Codex models in T3 at any time.
 
 `t3-workflow status` shows what is installed, each project's own copy and whether it is at this
 version, the workers' worktrees the watcher removed or keeps, and any background part that keeps

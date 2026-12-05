@@ -47,7 +47,9 @@ a pipeline fix, any other chosen implementer model, or one T3 cannot hand to the
 its first 3.
 
 [harness.py](scripts/harness.py) owns every transition, and the binding lives in `state/`. Finished
-workers wake the orchestrator. One background process runs: the watcher, which notices workers that
+workers wake the orchestrator. Pausing stops new work while letting running workers finish their
+current step; stopping also cancels running workers, keeps tasks and PRs, and activating or resuming
+starts new workers for them. One background process runs: the watcher, which notices workers that
 have been quiet too long. Each is replaced once without the user; if the new one goes quiet too, its task
 waits for the user. A worker that has waited 15 minutes for the user's approval is told to go on without
 it, once per job, and keeps its work.

@@ -57,7 +57,7 @@ resume only on the user's own words (`control`), and pass those words as `author
 | "Restart <task>" (or the lead) | `restart` with their words as `authorization` (`spec` for the lead) |
 | "Drop <task>" | `queue_edit` with `drop` |
 | "Start <task> now", "<task> doesn't need <other>" | `queue_edit` with its new `after` (or its plan's `dependsOn`) and `why` |
-| Pause, resume, stop | `control` |
+| Pause, resume, stop | `control` (`pause` lets running workers finish; `stop` cancels them and keeps tasks and PRs) |
 | "Status", or "what's happening?" | `status`, then a short summary |
 | "Use <model> for the reviewer", "use <model> for <task>'s reviewer", "max effort for the implementer", "back to default" | `models` for a model, then `pick` with their words as `authorization` (`task` for one task, `efforts` for each model of the pair) |
 | "Turn the lead (or reviewer) off" (or on) | `lead` (or `reviewer`) with their words as `authorization` |

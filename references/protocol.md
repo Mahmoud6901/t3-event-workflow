@@ -16,7 +16,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | spec | `{"op":"spec","plan":"M31","request":"<the user's words>"}`, `{"op":"spec","plan":"M31","drop":true}` | `spec`, `state` |
 | answer | `{"op":"answer","ask":"a7","answer":"merge"}` | `task` or `spec`, `state` |
 | restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` | `task` or `spec`, `state` |
-| control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` |
+| control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` (`cancelled` on `stop`) |
 | status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
@@ -57,7 +57,9 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   - A stuck implementer's question takes the user's own words, sent to it.
 - **restart** gives a task a new worker in the role of the one that holds it; with `spec` (a plan), a new lead.
 - **control**: `activate`, `pause`, `resume` or `stop`. All but `pause` need the user's own words.
-  Workers start only while the binding is active. Running workers finish their current step.
+  Workers start only while the binding is active. `pause` lets running workers finish their current
+  step. `stop` also cancels running workers (through `next`) and withdraws unmade starts, while
+  keeping tasks, specs and PRs; activating or resuming starts new workers for the open work.
 - **setup_github** applies the repo settings and protection in [setup](setup.md#4-protect-the-branch),
   and needs the user's own words.
 - **pick** sets a role's model (from `models`), its effort, or both; the other stays. An effort is one of

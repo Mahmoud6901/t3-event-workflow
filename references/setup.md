@@ -158,7 +158,10 @@ Tell the user:
   them
 - that when GitHub cannot run CI, as when its billing stops Actions, "use t3 workflow: turn CI off"
   lets PRs merge on their local checks and review, and "turn CI on" brings CI back
-- that the binding is paused, and work starts once they say to activate it
+- that the binding is paused, and work starts once they say "use t3 workflow: activate"; later,
+  "use t3 workflow: pause" lets running workers finish their current step, while "use t3 workflow:
+  stop" also cancels running workers, keeps tasks and PRs, and activating or resuming starts new
+  workers
 - that they choose this thread's model and effort in T3, and can change them at any time. Any Claude
   or Codex model works: T3 keeps the thread's id when it moves between them, and the binding and its
   tasks live in the harness, not in the thread.
