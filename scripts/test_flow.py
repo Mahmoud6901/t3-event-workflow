@@ -3481,6 +3481,195 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(refused["ok"])
         self.assertIn("started", refused["error"])
 
+    # Per-task picks, family warnings, pair-model takeover, and pair efforts.
+
+    def test_per_task_pick_follows_task_then_project_then_default_and_refuses_other_roles(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind(picks={"implementer": {"model": "claude-sonnet-5-5", "effort": "medium"}})
+        self.queue("Task A", "Task B")
+        say = {"authorization": "Per-task models."}
+        self.assertFalse(self.orchestrator("pick", task="Task A", role="devops", model="claude-opus-5-5", **say)["ok"])
+        self.assertFalse(self.orchestrator("pick", task="Task A", role="lead", model="claude-opus-5-5", **say)["ok"])
+        self.assertFalse(self.orchestrator("pick", task="Task A", role="docs", model="claude-opus-5-5", **say)["ok"])
+        picked = self.orchestrator("pick", task="Task A", role="implementer", model="gpt-6.2-sol", effort="high", **say)
+        self.assertEqual((picked["ok"], picked["model"], picked["modelSource"], picked["effort"], picked["effortSource"]),
+                         (True, "gpt-6.2-sol", "task", "high", "task"), picked)
+        # Task B only overrides effort; its model still comes from the project pick.
+        picked_b = self.orchestrator("pick", task="Task B", role="implementer", effort="low", **say)
+        self.assertEqual((picked_b["ok"], picked_b["model"], picked_b["modelSource"], picked_b["effort"], picked_b["effortSource"]),
+                         (True, "claude-sonnet-5-5", "pick", "low", "task"), picked_b)
+        call_a, call_b = self.start()
+        self.assertEqual(call_a["arguments"]["target"], {"providerInstanceId": "codex", "model": "gpt-6.2-sol",
+                                                         "options": {"reasoningEffort": "high", "serviceTier": "default"}})
+        self.assertEqual(call_b["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5",
+                                                         "options": {"effort": "low"}})
+        # Clearing task A's model and effort with "default" falls back to project pick.
+        cleared = self.orchestrator("pick", task="Task A", role="implementer", model="default", effort="default", **say)
+        self.assertEqual((cleared["ok"], cleared["model"], cleared["modelSource"], cleared["effort"], cleared["effortSource"]),
+                         (True, "claude-sonnet-5-5", "pick", "medium", "pick"))
+
+    def test_a_docs_task_refuses_an_implementer_pick_and_accepts_a_reviewer_pick(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        (docs,) = self.to_docs()
+        say = {"authorization": "Docs picks."}
+        refused = self.orchestrator("pick", task="Update the docs of M30", role="implementer", model="claude-opus-5-5", **say)
+        self.assertFalse(refused["ok"])
+        self.assertIn("docs worker", refused["error"])
+        ok = self.orchestrator("pick", task="Update the docs of M30", role="reviewer", model="gemini-4-neon", effort="high", **say)
+        self.assertEqual((ok["ok"], ok["model"], ok["effort"]), (True, "gemini-4-neon", "high"), ok)
+        worker, token, tree = self.work(docs, {"README.md": "# App\nUpdated.\n"})
+        self.hub.open(8, f"t3/{worker}", ["README.md"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertEqual(review["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                                                         "options": {"thought_level": "high"}})
+
+    def test_a_task_pick_at_its_limit_uses_a_stand_in_and_returns_after_reset(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"codex": SPENT})
+        self.bind()
+        self.queue("Task A", "Task B")
+        say = {"authorization": "Use Sol."}
+        self.assertTrue(self.orchestrator("pick", task="Task A", role="implementer", model="gpt-6.2-sol", **say)["ok"])
+        self.assertTrue(self.orchestrator("pick", task="Task B", role="implementer", model="gpt-6.2-sol", **say)["ok"])
+        self.jev_answer = {"implementer": "gemini-4-neon"}
+        call_a, call_b = self.start()
+        self.assertEqual(call_a["arguments"]["target"]["model"], "gemini-4-neon")
+        self.assertTrue(any("a stand-in for gpt-6.2-sol" in line for line in self.last_done["tell"]), self.last_done["tell"])
+        # After reset, a new worker for Task A goes back to its picked model.
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.assertTrue(self.orchestrator("restart", task="Task A", authorization="Restart after reset.")["ok"])
+        cancel, fresh = self.start()
+        self.assertEqual((cancel["tool"], fresh["arguments"]["target"]["model"]), ("task_cancel", "gpt-6.2-sol"))
+
+    def test_pick_warns_when_reviewer_is_same_family_as_implementer_and_replaces_at_review(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        # Project-level pick with no tasks yet warns about family match with default reviewer Astra.
+        proj_warn = self.orchestrator("pick", role="implementer", model="gpt-6.2-astra", authorization="Use Astra.")
+        self.assertTrue(proj_warn["ok"])
+        self.assertTrue(any("gpt-6.2-astra" in w and "gemini-4-neon" in w for w in proj_warn["warn"]), proj_warn["warn"])
+        self.assertTrue(self.orchestrator("pick", role="implementer", model="default", authorization="Back to pair.")["ok"])
+        # Per-task reviewer pick of same family as task's started implementer warns and runs another family.
+        self.queue("Fix login")
+        (impl,) = self.start()  # Opus (Anthropic)
+        self.assertEqual(impl["arguments"]["target"]["model"], "claude-opus-5-5")
+        warned = self.orchestrator("pick", task="Fix login", role="reviewer", model="claude-sonnet-5-5",
+                                   authorization="Sonnet reviews Fix login.")
+        self.assertTrue(warned["ok"])
+        self.assertTrue(any("Fix login (M30)" in w and "claude-sonnet-5-5" in w and "gemini-4-neon" in w
+                            for w in warned["warn"]), warned["warn"])
+        w, tok, tree = self.work(impl, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertEqual(review["arguments"]["target"]["model"], "gemini-4-neon",
+                         "best-scored reviewer of another family replaces task's same-family reviewer")
+
+    def test_a_task_with_a_pair_model_pick_keeps_pair_takeover_while_other_task_picks_block(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        # Task picks Opus (one of PAIR), even while project has a different pick -> Neon takes over after 3 rounds!
+        self.bind(picks={"implementer": "gpt-6.2-sol"})
+        self.queue("Pair task", "Other task")
+        self.assertTrue(self.orchestrator("pick", task="Pair task", role="implementer", model="claude-opus-5-5",
+                                          authorization="Opus for Pair task.")["ok"])
+        self.assertTrue(self.orchestrator("pick", task="Other task", role="implementer", model="gpt-6.2-sol",
+                                          authorization="Sol for Other task.")["ok"])
+        call_pair, call_other = self.start()
+        self.assertEqual(call_pair["arguments"]["target"]["model"], "claude-opus-5-5")
+        self.assertEqual(call_other["arguments"]["target"]["model"], "gpt-6.2-sol")
+        # Drive Pair task through 3 change requests.
+        w1, tok1, tree1 = self.work(call_pair, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+        (rev,) = self.start()
+        for r in range(1, 4):
+            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+                                        "--sha", git(tree1, "rev-parse", "HEAD"))["ok"])
+            if r < 3:
+                (fix,) = self.start()
+                self.assertEqual(fix["tool"], "t3_thread_send")
+                (tree1 / "src" / "login.ts").write_text(f"export const name = {r + 1};\n")
+                git(tree1, "commit", "-am", f"r{r}")
+                git(tree1, "push")
+                self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+                self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+                (rev,) = self.start()
+        cancel, takeover = self.start()
+        self.assertEqual((cancel["tool"], takeover["arguments"]["target"]["model"]), ("task_cancel", "gemini-4-neon"),
+                         "other of PAIR takes over when task's own chosen model is in PAIR")
+        # Drive Other task (task pick outside PAIR) through 3 change requests -> blocked.
+        w2, tok2, tree2 = self.work(call_other, {"src/footer.ts": "export const f = 1;\n"})
+        self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
+        self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
+        (rev2,) = self.start()
+        for r in range(1, 4):
+            self.assertTrue(self.worker("review", *worker_command(rev2), "--verdict", "changes",
+                                        "--sha", git(tree2, "rev-parse", "HEAD"))["ok"])
+            if r < 3:
+                (fix,) = self.start()
+                (tree2 / "src" / "footer.ts").write_text(f"export const f = {r + 1};\n")
+                git(tree2, "commit", "-am", f"r{r}")
+                git(tree2, "push")
+                self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
+                self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
+                (rev2,) = self.start()
+        self.assertEqual(self.start(), [])
+        self.assertEqual(self.status()["tasks"][1]["state"], "blocked")
+
+    def test_effort_per_model_of_the_pair_applies_to_turns_takeover_status_and_start_lines(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        say = {"authorization": "Set pair efforts."}
+        # Refuses non-implementer, non-pair model, and an effort T3 does not offer for Neon (max).
+        self.assertFalse(self.orchestrator("pick", role="reviewer", efforts={"claude-opus-5-5": "high"}, **say)["ok"])
+        self.assertFalse(self.orchestrator("pick", role="implementer", efforts={"gpt-6.2-astra": "high"}, **say)["ok"])
+        self.assertFalse(self.orchestrator("pick", role="implementer", efforts={"gemini-4-neon": "max"}, **say)["ok"])
+        # Set Neon to high; Opus has no own effort so it uses the implementer's role effort (xhigh).
+        picked = self.orchestrator("pick", role="implementer", efforts={"gemini-4-neon": "high"}, **say)
+        self.assertTrue(picked["ok"], picked)
+        self.assertEqual(self.status()["models"]["implementer"]["efforts"],
+                         {"claude-opus-5-5": "xhigh", "gemini-4-neon": "high"})
+        # Also set Opus to ultrathink (Claude offers it).
+        self.assertTrue(self.orchestrator("pick", role="implementer",
+                                          efforts={"claude-opus-5-5": "ultrathink", "gemini-4-neon": "high"}, **say)["ok"])
+        self.assertEqual(self.status()["models"]["implementer"]["efforts"],
+                         {"claude-opus-5-5": "ultrathink", "gemini-4-neon": "high"})
+        self.queue("Task A", "Task B")
+        opus, neon = self.start()
+        self.assertEqual(opus["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5",
+                                                       "options": {"effort": "ultrathink"}})
+        self.assertEqual(neon["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                                                       "options": {"thought_level": "high"}})
+        self.assertEqual(self.last_done["tell"], [
+            "Implementer for Task A (M30) started on claude-opus-5-5 at ultrathink (taking turns with gemini-4-neon).",
+            "Implementer for Task B (M30) started on gemini-4-neon at high (taking turns with claude-opus-5-5)."])
+        # When Neon takes Task A over after 3 change requests, Neon runs at its own model's effort (high).
+        w, tok, tree = self.work(opus, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+        (rev,) = self.start()
+        for r in range(1, 4):
+            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+                                        "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+            if r < 3:
+                (fix,) = self.start()
+                (tree / "src" / "login.ts").write_text(f"export const name = {r + 1};\n")
+                git(tree, "commit", "-am", f"r{r}")
+                git(tree, "push")
+                self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+                self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+                (rev,) = self.start()
+        cancel, takeover = self.start()
+        self.assertEqual(takeover["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                                                           "options": {"thought_level": "high"}})
+        self.assertTrue(any("started on gemini-4-neon at high" in line for line in self.last_done["tell"]),
+                        self.last_done["tell"])
+        # Clearing both pair efforts with "default" returns to default status shape.
+        self.assertTrue(self.orchestrator("pick", role="implementer",
+                                          efforts={"claude-opus-5-5": "default", "gemini-4-neon": "default"}, **say)["ok"])
+        self.assertEqual(self.status()["models"]["implementer"],
+                         {"models": list(flow.PAIR), "modelSource": "default", "effort": "xhigh", "effortSource": "default"})
+
 
 class QuotaTests(unittest.TestCase):
     """How the end of a failed run, as T3's wake notice gives it, tells a quota from any other failure, and its reset."""
