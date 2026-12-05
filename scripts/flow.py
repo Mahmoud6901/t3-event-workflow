@@ -1209,90 +1209,48 @@ class Flow:
         require(op in DASHBOARD_OPS, f"The dashboard cannot run {op}")
         wake = False
         if op == "control":
-            action = item.get("action")
-            require(action in {"activate", "pause", "resume", "stop"}, "action is activate, pause, resume or stop")
-            state["control"] = {"activate": "active", "resume": "active", "pause": "paused", "stop": "stopped"}[action]
-            result = {"control": state["control"]}
+            result = self.apply_control(config, state, item)
+            action = item["action"]
             wake = action in {"activate", "resume"}
             verbs = {"activate": "activated", "pause": "paused", "resume": "resumed", "stop": "stopped"}
             note = f"From the dashboard: {verbs[action]} the workflow."
         elif op == "lead":
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            state["leadOn"] = on
-            result = {"lead": on}
-            note = f"From the dashboard: turned the lead {'on' if on else 'off'}."
+            result = self.apply_lead(config, state, item)
+            note = f"From the dashboard: turned the lead {'on' if result['lead'] else 'off'}."
         elif op == "reviewer":
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            state["reviewerOn"] = on
-            result = {"reviewer": on}
-            note = f"From the dashboard: turned the reviewer {'on' if on else 'off'}."
+            result = self.apply_reviewer(config, state, item)
+            note = f"From the dashboard: turned the reviewer {'on' if result['reviewer'] else 'off'}."
         elif op == "devops":
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            state["devopsOn"] = on
-            keep = sorted(name for name, plan in state["plans"].items()
-                          if plan["started"] and plan["status"] != "done" and plan.get("devops", True) != on)
-            result = {"devops": on, "keep": keep}
-            note = f"From the dashboard: turned DevOps {'on' if on else 'off'}."
+            result = self.apply_devops(config, state, item)
+            note = f"From the dashboard: turned DevOps {'on' if result['devops'] else 'off'}."
         elif op == "docs":
-            on, raw = item.get("on"), item.get("paths")
-            require(on is not None or raw is not None, "Give on, paths or both")
-            require(on is None or isinstance(on, bool), "on is true or false")
-            paths = docs_paths(raw) if raw is not None else None
-            if on is not None:
-                state["docsOn"] = on
-            if paths is not None:
-                state["docsPaths"] = paths
-            now_on = state.get("docsOn", True)
-            keep = sorted(name for name, plan in state["plans"].items()
-                          if plan["started"] and plan["status"] != "done" and docs_on(state, name) != now_on)
-            result = {"docs": now_on, "paths": docs_owns(state), "keep": keep}
+            result = self.apply_docs(config, state, item)
             parts = []
-            if on is not None:
-                parts.append(f"turned the docs worker {'on' if on else 'off'}")
-            if paths is not None:
+            if item.get("on") is not None:
+                parts.append(f"turned the docs worker {'on' if item['on'] else 'off'}")
+            if item.get("paths") is not None:
                 parts.append(f"set docs paths to {', '.join(result['paths'])}")
             note = f"From the dashboard: {'; '.join(parts)}."
         elif op == "guarded":
-            paths = guarded_paths(item.get("paths"))
-            state["guarded"] = paths
-            result = {"guarded": paths}
+            result = self.apply_guarded(config, state, item)
+            paths = result["guarded"]
             note = f"From the dashboard: set guarded paths to {', '.join(paths) if paths else 'none'}."
         elif op == "quiet":
-            result = self.apply_quiet(config, item)
+            result = self.apply_quiet(config, state, item)
             note = f"From the dashboard: set quiet minutes to {result['quietMinutes']}."
         elif op == "skip":
-            role = item.get("role")
-            require(role in {"reviewer", "devops", "docs"}, "role is reviewer, devops or docs")
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            result = self.apply_skip(state, role, on, item)
-            if role == "docs":
-                note = f"From the dashboard: {'skipped' if on else 'unskipped'} docs for plan {result['plan']}."
+            result = self.apply_skip(config, state, item)
+            verb = "skipped" if result["on"] else "unskipped"
+            if result["role"] == "docs":
+                note = f"From the dashboard: {verb} docs for plan {result['plan']}."
             else:
-                note = f"From the dashboard: {'skipped' if on else 'unskipped'} {role} for {result['name']} ({result['plan']})."
+                note = f"From the dashboard: {verb} {result['role']} for {result['name']} ({result['plan']})."
         elif op == "pick":
             result = self.apply_pick(config, state, item, lists)
             note = dashboard_pick_note(item, result)
         else:  # ci
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            changed, removed = ci_result if ci_result is not None else ([], [])
-            state["ciOn"] = on
-            if on:
-                state.pop("ciRemoved", None)
-            else:
-                saved = state.get("ciRemoved") or []
-                state["ciRemoved"] = saved + [c for c in removed if c["context"] not in {s["context"] for s in saved}]
-            freed = [] if on else [t for t in state["tasks"].values() if t["state"] in {"ci_failed", "pipeline_wait"}]
-            for task in freed:
-                for key in ("ciFailed", "pipeline", "waitingOn"):
-                    task.pop(key, None)
-                self.move(task, "confirmed", "CI is off")
-            result = {"ci": on, "changed": changed, "freed": [t["id"] for t in freed]}
-            note = f"From the dashboard: turned CI {'on' if on else 'off'}."
+            result = self.apply_ci(config, state, item, ci_result)
+            note = f"From the dashboard: turned CI {'on' if result['ci'] else 'off'}."
         return op, result, wake, note
 
     def _dashboard_commit_one(self, project, item, lists):
@@ -1300,18 +1258,7 @@ class Flow:
         require(isinstance(item, dict), "Each change must be an object")
         op = text(item.get("op"), "op")
         require(op in DASHBOARD_OPS, f"The dashboard cannot run {op}")
-        ci_result = None
-        if op == "ci":
-            on = item.get("on")
-            require(isinstance(on, bool), "on is true or false")
-            config, state = self.load(project)
-            gh = self.hub_for(config["github"]["repo"])
-            if on:
-                back = list(state.get("ciRemoved") or [])
-                back += [{"context": n} for n in config["github"]["requiredChecks"] if n not in {c["context"] for c in back}]
-                ci_result = (gh.restore_ci_checks(config["branch"], back), [])
-            else:
-                ci_result = gh.drop_ci_checks(config["branch"])
+        ci_result = self.prepare_ci(project, item) if op == "ci" else None
         out = {}
 
         def change(config, state):
@@ -1422,30 +1369,38 @@ class Flow:
         lists, _ = t3_lists()
         return self.transact(project, lambda config, state: self.apply_pick(config, state, req, lists), "pick")
 
-    def lead(self, project, req):
-        """The user turns the lead on or off for this project; an open spec carries on."""
+    @staticmethod
+    def apply_lead(config, state, req):
+        """Apply a validated lead switch change to state."""
         on = req.get("on")
         require(isinstance(on, bool), "on is true or false")
-        text(req.get("authorization"), "authorization (the user's own words)")
+        state["leadOn"] = on
+        return {"lead": on}
 
-        def change(config, state):
-            state["leadOn"] = on
-            return {"lead": on}
-        return self.transact(project, change, "lead")
+    def lead(self, project, req):
+        """The user turns the lead on or off for this project; an open spec carries on."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_lead(config, state, req), "lead")
+
+    @staticmethod
+    def apply_reviewer(config, state, req):
+        """Apply a validated reviewer switch change to state."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        state["reviewerOn"] = on
+        return {"reviewer": on}
 
     def reviewer(self, project, req):
         """The user turns the reviewer on or off for this project; a reviewer already reading finishes."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_reviewer(config, state, req), "reviewer")
+
+    def apply_skip(self, config, state, req):
+        """Apply a validated skip change to state (for a task's reviewer/devops, or a plan's docs)."""
+        role = req.get("role")
+        require(role in {"reviewer", "devops", "docs"}, "role is reviewer, devops or docs")
         on = req.get("on")
         require(isinstance(on, bool), "on is true or false")
-        text(req.get("authorization"), "authorization (the user's own words)")
-
-        def change(config, state):
-            state["reviewerOn"] = on
-            return {"reviewer": on}
-        return self.transact(project, change, "reviewer")
-
-    def apply_skip(self, state, role, on, req):
-        """Apply a validated skip change to state (for a task's reviewer/devops, or a plan's docs)."""
         if role == "docs":
             name = text(req.get("plan"), "plan")
             require(name in state["plans"], f"No plan {name} is queued")
@@ -1488,15 +1443,11 @@ class Flow:
 
     def skip(self, project, req):
         """Skip or unskip reviewer or devops for one task, or docs for one plan, before that step starts."""
-        role = req.get("role")
-        require(role in {"reviewer", "devops", "docs"}, "role is reviewer, devops or docs")
-        on = req.get("on")
-        require(isinstance(on, bool), "on is true or false")
         text(req.get("authorization"), "authorization (the user's own words)")
-        return self.transact(project, lambda config, state: self.apply_skip(state, role, on, req), "skip")
+        return self.transact(project, lambda config, state: self.apply_skip(config, state, req), "skip")
 
     @staticmethod
-    def apply_quiet(config, req):
+    def apply_quiet(config, state, req):
         """Apply a validated quietMinutes change to config."""
         minutes = req.get("minutes")
         require(type(minutes) is int and minutes >= 1, "quietMinutes must be a whole number of minutes")
@@ -1506,93 +1457,107 @@ class Flow:
     def quiet_minutes(self, project, req):
         """Change the binding's quietMinutes from the watcher's next pass."""
         text(req.get("authorization"), "authorization (the user's own words)")
-        return self.transact(project, lambda config, state: self.apply_quiet(config, req), "quiet")
+        return self.transact(project, lambda config, state: self.apply_quiet(config, state, req), "quiet")
+
+    @staticmethod
+    def apply_devops(config, state, req):
+        """Apply a validated DevOps switch change to state."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        state["devopsOn"] = on
+        keep = sorted(name for name, plan in state["plans"].items()
+                      if plan["started"] and plan["status"] != "done" and plan.get("devops", True) != on)
+        return {"devops": on, "keep": keep}
 
     def devops(self, project, req):
         """The user turns DevOps on or off for plans that start from now on; running plans keep the mode they started with."""
-        on = req.get("on")
-        require(isinstance(on, bool), "on is true or false")
         text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_devops(config, state, req), "devops")
 
-        def change(config, state):
-            state["devopsOn"] = on
-            keep = sorted(name for name, plan in state["plans"].items()
-                          if plan["started"] and plan["status"] != "done" and plan.get("devops", True) != on)
-            return {"devops": on, "keep": keep}
-        return self.transact(project, change, "devops")
-
-    def docs(self, project, req):
-        """The user turns the docs worker on or off for plans that start from now on, or changes the paths a new docs
-        task may change; running plans keep the mode they started with."""
+    @staticmethod
+    def apply_docs(config, state, req):
+        """Apply a validated docs switch or paths change to state."""
         on, raw = req.get("on"), req.get("paths")
         require(on is not None or raw is not None, "Give on, paths or both")
         require(on is None or isinstance(on, bool), "on is true or false")
         paths = docs_paths(raw) if raw is not None else None
-        text(req.get("authorization"), "authorization (the user's own words)")
+        if on is not None:
+            state["docsOn"] = on
+        if paths is not None:
+            state["docsPaths"] = paths
+        now_on = state.get("docsOn", True)
+        keep = sorted(name for name, plan in state["plans"].items()
+                      if plan["started"] and plan["status"] != "done" and docs_on(state, name) != now_on)
+        return {"docs": now_on, "paths": docs_owns(state), "keep": keep}
 
-        def change(config, state):
-            if on is not None:
-                state["docsOn"] = on
-            if paths is not None:
-                state["docsPaths"] = paths
-            now_on = state.get("docsOn", True)
-            keep = sorted(name for name, plan in state["plans"].items()
-                          if plan["started"] and plan["status"] != "done" and docs_on(state, name) != now_on)
-            return {"docs": now_on, "paths": docs_owns(state), "keep": keep}
-        return self.transact(project, change, "docs")
+    def docs(self, project, req):
+        """The user turns the docs worker on or off for plans that start from now on, or changes the paths a new docs
+        task may change; running plans keep the mode they started with."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_docs(config, state, req), "docs")
+
+    @staticmethod
+    def apply_guarded(config, state, req):
+        """Apply a validated guarded paths change to state."""
+        paths = guarded_paths(req.get("paths"))
+        state["guarded"] = paths
+        return {"guarded": paths}
 
     def guarded(self, project, req):
         """The user's new list of guarded paths, replacing the old one; [] guards none. It applies to every approval from
         now on, in running plans too."""
-        paths = guarded_paths(req.get("paths"))
         text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_guarded(config, state, req), "guarded")
 
-        def change(config, state):
-            state["guarded"] = paths
-            return {"guarded": paths}
-        return self.transact(project, change, "guarded")
+    def prepare_ci(self, project, req):
+        """GitHub's side of turning CI on or off, run once outside the transaction."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        config, state = self.load(project)
+        gh = self.hub_for(config["github"]["repo"])
+        if on:  # What CI off removed, as it was, and the binding's own checks, which an older CI off may have taken.
+            back = list(state.get("ciRemoved") or [])
+            back += [{"context": n} for n in config["github"]["requiredChecks"] if n not in {c["context"] for c in back}]
+            return gh.restore_ci_checks(config["branch"], back), []
+        return gh.drop_ci_checks(config["branch"])
+
+    def apply_ci(self, config, state, req, ci_result=None):
+        """Apply a validated CI switch change to state using GitHub's result."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        changed, removed = ci_result if ci_result is not None else ([], [])
+        state["ciOn"] = on
+        if on:
+            state.pop("ciRemoved", None)
+        else:
+            saved = state.get("ciRemoved") or []
+            state["ciRemoved"] = saved + [c for c in removed if c["context"] not in {s["context"] for s in saved}]
+        freed = [] if on else [t for t in state["tasks"].values() if t["state"] in {"ci_failed", "pipeline_wait"}]
+        for task in freed:
+            for key in ("ciFailed", "pipeline", "waitingOn"):
+                task.pop(key, None)
+            self.move(task, "confirmed", "CI is off")
+        return {"ci": on, "changed": changed, "freed": [t["id"] for t in freed]}
 
     def ci(self, project, req):
         """The user turns GitHub's CI off, as when GitHub billing stops Actions, or back on. Off, a PR merges on its local
         checks and review, main's protection stops requiring the CI checks, and tasks held for CI go on to merge."""
-        on = req.get("on")
-        require(isinstance(on, bool), "on is true or false")
+        require(isinstance(req.get("on"), bool), "on is true or false")
         text(req.get("authorization"), "authorization (the user's own words)")
-        config, state = self.load(project)
-        gh = self.hub_for(config["github"]["repo"])
-        removed = []
-        if on:  # What CI off removed, as it was, and the binding's own checks, which an older CI off may have taken.
-            back = list(state.get("ciRemoved") or [])
-            back += [{"context": n} for n in config["github"]["requiredChecks"] if n not in {c["context"] for c in back}]
-            changed = gh.restore_ci_checks(config["branch"], back)
-        else:
-            changed, removed = gh.drop_ci_checks(config["branch"])
+        ci_result = self.prepare_ci(project, req)
+        return self.transact(project, lambda config, state: self.apply_ci(config, state, req, ci_result), "ci")
 
-        def change(config, state):
-            state["ciOn"] = on
-            if on:
-                state.pop("ciRemoved", None)
-            else:
-                saved = state.get("ciRemoved") or []
-                state["ciRemoved"] = saved + [c for c in removed if c["context"] not in {s["context"] for s in saved}]
-            freed = [] if on else [t for t in state["tasks"].values() if t["state"] in {"ci_failed", "pipeline_wait"}]
-            for task in freed:
-                for key in ("ciFailed", "pipeline", "waitingOn"):
-                    task.pop(key, None)
-                self.move(task, "confirmed", "CI is off")
-            return {"ci": on, "changed": changed, "freed": [t["id"] for t in freed]}
-        return self.transact(project, change, "ci")
-
-    def control(self, project, req):
+    def apply_control(self, config, state, req):
+        """Apply a validated control action (activate, pause, resume or stop) to state."""
         action = req.get("action")
         require(action in {"activate", "pause", "resume", "stop"}, "action is activate, pause, resume or stop")
-        if action in {"activate", "resume", "stop"}:
-            text(req.get("authorization"), "authorization (the user's own words)")
+        state["control"] = {"activate": "active", "resume": "active", "pause": "paused", "stop": "stopped"}[action]
+        return {"control": state["control"]}
 
-        def change(config, state):
-            state["control"] = {"activate": "active", "resume": "active", "pause": "paused", "stop": "stopped"}[action]
-            return {"control": state["control"]}
-        return self.transact(project, change, "control")
+    def control(self, project, req):
+        if req.get("action") in {"activate", "resume", "stop"}:
+            text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_control(config, state, req), "control")
 
     def spec(self, project, req):
         """Work for the lead: it writes a spec and splits it into tasks, which wait for the user's approval before any
