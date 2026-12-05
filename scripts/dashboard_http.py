@@ -57,6 +57,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", dashboard.CSP)
         if no_store:
             self.send_header("Cache-Control", "no-store")
         for key, value in (extra_headers or ()):
@@ -68,9 +69,6 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     def _send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", no_store=True)
-
-    def _send_locked(self, status=403):
-        self._send_bytes(status, dashboard.LOCKED_HTML.encode("utf-8"), "text/html; charset=utf-8", no_store=True)
 
     def _check_host(self, path):
         port = self._port()
@@ -141,7 +139,12 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                                             ("Referrer-Policy", "no-referrer")],
                              no_store=True)
             return
-        self._send_locked(403)
+        self._send_bytes(
+            403,
+            b"This unlock link is invalid or has expired. Open the dashboard from its shortcut or by running t3-workflow dashboard.\n",
+            "text/plain; charset=utf-8",
+            no_store=True,
+        )
 
     def _use_ticket(self, stamp):
         """True the first time a ticket is used. Used ones are kept only as long as a ticket could still work."""
@@ -285,25 +288,23 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if path == "/unlock":
             self._handle_unlock(parts.query)
             return
-        if not self._has_valid_cookie():
-            if self._is_api(path):
-                self._send_json(403, {"ok": False, "error": "This browser is not unlocked yet. Open the dashboard by running t3-workflow dashboard."})
-            else:
-                self._send_locked(403)
-            return
         try:
-            if path == "/api/state":
-                self._handle_state()
-            elif path == "/api/catalog":
-                self._handle_catalog()
-            elif path.startswith("/api/projects/") and path.endswith("/settings"):
-                raw_id = path[len("/api/projects/"):-len("/settings")]
-                if raw_id and "/" not in raw_id:
-                    self._handle_project_settings(parse.unquote(raw_id))
+            if self._is_api(path):
+                if not self._has_valid_cookie():
+                    self._send_json(403, {"ok": False, "error": "This browser is not unlocked yet. Open the dashboard by running t3-workflow dashboard."})
+                    return
+                if path == "/api/state":
+                    self._handle_state()
+                elif path == "/api/catalog":
+                    self._handle_catalog()
+                elif path.startswith("/api/projects/") and path.endswith("/settings"):
+                    raw_id = path[len("/api/projects/"):-len("/settings")]
+                    if raw_id and "/" not in raw_id:
+                        self._handle_project_settings(parse.unquote(raw_id))
+                    else:
+                        self._send_json(404, {"ok": False, "error": "Not found"})
                 else:
                     self._send_json(404, {"ok": False, "error": "Not found"})
-            elif self._is_api(path):
-                self._send_json(404, {"ok": False, "error": "Not found"})
             else:
                 self._serve_static(path)
         except Exception as error:  # noqa: BLE001 - report server error to health without leaking secret
@@ -343,13 +344,10 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         path = parse.urlsplit(self.path).path
         if not self._check_host(path):
             return
-        if not self._has_valid_cookie():
-            if self._is_api(path):
-                self._send_json(403, {"ok": False, "error": "This browser is not unlocked yet. Open the dashboard by running t3-workflow dashboard."})
-            else:
-                self._send_locked(403)
-            return
         if self._is_api(path):
+            if not self._has_valid_cookie():
+                self._send_json(403, {"ok": False, "error": "This browser is not unlocked yet. Open the dashboard by running t3-workflow dashboard."})
+                return
             self._send_json(405, {"ok": False, "error": "Method not allowed"})
         else:
             self._send_bytes(405, b"Method not allowed\n", "text/plain; charset=utf-8", no_store=True)

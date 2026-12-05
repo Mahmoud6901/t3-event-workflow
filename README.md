@@ -236,10 +236,13 @@ created on first need and kept beside the port in `state/dashboard.json`, inside
 folder, and nothing ever prints or logs it or puts it in an address. `t3-workflow dashboard` opens an
 unlock address that carries a ticket made from that secret; the ticket works once, for two minutes, so
 the address your browser keeps in its history opens nothing later. It sets a long-lived `HttpOnly`,
-`SameSite=Strict` cookie derived from the secret with HMAC; every other route needs that cookie, every
-request checks `Host`, and every `POST` checks `Origin` and a JSON body. The hooks deny fenced T3
-sessions from reading `state/dashboard.json`, running the dashboard commands or contacting the
-server's address.
+`SameSite=Strict` cookie derived from the secret with HMAC. The app's own static files under `dashboard/`
+are public in this repository and hold no project data, so they are served without the cookie; when the
+browser is not unlocked, the page itself shows the unlock instructions once the API answers 403. Every
+`/api/` route requires that cookie, every request checks `Host`, every `POST` checks `Origin` and a JSON
+body, and every response carries a strict `Content-Security-Policy` (`default-src 'self'; frame-ancestors
+'none'; base-uri 'none'; form-action 'self'`). The hooks deny fenced T3 sessions from reading
+`state/dashboard.json`, running the dashboard commands or contacting the server's address.
 
 ## Alerts on your phone
 

@@ -1,12 +1,102 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>T3 event workflow — Dashboard</title>
+  <title>T3 event workflow — Settings</title>
+  <meta name="theme-color" content="#000000">
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" type="image/svg+xml" href="mark.svg">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <h1>T3 event workflow</h1>
-  <p>The dashboard server is running.</p>
+  <a class="skip-link" href="#main" id="skip-link">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#/" id="brand-link">
+        <img src="mark.svg" width="28" height="28" alt="">
+        <span class="brand-name"><bdi dir="ltr">T3 event workflow</bdi></span>
+        <span class="brand-sub" id="brand-sub">Settings</span>
+      </a>
+      <div class="topbar-actions">
+        <span class="loaded-at" id="loaded-at" hidden></span>
+        <button type="button" class="btn btn-ghost" id="reload-btn" hidden>Reload</button>
+        <button type="button" class="btn btn-ghost" id="lang-btn" aria-label="Switch to Arabic">العربية</button>
+        <button type="button" class="icon-btn theme-toggle" id="theme-btn" aria-label="Switch to the light theme" title="Switch to the light theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 14.6A8.2 8.2 0 0 1 9.4 4a8.2 8.2 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="main" tabindex="-1">
+    <div class="loading-box" id="loading-box">Loading…</div>
+  </main>
+
+  <div class="save-bar" id="save-bar" hidden>
+    <div class="save-bar-inner">
+      <p class="save-bar-status" id="save-bar-status"></p>
+      <div class="save-bar-actions">
+        <button type="button" class="btn btn-ghost" id="discard-btn" hidden>Discard</button>
+        <button type="button" class="btn btn-primary" id="save-btn" disabled>Save</button>
+      </div>
+    </div>
+  </div>
+
+  <dialog class="dialog" id="save-dialog" aria-labelledby="save-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="save-dialog-title">Review changes</h2>
+      <button type="button" class="icon-btn dialog-close" data-close-dialog aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body" id="save-dialog-body"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-ghost" id="save-cancel-btn">Cancel</button>
+      <button type="button" class="btn btn-primary" id="save-confirm-btn">Confirm and save</button>
+    </div>
+  </dialog>
+
+  <dialog class="dialog dialog-wide" id="model-dialog" aria-labelledby="model-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="model-dialog-title">Choose model</h2>
+      <button type="button" class="icon-btn dialog-close" data-close-dialog aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-search-wrap">
+      <label class="sr-only" for="model-search" id="model-search-label">Search models</label>
+      <input type="search" id="model-search" class="input" autocomplete="off">
+    </div>
+    <div class="dialog-body" id="model-dialog-body"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-ghost" id="model-close-btn">Close</button>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="leave-dialog" aria-labelledby="leave-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="leave-dialog-title">Unsaved changes</h2>
+      <button type="button" class="icon-btn dialog-close" data-close-dialog aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <p id="leave-dialog-body"></p>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-ghost" id="leave-stay-btn">Stay</button>
+      <button type="button" class="btn btn-danger" id="leave-discard-btn">Discard and continue</button>
+    </div>
+  </dialog>
 </body>
 </html>

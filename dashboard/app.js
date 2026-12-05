@@ -1,0 +1,2862 @@
+// T3 event workflow settings dashboard.
+// Plain JavaScript, no dependencies, talks only to this server's /api/ routes.
+(function () {
+  "use strict";
+
+  const ROLES = ["lead", "implementer", "reviewer", "devops", "docs"];
+  const SWITCHES = ["lead", "reviewer", "devops", "docs", "ci"];
+  const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+  const FINISHED_STATES = new Set(["merged", "dropped", "unchanged"]);
+  const THEME_KEY = "t3wf-dashboard-theme";
+  const LANG_KEY = "t3wf-dashboard-lang";
+  const SHORTCUT_NAME = "T3 Workflow dashboard";
+  const DASHBOARD_CMD = "t3-workflow dashboard";
+
+  const app = {
+    strings: null,
+    lang: document.documentElement.lang === "ar" ? "ar" : "en",
+    theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
+    pluralRules: {},
+    route: { view: "home", ids: [] },
+    currentHash: window.location.hash || "#/",
+    locked: false,
+    networkError: null,
+    state: null, // { t3Running, projects: [{ id, name, answered, control, error? }] }
+    catalog: null, // { known, providers, models, reason? }
+    settingsById: {}, // { [pid]: settingsSnapshot }
+    projectErrors: {}, // { [pid]: { status, error } }
+    staged: {}, // { [pid]: { [fieldKey]: value } }
+    loadedAt: null,
+    busy: false,
+    lastResults: null, // { kind: "save"|"action", entries: [...] }
+    pendingDryRun: null, // { plan, response }
+    pendingLeaveAction: null,
+    pickerContext: null,
+    multiMenuOpen: false,
+    suppressHashPrompt: false,
+  };
+
+  // ---------- DOM helpers ----------
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = String(v);
+        else if (k === "checked") node.checked = Boolean(v);
+        else if (k === "disabled") node.disabled = Boolean(v);
+        else if (k === "hidden") node.hidden = Boolean(v);
+        else if (k === "value") node.value = String(v);
+        else if (k === "open") node.open = Boolean(v);
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+        else node.setAttribute(k, v === true ? "" : String(v));
+      }
+    }
+    if (children !== undefined && children !== null) appendChildren(node, children);
+    return node;
+  }
+
+  function appendChildren(parent, children) {
+    if (Array.isArray(children)) {
+      for (const c of children) appendChildren(parent, c);
+    } else if (children instanceof Node) {
+      parent.appendChild(children);
+    } else if (children !== null && children !== undefined && children !== false) {
+      parent.appendChild(document.createTextNode(String(children)));
+    }
+  }
+
+  function bdiLtr(value) {
+    return el("bdi", { dir: "ltr", text: value });
+  }
+
+  function bdiAuto(value) {
+    return el("bdi", { dir: "auto", text: value });
+  }
+
+  function codeLtr(value) {
+    return el("code", { dir: "ltr", text: value });
+  }
+
+  // ---------- i18n ----------
+  function getPluralRules(lang) {
+    if (!app.pluralRules[lang]) {
+      app.pluralRules[lang] = new Intl.PluralRules(lang);
+    }
+    return app.pluralRules[lang];
+  }
+
+  function rawString(key) {
+    const table = app.strings && (app.strings[app.lang] || app.strings.en);
+    if (table && Object.prototype.hasOwnProperty.call(table, key)) return table[key];
+    const fallback = app.strings && app.strings.en;
+    if (fallback && Object.prototype.hasOwnProperty.call(fallback, key)) return fallback[key];
+    return key;
+  }
+
+  function formatPlain(template, params) {
+    if (!params) return String(template);
+    return String(template).replace(/\{(\w+)\}/g, (_, k) =>
+      Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : "{" + k + "}"
+    );
+  }
+
+  function t(key, params) {
+    return formatPlain(rawString(key), params);
+  }
+
+  function tp(key, count, params) {
+    const entry = rawString(key);
+    const num = Number(count) || 0;
+    let template;
+    if (entry && typeof entry === "object") {
+      const cat = getPluralRules(app.lang).select(num);
+      template = entry[cat] || entry.other || Object.values(entry)[0] || key;
+    } else {
+      template = String(entry);
+    }
+    return formatPlain(template, Object.assign({ n: num }, params || {}));
+  }
+
+  function renderTemplate(template, nodes) {
+    const frag = document.createDocumentFragment();
+    const parts = String(template).split(/(\{\w+\})/g);
+    for (const part of parts) {
+      const match = /^\{(\w+)\}$/.exec(part);
+      if (match && nodes && Object.prototype.hasOwnProperty.call(nodes, match[1])) {
+        appendChildren(frag, nodes[match[1]]);
+      } else if (part) {
+        frag.appendChild(document.createTextNode(part));
+      }
+    }
+    return frag;
+  }
+
+  function tn(key, nodes) {
+    return renderTemplate(rawString(key), nodes);
+  }
+
+  function tpn(key, count, nodes) {
+    const entry = rawString(key);
+    const num = Number(count) || 0;
+    let template;
+    if (entry && typeof entry === "object") {
+      const cat = getPluralRules(app.lang).select(num);
+      template = entry[cat] || entry.other || Object.values(entry)[0] || key;
+    } else {
+      template = String(entry);
+    }
+    return renderTemplate(template, Object.assign({ n: String(num) }, nodes || {}));
+  }
+
+  // Static label helpers so every key in strings.json is written plainly for tests.
+  function stateLabel(control) {
+    if (control === "active") return t("state.active");
+    if (control === "paused") return t("state.paused");
+    if (control === "stopped") return t("state.stopped");
+    return t("state.mixed");
+  }
+
+  function roleLabel(role) {
+    if (role === "lead") return t("role.lead");
+    if (role === "implementer") return t("role.implementer");
+    if (role === "reviewer") return t("role.reviewer");
+    if (role === "devops") return t("role.devops");
+    if (role === "docs") return t("role.docs");
+    return role;
+  }
+
+  function switchLabel(key) {
+    if (key === "lead") return t("switch.lead");
+    if (key === "reviewer") return t("switch.reviewer");
+    if (key === "devops") return t("switch.devops");
+    if (key === "docs") return t("switch.docs");
+    if (key === "ci") return t("switch.ci");
+    return key;
+  }
+
+  function switchDesc(key) {
+    if (key === "lead") return t("switch.leadDesc");
+    if (key === "reviewer") return t("switch.reviewerDesc");
+    if (key === "devops") return t("switch.devopsDesc");
+    if (key === "docs") return t("switch.docsDesc");
+    if (key === "ci") return t("switch.ciDesc");
+    return "";
+  }
+
+  function taskStateLabel(state) {
+    if (state === "waiting") return t("tasks.state.waiting");
+    if (state === "ready") return t("tasks.state.ready");
+    if (state === "implementing") return t("tasks.state.implementing");
+    if (state === "review_needed") return t("tasks.state.review_needed");
+    if (state === "reviewing") return t("tasks.state.reviewing");
+    if (state === "approved") return t("tasks.state.approved");
+    if (state === "asking") return t("tasks.state.asking");
+    if (state === "confirmed") return t("tasks.state.confirmed");
+    if (state === "merging") return t("tasks.state.merging");
+    if (state === "ci_failed") return t("tasks.state.ci_failed");
+    if (state === "pipeline_wait") return t("tasks.state.pipeline_wait");
+    if (state === "blocked") return t("tasks.state.blocked");
+    if (state === "merged") return t("tasks.state.merged");
+    if (state === "dropped") return t("tasks.state.dropped");
+    if (state === "unchanged") return t("tasks.state.unchanged");
+    return state;
+  }
+
+  function planStatusLabel(status) {
+    if (status === "done") return t("tasks.planStatus.done");
+    return t("tasks.planStatus.open");
+  }
+
+  function sourceLabel(src) {
+    if (src === "task") return t("source.task");
+    if (src === "project" || src === "pick") return t("source.project");
+    return t("source.default");
+  }
+
+  function formatTime(date) {
+    if (!date) return "";
+    try {
+      return new Intl.DateTimeFormat(app.lang === "ar" ? "ar" : "en", {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }).format(date);
+    } catch (e) {
+      return date.toTimeString().slice(0, 8);
+    }
+  }
+
+  // ---------- theme & language ----------
+  function applyChrome() {
+    const root = document.documentElement;
+    root.lang = app.lang;
+    root.dir = app.lang === "ar" ? "rtl" : "ltr";
+    root.dataset.theme = app.theme;
+
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", app.theme === "dark" ? "#000000" : "#fcfcfc");
+
+    if (!app.strings) return;
+    document.title = t("app.title");
+    $("skip-link").textContent = t("app.skipToContent");
+    $("brand-sub").textContent = t("app.subtitle");
+    $("reload-btn").textContent = t("nav.reload");
+    $("lang-btn").textContent = t("nav.langSwitch");
+    $("lang-btn").setAttribute("aria-label", t("nav.langSwitchLabel"));
+
+    const themeLabel = app.theme === "dark" ? t("nav.themeToLight") : t("nav.themeToDark");
+    $("theme-btn").setAttribute("aria-label", themeLabel);
+    $("theme-btn").setAttribute("title", themeLabel);
+
+    $("save-dialog-title").textContent = t("save.dialogTitle");
+    $("save-cancel-btn").textContent = t("save.cancel");
+    $("save-confirm-btn").textContent = t("save.confirm");
+    $("model-search-label").textContent = t("picker.searchLabel");
+    $("model-search").placeholder = t("picker.searchPlaceholder");
+    $("model-close-btn").textContent = t("picker.close");
+    $("leave-dialog-title").textContent = t("leave.title");
+    $("leave-dialog-body").textContent = t("leave.body");
+    $("leave-stay-btn").textContent = t("leave.stay");
+    $("leave-discard-btn").textContent = t("leave.discard");
+    $("discard-btn").textContent = t("save.discardAll");
+
+    document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
+      btn.setAttribute("aria-label", t("picker.close"));
+    });
+
+    updateLoadedAt();
+  }
+
+  function updateLoadedAt() {
+    const loadedEl = $("loaded-at");
+    const reloadBtn = $("reload-btn");
+    if (app.loadedAt && !app.locked && app.state && app.state.t3Running) {
+      loadedEl.textContent = t("nav.loadedAt", { time: formatTime(app.loadedAt) });
+      loadedEl.hidden = false;
+      reloadBtn.hidden = false;
+    } else {
+      loadedEl.hidden = true;
+      reloadBtn.hidden = true;
+    }
+  }
+
+  // ---------- API ----------
+  async function apiGet(path) {
+    const resp = await fetch(path, { method: "GET", credentials: "same-origin", cache: "no-store" });
+    if (resp.status === 403) {
+      app.locked = true;
+      return { locked: true, status: 403, data: null };
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (e) {
+      data = null;
+    }
+    return { locked: false, status: resp.status, ok: resp.ok, data };
+  }
+
+  async function apiPost(path, payload) {
+    const resp = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (resp.status === 403) {
+      app.locked = true;
+      return { locked: true, status: 403, data: null };
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (e) {
+      data = null;
+    }
+    return { locked: false, status: resp.status, ok: resp.ok, data };
+  }
+
+  async function fetchCatalog() {
+    const res = await apiGet("/api/catalog");
+    if (res.locked) return res;
+    if (res.ok && res.data) app.catalog = res.data;
+    return res;
+  }
+
+  async function fetchProjectSettings(ids) {
+    const results = await Promise.all(
+      ids.map(async (id) => {
+        const res = await apiGet("/api/projects/" + encodeURIComponent(id) + "/settings");
+        return { id, res };
+      })
+    );
+    for (const { id, res } of results) {
+      if (res.locked) return true;
+      if (res.ok && res.data && res.data.ok) {
+        app.settingsById[id] = res.data;
+        delete app.projectErrors[id];
+      } else {
+        delete app.settingsById[id];
+        app.projectErrors[id] = {
+          status: res.status,
+          error: (res.data && res.data.error) || t("home.noAnswer"),
+        };
+      }
+    }
+    return false;
+  }
+
+  // ---------- routing ----------
+  function parseHash(hash) {
+    const clean = (hash || "#/").replace(/^#/, "");
+    const [rawPath, rawQuery = ""] = clean.split("?");
+    const path = rawPath || "/";
+    if (path.startsWith("/project/")) {
+      const id = decodeURIComponent(path.slice("/project/".length));
+      if (id) return { view: "single", ids: [id] };
+    }
+    if (path === "/projects") {
+      const params = new URLSearchParams(rawQuery);
+      const rawIds = params.get("ids");
+      if (rawIds !== null) {
+        const ids = rawIds
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        return { view: "multi", ids: Array.from(new Set(ids)), explicitIds: true };
+      }
+      return { view: "multi", ids: [], explicitIds: false };
+    }
+    return { view: "home", ids: [] };
+  }
+
+  function multiHashFor(ids) {
+    if (!ids.length) return "#/projects";
+    return "#/projects?ids=" + ids.map((id) => encodeURIComponent(id)).join(",");
+  }
+
+  function projectHashFor(id) {
+    return "#/project/" + encodeURIComponent(id);
+  }
+
+  function navigateTo(hash) {
+    app.suppressHashPrompt = true;
+    app.currentHash = hash;
+    if (window.location.hash !== hash) {
+      window.location.hash = hash;
+    }
+    app.suppressHashPrompt = false;
+    handleRouteChange();
+  }
+
+  function confirmIfDirty(action) {
+    if (!hasUnsavedChanges()) {
+      action();
+      return;
+    }
+    app.pendingLeaveAction = action;
+    $("leave-dialog").showModal();
+  }
+
+  // ---------- project & catalog helpers ----------
+  function projectMeta(pid) {
+    if (!app.state || !app.state.projects) return null;
+    return app.state.projects.find((p) => p.id === pid) || null;
+  }
+
+  function projectName(pid) {
+    const meta = projectMeta(pid);
+    return (meta && meta.name) || pid;
+  }
+
+  function activeProjectIds() {
+    return app.route.ids.filter((id) => Boolean(app.settingsById[id]));
+  }
+
+  function catalogKnown() {
+    return Boolean(app.catalog && app.catalog.known);
+  }
+
+  function catalogEntryFor(modelId) {
+    if (!catalogKnown() || !modelId) return null;
+    const list = app.catalog.models || [];
+    // Prefer the first provider match, matching flow.py's PROVIDERS order.
+    return list.find((m) => m.model === modelId) || null;
+  }
+
+  function offeredEffortsFor(modelId, fallbackStandard) {
+    if (!catalogKnown()) return null;
+    const entry = catalogEntryFor(modelId);
+    if (entry) return Array.isArray(entry.efforts) ? entry.efforts : [];
+    return fallbackStandard ? STANDARD_EFFORTS.slice() : null;
+  }
+
+  // ---------- value & staging model ----------
+  function deepEqual(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function pairModelsFor(snap) {
+    const pair = snap && snap.models && snap.models.implementer && snap.models.implementer.pair;
+    return pair ? Object.keys(pair) : [];
+  }
+
+  function allPairModels(pids) {
+    const seen = [];
+    for (const pid of pids) {
+      for (const m of pairModelsFor(app.settingsById[pid])) {
+        if (!seen.includes(m)) seen.push(m);
+      }
+    }
+    return seen;
+  }
+
+  function baseFieldValue(snap, key) {
+    if (!snap) return undefined;
+    if (key === "stop") return false;
+    if (key.startsWith("switch:")) {
+      const name = key.slice("switch:".length);
+      return Boolean(snap.switches && snap.switches[name]);
+    }
+    if (key === "docsPaths") return (snap.docsPaths || []).slice();
+    if (key === "guarded") return (snap.guarded || []).slice();
+    if (key === "quietMinutes") return snap.quietMinutes;
+    if (key.startsWith("roleModel:")) {
+      const role = key.slice("roleModel:".length);
+      const info = snap.models && snap.models[role];
+      return info && info.modelSource === "pick" ? info.model : "default";
+    }
+    if (key.startsWith("roleEffort:")) {
+      const role = key.slice("roleEffort:".length);
+      const info = snap.models && snap.models[role];
+      return info && info.effortSource === "pick" ? info.effort : "default";
+    }
+    if (key.startsWith("pairEffort:")) {
+      const model = key.slice("pairEffort:".length);
+      const info = snap.models && snap.models.implementer && snap.models.implementer.pair && snap.models.implementer.pair[model];
+      return info && info.ownEffort ? info.effort : "default";
+    }
+    if (key.startsWith("planSkipDocs:")) {
+      const planName = key.slice("planSkipDocs:".length);
+      const plan = (snap.plans || []).find((p) => p.name === planName);
+      return Boolean(plan && plan.skipDocs);
+    }
+    if (key.startsWith("taskSkip:")) {
+      const rest = key.slice("taskSkip:".length);
+      const sep = rest.lastIndexOf(":");
+      const taskId = rest.slice(0, sep);
+      const role = rest.slice(sep + 1);
+      const task = (snap.tasks || []).find((x) => x.id === taskId);
+      return Boolean(task && Array.isArray(task.skips) && task.skips.includes(role));
+    }
+    if (key.startsWith("taskPick:")) {
+      const parts = key.split(":");
+      const taskId = parts[1];
+      const role = parts[2];
+      const prop = parts[3];
+      const task = (snap.tasks || []).find((x) => x.id === taskId);
+      const tpObj = task && task.picks && task.picks[role];
+      return (tpObj && tpObj[prop]) || "default";
+    }
+    return undefined;
+  }
+
+  function effectiveFieldValue(pid, key) {
+    const pStaged = app.staged[pid];
+    if (pStaged && Object.prototype.hasOwnProperty.call(pStaged, key)) {
+      return pStaged[key];
+    }
+    return baseFieldValue(app.settingsById[pid], key);
+  }
+
+  function isFieldStagedFor(pid, key) {
+    return Boolean(app.staged[pid] && Object.prototype.hasOwnProperty.call(app.staged[pid], key));
+  }
+
+  function isFieldModified(pids, key) {
+    return pids.some((pid) => isFieldStagedFor(pid, key));
+  }
+
+  function setProjectField(pid, key, newValue) {
+    const snap = app.settingsById[pid];
+    if (!snap) return;
+    if (key === "stop" && snap.control === "stopped") {
+      clearProjectField(pid, key);
+      return;
+    }
+    const base = baseFieldValue(snap, key);
+    if (deepEqual(newValue, base)) {
+      clearProjectField(pid, key);
+      return;
+    }
+    if (!app.staged[pid]) app.staged[pid] = {};
+    app.staged[pid][key] = Array.isArray(newValue) ? newValue.slice() : newValue;
+  }
+
+  function clearProjectField(pid, key) {
+    if (app.staged[pid]) {
+      delete app.staged[pid][key];
+      if (!Object.keys(app.staged[pid]).length) delete app.staged[pid];
+    }
+  }
+
+  function setSharedField(pids, key, newValue) {
+    for (const pid of pids) {
+      setProjectField(pid, key, newValue);
+    }
+  }
+
+  function clearSharedField(pids, key) {
+    for (const pid of pids) {
+      clearProjectField(pid, key);
+    }
+  }
+
+  function clearAllStaged() {
+    app.staged = {};
+  }
+
+  function sharedFieldState(pids, key) {
+    if (!pids.length) return { mixed: false, value: undefined, modified: false };
+    const first = effectiveFieldValue(pids[0], key);
+    let mixed = false;
+    for (let i = 1; i < pids.length; i++) {
+      if (!deepEqual(effectiveFieldValue(pids[i], key), first)) {
+        mixed = true;
+        break;
+      }
+    }
+    return {
+      mixed,
+      value: mixed ? undefined : first,
+      modified: isFieldModified(pids, key),
+    };
+  }
+
+  // ---------- effective model/effort & source resolution ----------
+  function effectiveRoleDisplay(snap, pid, role) {
+    const info = snap.models[role];
+    const stagedModel = effectiveFieldValue(pid, "roleModel:" + role);
+    const stagedEffort = effectiveFieldValue(pid, "roleEffort:" + role);
+    const isPair = role === "implementer" && stagedModel === "default";
+    const modelSource = stagedModel !== "default" ? "project" : "default";
+    const modelValue = stagedModel !== "default" ? stagedModel : isPair ? info.models || pairModelsFor(snap) : info.model;
+    const effortSource = stagedEffort !== "default" ? "project" : "default";
+    const effortValue = stagedEffort !== "default" ? stagedEffort : info.effort;
+    return { isPair, modelValue, modelSource, effortValue, effortSource, pickModel: stagedModel, pickEffort: stagedEffort };
+  }
+
+  function effectiveTaskRoleDisplay(snap, pid, task, role) {
+    const taskModel = effectiveFieldValue(pid, "taskPick:" + task.id + ":" + role + ":model");
+    const taskEffort = effectiveFieldValue(pid, "taskPick:" + task.id + ":" + role + ":effort");
+    const proj = effectiveRoleDisplay(snap, pid, role);
+
+    let modelValue;
+    let modelSource;
+    let isPair = false;
+    if (taskModel !== "default") {
+      modelValue = taskModel;
+      modelSource = "task";
+    } else if (proj.modelSource === "project") {
+      modelValue = proj.modelValue;
+      modelSource = "project";
+    } else {
+      modelValue = proj.modelValue;
+      modelSource = "default";
+      isPair = proj.isPair;
+    }
+
+    let effortValue;
+    let effortSource;
+    if (taskEffort !== "default") {
+      effortValue = taskEffort;
+      effortSource = "task";
+    } else if (proj.effortSource === "project") {
+      effortValue = proj.effortValue;
+      effortSource = "project";
+    } else {
+      effortValue = proj.effortValue;
+      effortSource = "default";
+    }
+
+    return { taskModel, taskEffort, modelValue, modelSource, isPair, effortValue, effortSource };
+  }
+
+  // ---------- building operations & localized descriptions ----------
+  function describePickDetail(op) {
+    const parts = [];
+    if (Object.prototype.hasOwnProperty.call(op, "model")) {
+      if (op.model === "default") {
+        parts.push(el("span", { text: t("change.pickPartModelDefault") }));
+      } else {
+        parts.push(tn("change.pickPartModel", { value: bdiLtr(op.model) }));
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(op, "effort")) {
+      if (op.effort === "default") {
+        parts.push(el("span", { text: t("change.pickPartEffortDefault") }));
+      } else {
+        parts.push(tn("change.pickPartEffort", { value: bdiLtr(op.effort) }));
+      }
+    }
+    if (op.efforts && typeof op.efforts === "object") {
+      const pairFrag = document.createDocumentFragment();
+      const entries = Object.entries(op.efforts);
+      entries.forEach(([m, v], idx) => {
+        if (idx > 0) pairFrag.appendChild(document.createTextNode(", "));
+        pairFrag.appendChild(bdiLtr(m));
+        pairFrag.appendChild(document.createTextNode(": "));
+        pairFrag.appendChild(v === "default" ? document.createTextNode(t("models.default")) : bdiLtr(v));
+      });
+      parts.push(tn("change.pickPartPair", { pairs: pairFrag }));
+    }
+    const detail = document.createDocumentFragment();
+    parts.forEach((p, i) => {
+      if (i > 0) detail.appendChild(document.createTextNode(", "));
+      detail.appendChild(p);
+    });
+    return detail;
+  }
+
+  function formatPathsNode(paths) {
+    return bdiLtr((paths || []).join(", "));
+  }
+
+  function describeOp(pid, op, meta, dryOrApplyResult) {
+    const pName = projectName(pid);
+    if (op.op === "control") {
+      if (op.action === "stop") {
+        const count =
+          dryOrApplyResult && typeof dryOrApplyResult.cancelled === "number"
+            ? dryOrApplyResult.cancelled
+            : (app.settingsById[pid] && app.settingsById[pid].workingWorkers) || 0;
+        if (count > 0) {
+          return tpn("change.stopCancel", count, { project: bdiAuto(pName) });
+        }
+        return tn("change.stopNone", { project: bdiAuto(pName) });
+      }
+      if (op.action === "activate") return tn("change.control.activate", { project: bdiAuto(pName) });
+      if (op.action === "pause") return tn("change.control.pause", { project: bdiAuto(pName) });
+      return tn("change.control.resume", { project: bdiAuto(pName) });
+    }
+    if (op.op === "lead" || op.op === "reviewer" || op.op === "devops" || op.op === "ci") {
+      return op.on ? tn("change.switchOn", { name: switchLabel(op.op) }) : tn("change.switchOff", { name: switchLabel(op.op) });
+    }
+    if (op.op === "docs") {
+      if (Object.prototype.hasOwnProperty.call(op, "on")) {
+        return op.on ? tn("change.switchOn", { name: switchLabel("docs") }) : tn("change.switchOff", { name: switchLabel("docs") });
+      }
+      return tn("change.docsPaths", { paths: formatPathsNode(op.paths || []) });
+    }
+    if (op.op === "guarded") {
+      if (!op.paths || !op.paths.length) return el("span", { text: t("change.guardedNone") });
+      return tn("change.guarded", { paths: formatPathsNode(op.paths) });
+    }
+    if (op.op === "quiet") {
+      return tpn("change.quiet", op.minutes, { n: bdiLtr(String(op.minutes)) });
+    }
+    if (op.op === "pick") {
+      const detail = describePickDetail(op);
+      if (op.task) {
+        const taskLabel = (meta && meta.taskName) || op.task;
+        return tn("change.pickTask", { role: roleLabel(op.role), task: bdiAuto(taskLabel), detail });
+      }
+      return tn("change.pickRole", { role: roleLabel(op.role), detail });
+    }
+    if (op.op === "skip") {
+      if (op.role === "docs") {
+        return op.on
+          ? tn("change.skipPlanDocsOn", { plan: bdiAuto(op.plan) })
+          : tn("change.skipPlanDocsOff", { plan: bdiAuto(op.plan) });
+      }
+      const taskLabel = (meta && meta.taskName) || op.task;
+      return op.on
+        ? tn("change.skipTaskOn", { role: roleLabel(op.role), task: bdiAuto(taskLabel) })
+        : tn("change.skipTaskOff", { role: roleLabel(op.role), task: bdiAuto(taskLabel) });
+    }
+    return el("span", { text: op.op });
+  }
+
+  function buildApplyPlan() {
+    const pids = activeProjectIds();
+    const requests = [];
+    const byProject = [];
+    let totalChanges = 0;
+
+    for (const pid of pids) {
+      const st = app.staged[pid];
+      const snap = app.settingsById[pid];
+      if (!st || !snap) continue;
+      const items = [];
+
+      if (st.stop === true && snap.control !== "stopped") {
+        items.push({ op: { op: "control", action: "stop" }, keys: ["stop"], meta: {} });
+      }
+
+      for (const sw of SWITCHES) {
+        const k = "switch:" + sw;
+        if (Object.prototype.hasOwnProperty.call(st, k)) {
+          items.push({ op: { op: sw, on: Boolean(st[k]) }, keys: [k], meta: {} });
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(st, "docsPaths")) {
+        items.push({ op: { op: "docs", paths: st.docsPaths }, keys: ["docsPaths"], meta: {} });
+      }
+
+      if (Object.prototype.hasOwnProperty.call(st, "guarded")) {
+        items.push({ op: { op: "guarded", paths: st.guarded }, keys: ["guarded"], meta: {} });
+      }
+
+      if (Object.prototype.hasOwnProperty.call(st, "quietMinutes")) {
+        items.push({ op: { op: "quiet", minutes: st.quietMinutes }, keys: ["quietMinutes"], meta: {} });
+      }
+
+      for (const role of ROLES) {
+        const mk = "roleModel:" + role;
+        const ek = "roleEffort:" + role;
+        const hasM = Object.prototype.hasOwnProperty.call(st, mk);
+        const hasE = Object.prototype.hasOwnProperty.call(st, ek);
+        const pairKeys = [];
+        const pairObj = {};
+        if (role === "implementer") {
+          for (const pm of pairModelsFor(snap)) {
+            const pk = "pairEffort:" + pm;
+            if (Object.prototype.hasOwnProperty.call(st, pk)) {
+              pairKeys.push(pk);
+              pairObj[pm] = st[pk];
+            }
+          }
+        }
+        if (hasM || hasE || pairKeys.length) {
+          const op = { op: "pick", role };
+          const keys = [];
+          if (hasM) {
+            op.model = st[mk];
+            keys.push(mk);
+          }
+          if (hasE) {
+            op.effort = st[ek];
+            keys.push(ek);
+          }
+          if (pairKeys.length) {
+            op.efforts = pairObj;
+            keys.push(...pairKeys);
+          }
+          items.push({ op, keys, meta: {} });
+        }
+      }
+
+      for (const plan of snap.plans || []) {
+        const pk = "planSkipDocs:" + plan.name;
+        if (Object.prototype.hasOwnProperty.call(st, pk)) {
+          items.push({
+            op: { op: "skip", plan: plan.name, role: "docs", on: Boolean(st[pk]) },
+            keys: [pk],
+            meta: { planName: plan.name },
+          });
+        }
+      }
+
+      for (const task of snap.tasks || []) {
+        for (const skipRole of ["reviewer", "devops"]) {
+          const sk = "taskSkip:" + task.id + ":" + skipRole;
+          if (Object.prototype.hasOwnProperty.call(st, sk)) {
+            items.push({
+              op: { op: "skip", task: task.id, role: skipRole, on: Boolean(st[sk]) },
+              keys: [sk],
+              meta: { taskName: task.name },
+            });
+          }
+        }
+        for (const pickRole of ["implementer", "reviewer"]) {
+          const mk = "taskPick:" + task.id + ":" + pickRole + ":model";
+          const ek = "taskPick:" + task.id + ":" + pickRole + ":effort";
+          const hasM = Object.prototype.hasOwnProperty.call(st, mk);
+          const hasE = Object.prototype.hasOwnProperty.call(st, ek);
+          if (hasM || hasE) {
+            const op = { op: "pick", task: task.id, role: pickRole };
+            const keys = [];
+            if (hasM) {
+              op.model = st[mk];
+              keys.push(mk);
+            }
+            if (hasE) {
+              op.effort = st[ek];
+              keys.push(ek);
+            }
+            items.push({ op, keys, meta: { taskName: task.name } });
+          }
+        }
+      }
+
+      if (items.length) {
+        totalChanges += items.length;
+        requests.push({ projectId: pid, changes: items.map((x) => x.op) });
+        byProject.push({ projectId: pid, items });
+      }
+    }
+
+    return { requests, byProject, totalChanges, projectCount: byProject.length };
+  }
+
+  function hasUnsavedChanges() {
+    return buildApplyPlan().totalChanges > 0;
+  }
+
+  // ---------- immediate control actions ----------
+  async function runImmediateControl(action) {
+    const pids = activeProjectIds();
+    const targetState = action === "pause" ? "paused" : "active";
+    const targetPids = pids.filter((pid) => app.settingsById[pid] && app.settingsById[pid].control !== targetState);
+    if (!targetPids.length || app.busy) return;
+
+    app.busy = true;
+    render();
+    const requests = targetPids.map((pid) => ({
+      projectId: pid,
+      changes: [{ op: "control", action }],
+    }));
+
+    try {
+      const resp = await apiPost("/api/apply", { dryRun: false, requests });
+      if (resp.locked) {
+        app.busy = false;
+        render();
+        return;
+      }
+      const entries = [];
+      const rawResults = (resp.data && Array.isArray(resp.data.results) && resp.data.results) || [];
+      targetPids.forEach((pid, idx) => {
+        const r = rawResults[idx] || { projectId: pid, ok: false, error: (resp.data && resp.data.error) || t("msg.error.title") };
+        const op = { op: "control", action };
+        const perItem = [];
+        if (Array.isArray(r.results) && r.results[0]) {
+          const single = r.results[0];
+          perItem.push({
+            ok: Boolean(single.ok),
+            op,
+            meta: {},
+            result: single,
+            error: single.error || null,
+            warn: Array.isArray(single.warn) ? single.warn : [],
+          });
+        } else {
+          perItem.push({
+            ok: Boolean(r.ok),
+            op,
+            meta: {},
+            result: null,
+            error: r.error || null,
+            warn: [],
+          });
+        }
+        entries.push({
+          projectId: pid,
+          items: perItem,
+          wake: Boolean(r.wake),
+          woken: r.woken,
+          wakeError: r.wakeError || null,
+        });
+      });
+
+      app.lastResults = { kind: "action", entries };
+      await refreshSelectedAndState();
+    } catch (e) {
+      app.networkError = String(e);
+    } finally {
+      app.busy = false;
+      render();
+    }
+  }
+
+  // ---------- dry run & save ----------
+  async function startSavePreview() {
+    const plan = buildApplyPlan();
+    if (!plan.totalChanges || app.busy) return;
+
+    app.busy = true;
+    updateSaveBar();
+    try {
+      const resp = await apiPost("/api/apply", { dryRun: true, requests: plan.requests });
+      if (resp.locked) {
+        render();
+        return;
+      }
+      if (!resp.ok || !resp.data || !resp.data.ok) {
+        app.lastResults = {
+          kind: "save",
+          entries: [
+            {
+              projectId: null,
+              items: [{ ok: false, op: null, meta: {}, result: null, error: (resp.data && resp.data.error) || t("msg.error.title"), warn: [] }],
+              wake: false,
+            },
+          ],
+        };
+        render();
+        return;
+      }
+      app.pendingDryRun = { plan, response: resp.data };
+      app.busy = false;
+      renderSaveDialog();
+      $("save-dialog").showModal();
+    } catch (e) {
+      app.networkError = String(e);
+      render();
+    } finally {
+      app.busy = false;
+      updateSaveBar();
+    }
+  }
+
+  function renderSaveDialog() {
+    const body = $("save-dialog-body");
+    body.textContent = "";
+    const pending = app.pendingDryRun;
+    if (!pending) return;
+
+    const { plan, response } = pending;
+    const rawEntries = Array.isArray(response.results) ? response.results : [];
+    const summaryText = t("save.summary", {
+      changes: tp("save.changesCount", plan.totalChanges),
+      projects: tp("save.projectsCount", plan.projectCount),
+    });
+    body.appendChild(el("p", { class: "preview-summary", text: summaryText }));
+
+    let anyRefused = false;
+    let validCount = 0;
+    const allWarnings = [];
+
+    plan.byProject.forEach((proj, pIdx) => {
+      const entry = rawEntries[pIdx] || { ok: false, error: t("home.noAnswer") };
+      const box = el("div", { class: "preview-project" });
+      box.appendChild(el("p", { class: "preview-project-name" }, bdiAuto(projectName(proj.projectId))));
+      const list = el("ul", { class: "preview-list" });
+
+      if (!Array.isArray(entry.results)) {
+        anyRefused = true;
+        proj.items.forEach((item) => {
+          list.appendChild(
+            el("li", { class: "preview-item" }, [
+              el("div", { class: "preview-item-row" }, [
+                el("span", { class: "badge badge-error", text: t("save.willRefuse") }),
+                el("span", null, describeOp(proj.projectId, item.op, item.meta, null)),
+              ]),
+              el("span", { class: "result-error-text", dir: "ltr" }, bdiLtr(entry.error || t("home.noAnswer"))),
+            ])
+          );
+        });
+      } else {
+        proj.items.forEach((item, iIdx) => {
+          const r = entry.results[iIdx] || { ok: false, error: t("home.noAnswer") };
+          const row = el("li", { class: "preview-item" });
+          if (r.ok) {
+            validCount += 1;
+            row.appendChild(
+              el("div", { class: "preview-item-row" }, [
+                el("span", { class: "badge badge-active", text: t("save.willApply") }),
+                el("span", null, describeOp(proj.projectId, item.op, item.meta, r)),
+              ])
+            );
+          } else {
+            anyRefused = true;
+            row.appendChild(
+              el("div", { class: "preview-item-row" }, [
+                el("span", { class: "badge badge-error", text: t("save.willRefuse") }),
+                el("span", null, describeOp(proj.projectId, item.op, item.meta, r)),
+              ])
+            );
+            row.appendChild(el("span", { class: "result-error-text", dir: "ltr" }, bdiLtr(r.error || "")));
+          }
+          if (Array.isArray(r.warn)) {
+            for (const w of r.warn) {
+              if (w && !allWarnings.includes(w)) allWarnings.push(w);
+            }
+          }
+          list.appendChild(row);
+        });
+      }
+
+      box.appendChild(list);
+      body.appendChild(box);
+    });
+
+    if (allWarnings.length) {
+      const warnBox = el("div", { class: "preview-warnings" });
+      warnBox.appendChild(el("p", { class: "preview-warnings-title", text: t("save.warningsTitle") }));
+      for (const w of allWarnings) {
+        warnBox.appendChild(el("p", { dir: "ltr" }, bdiLtr(w)));
+      }
+      body.appendChild(warnBox);
+    }
+
+    if (validCount === 0) {
+      body.appendChild(el("p", { class: "card-note", text: t("save.noneApplicable") }));
+    } else if (anyRefused) {
+      body.appendChild(el("p", { class: "card-note", text: t("save.refusalsNote") }));
+    }
+
+    $("save-confirm-btn").disabled = validCount === 0 || app.busy;
+  }
+
+  async function confirmSave() {
+    const pending = app.pendingDryRun;
+    if (!pending || app.busy) return;
+    const { plan } = pending;
+
+    app.busy = true;
+    $("save-confirm-btn").disabled = true;
+    $("save-confirm-btn").textContent = t("save.saving");
+
+    try {
+      const resp = await apiPost("/api/apply", { dryRun: false, requests: plan.requests });
+      $("save-dialog").close();
+      app.pendingDryRun = null;
+      if (resp.locked) {
+        render();
+        return;
+      }
+
+      const rawEntries = (resp.data && Array.isArray(resp.data.results) && resp.data.results) || [];
+      const resultEntries = [];
+      let anyRefused = false;
+
+      plan.byProject.forEach((proj, pIdx) => {
+        const entry = rawEntries[pIdx] || { ok: false, error: (resp.data && resp.data.error) || t("home.noAnswer") };
+        const itemsOut = [];
+
+        if (!Array.isArray(entry.results)) {
+          anyRefused = true;
+          // Project-level failure: every staged change for this project stays staged.
+          proj.items.forEach((item) => {
+            itemsOut.push({
+              ok: false,
+              op: item.op,
+              meta: item.meta,
+              result: null,
+              error: entry.error || t("home.noAnswer"),
+              warn: [],
+            });
+          });
+        } else {
+          proj.items.forEach((item, iIdx) => {
+            const r = entry.results[iIdx] || { ok: false, error: t("home.noAnswer") };
+            if (r.ok) {
+              for (const k of item.keys) clearProjectField(proj.projectId, k);
+              itemsOut.push({
+                ok: true,
+                op: item.op,
+                meta: item.meta,
+                result: r,
+                error: null,
+                warn: Array.isArray(r.warn) ? r.warn : [],
+              });
+            } else {
+              anyRefused = true;
+              // Refused change stays staged so the user can correct it.
+              itemsOut.push({
+                ok: false,
+                op: item.op,
+                meta: item.meta,
+                result: r,
+                error: r.error || t("home.noAnswer"),
+                warn: Array.isArray(r.warn) ? r.warn : [],
+              });
+            }
+          });
+        }
+
+        resultEntries.push({
+          projectId: proj.projectId,
+          items: itemsOut,
+          wake: Boolean(entry.wake),
+          woken: entry.woken,
+          wakeError: entry.wakeError || null,
+        });
+      });
+
+      app.lastResults = { kind: "save", entries: resultEntries, anyRefused };
+      await refreshSelectedAndState();
+    } catch (e) {
+      $("save-dialog").close();
+      app.networkError = String(e);
+    } finally {
+      app.busy = false;
+      $("save-confirm-btn").textContent = t("save.confirm");
+      render();
+    }
+  }
+
+  async function refreshSelectedAndState() {
+    const stateRes = await apiGet("/api/state");
+    if (stateRes.locked) return;
+    if (stateRes.ok && stateRes.data && stateRes.data.ok) {
+      app.state = stateRes.data;
+    }
+    if (app.route.ids.length) {
+      await fetchProjectSettings(app.route.ids);
+    }
+    app.loadedAt = new Date();
+    updateLoadedAt();
+  }
+
+  // ---------- model picker dialog ----------
+  async function openModelPicker(context) {
+    app.pickerContext = context;
+    const dialog = $("model-dialog");
+    const search = $("model-search");
+    const body = $("model-dialog-body");
+    $("model-dialog-title").textContent = t("picker.title", { target: context.targetLabel });
+    search.value = "";
+    search.disabled = true;
+    body.textContent = "";
+    body.appendChild(el("p", { class: "card-note", text: t("picker.loading") }));
+    dialog.showModal();
+
+    try {
+      const res = await fetchCatalog();
+      if (res.locked) {
+        dialog.close();
+        render();
+        return;
+      }
+      if (!catalogKnown()) {
+        render();
+      }
+    } catch (e) {
+      // Keep last known catalog or show error below.
+    }
+    search.disabled = !catalogKnown();
+    renderModelPickerList();
+    if (catalogKnown()) search.focus();
+  }
+
+  function renderModelPickerList() {
+    const body = $("model-dialog-body");
+    body.textContent = "";
+    const ctx = app.pickerContext;
+    if (!ctx) return;
+
+    if (!catalogKnown()) {
+      const box = el("div", { class: "notice-box" }, [
+        el("p", { text: t("models.catalogUnknown") }),
+        app.catalog && app.catalog.reason ? el("p", { class: "notice-detail", dir: "ltr" }, bdiLtr(app.catalog.reason)) : null,
+      ]);
+      body.appendChild(box);
+      return;
+    }
+
+    const query = ($("model-search").value || "").trim().toLowerCase();
+    const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+
+    // Default option always shown when search is empty or matches "default" / localized default.
+    const defaultWord = t("models.default").toLowerCase();
+    const showDefault = !terms.length || terms.every((w) => "default".includes(w) || defaultWord.includes(w));
+    if (showDefault) {
+      const descText = ctx.isTask
+        ? t("picker.defaultTaskDesc")
+        : ctx.role === "implementer"
+        ? t("picker.defaultPairDesc")
+        : t("picker.defaultDesc");
+      const isSelected = !ctx.mixed && ctx.currentModel === "default";
+      body.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "picker-item" + (isSelected ? " is-selected" : ""),
+            onclick: () => chooseModelFromPicker("default"),
+          },
+          [
+            el("div", { class: "picker-item-head" }, [
+              el("span", { class: "picker-item-name", text: t("models.default") }),
+            ]),
+            el("span", { class: "picker-item-meta", text: descText }),
+          ]
+        )
+      );
+    }
+
+    // Group by provider in catalog order; approved models first in each group.
+    const groups = new Map();
+    for (const entry of app.catalog.models || []) {
+      const hay = (entry.model + " " + entry.provider).toLowerCase();
+      if (terms.length && !terms.every((w) => hay.includes(w))) continue;
+      if (!groups.has(entry.provider)) groups.set(entry.provider, []);
+      groups.get(entry.provider).push(entry);
+    }
+
+    if (!groups.size && !showDefault) {
+      body.appendChild(el("p", { class: "card-note", text: t("picker.noMatches") }));
+      return;
+    }
+
+    for (const [provider, entries] of groups.entries()) {
+      entries.sort((a, b) => {
+        if (Boolean(a.approved) !== Boolean(b.approved)) return a.approved ? -1 : 1;
+        return a.model.localeCompare(b.model);
+      });
+      const section = el("div", { class: "picker-group" });
+      section.appendChild(el("h3", { class: "picker-group-title" }, bdiLtr(provider)));
+
+      for (const entry of entries) {
+        const isSelected = !ctx.mixed && ctx.currentModel === entry.model;
+        const effortsText =
+          entry.efforts && entry.efforts.length
+            ? tn("picker.efforts", { list: bdiLtr(entry.efforts.join(", ")) })
+            : el("span", { text: t("picker.noEfforts") });
+
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            class: "picker-item" + (isSelected ? " is-selected" : ""),
+            onclick: () => chooseModelFromPicker(entry.model),
+          },
+          [
+            el("div", { class: "picker-item-head" }, [
+              el("span", { class: "picker-item-name" }, bdiLtr(entry.model)),
+              entry.approved ? el("span", { class: "badge badge-active", text: t("picker.approved") }) : null,
+            ]),
+            el("span", { class: "picker-item-meta" }, effortsText),
+            !entry.approved ? el("span", { class: "picker-item-unapproved", text: t("picker.unapprovedNote") }) : null,
+          ]
+        );
+        section.appendChild(btn);
+      }
+      body.appendChild(section);
+    }
+  }
+
+  function chooseModelFromPicker(modelValue) {
+    const ctx = app.pickerContext;
+    if (!ctx) return;
+    const focusId = ctx.focusId;
+    if (ctx.isTask) {
+      setProjectField(ctx.projectId, "taskPick:" + ctx.taskId + ":" + ctx.role + ":model", modelValue);
+      // If the newly picked model takes no effort setting, clear any staged effort for it.
+      if (modelValue !== "default") {
+        const offered = offeredEffortsFor(modelValue, false);
+        if (offered && offered.length === 0) {
+          clearProjectField(ctx.projectId, "taskPick:" + ctx.taskId + ":" + ctx.role + ":effort");
+        }
+      }
+    } else {
+      const pids = activeProjectIds();
+      setSharedField(pids, "roleModel:" + ctx.role, modelValue);
+      if (modelValue !== "default") {
+        const offered = offeredEffortsFor(modelValue, false);
+        if (offered && offered.length === 0) {
+          clearSharedField(pids, "roleEffort:" + ctx.role);
+        }
+      }
+    }
+    $("model-dialog").close();
+    app.pickerContext = null;
+    render(focusId);
+  }
+
+  // ---------- rendering: standalone messages ----------
+  function renderStandaloneMessage(title, bodyNode, showReload) {
+    $("save-bar").hidden = true;
+    const main = $("main");
+    main.textContent = "";
+    const actions = showReload
+      ? el("div", { class: "message-actions" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn-primary",
+            text: t("nav.reload"),
+            onclick: () => loadAll(),
+          }),
+        ])
+      : null;
+    main.appendChild(
+      el("section", { class: "message-card" }, [
+        el("h1", { text: title }),
+        el("p", null, bodyNode),
+        actions,
+      ])
+    );
+  }
+
+  // ---------- rendering: Home page ----------
+  function renderHome() {
+    $("save-bar").hidden = true;
+    const main = $("main");
+    main.textContent = "";
+    const projects = (app.state && app.state.projects) || [];
+    const answeringIds = projects.filter((p) => p.answered).map((p) => p.id);
+
+    const head = el("div", { class: "page-head" }, [
+      el("div", { class: "page-head-left" }, [
+        el("h1", { class: "page-title", text: t("home.title") }),
+        el("p", { class: "page-intro", text: t("home.intro") }),
+      ]),
+      el("div", { class: "page-head-actions" }, [
+        el("a", {
+          class: "btn btn-primary",
+          href: multiHashFor(answeringIds),
+          text: t("nav.multi"),
+        }),
+      ]),
+    ]);
+    main.appendChild(head);
+
+    const list = el("ul", { class: "project-list" });
+    for (const p of projects) {
+      let badge;
+      if (!p.answered) {
+        badge = el("span", { class: "badge badge-error" }, [
+          el("span", { class: "badge-dot" }),
+          t("home.noAnswer"),
+        ]);
+      } else {
+        const cls = p.control === "active" ? "badge-active" : p.control === "paused" ? "badge-paused" : "badge-stopped";
+        badge = el("span", { class: "badge " + cls }, [
+          el("span", { class: "badge-dot" }),
+          stateLabel(p.control),
+        ]);
+      }
+
+      const rowMain = el("div", { class: "project-row-main" }, [
+        el("div", { class: "project-row-head" }, [
+          el("span", { class: "project-row-name" }, bdiAuto(p.name)),
+          badge,
+        ]),
+        !p.answered && p.error
+          ? el("p", { class: "project-row-error", dir: "ltr" }, bdiLtr(p.error))
+          : null,
+      ]);
+
+      const openLink = el("a", {
+        class: "btn",
+        href: projectHashFor(p.id),
+        text: t("home.openProject"),
+      });
+
+      list.appendChild(el("li", { class: "project-row" }, [rowMain, openLink]));
+    }
+    main.appendChild(list);
+  }
+
+  // ---------- rendering: unified project / several-projects editor ----------
+  function renderEditor() {
+    const main = $("main");
+    main.textContent = "";
+    const isMulti = app.route.view === "multi";
+    const pids = activeProjectIds();
+
+    // Header
+    const headLeft = el("div", { class: "page-head-left" }, [
+      el("a", {
+        class: "breadcrumb",
+        href: "#/",
+        text: t("nav.home"),
+        onclick: (e) => {
+          e.preventDefault();
+          confirmIfDirty(() => {
+            clearAllStaged();
+            app.lastResults = null;
+            navigateTo("#/");
+          });
+        },
+      }),
+      el("h1", { class: "page-title" }, isMulti ? t("multi.title") : bdiAuto(projectName(app.route.ids[0]))),
+    ]);
+
+    const headActions = el("div", { class: "page-head-actions" });
+    if (!isMulti) {
+      headActions.appendChild(
+        el("a", {
+          class: "btn btn-ghost",
+          href: multiHashFor(app.route.ids),
+          text: t("nav.multi"),
+          onclick: (e) => {
+            e.preventDefault();
+            confirmIfDirty(() => {
+              clearAllStaged();
+              app.lastResults = null;
+              navigateTo(multiHashFor(app.route.ids));
+            });
+          },
+        })
+      );
+    }
+    main.appendChild(el("div", { class: "page-head" }, [headLeft, headActions]));
+
+    // Multi-project dropdown selector (only in multi mode)
+    if (isMulti) {
+      main.appendChild(renderMultiSelector());
+    }
+
+    // Single project error case (project did not answer or unknown)
+    if (!isMulti && !pids.length) {
+      $("save-bar").hidden = true;
+      const pid = app.route.ids[0];
+      const err = app.projectErrors[pid];
+      const title = err && err.status === 404 ? t("msg.projectNotFound.title") : t("msg.projectError.title");
+      main.appendChild(
+        el("section", { class: "message-card" }, [
+          el("h2", { text: title }),
+          err && err.error ? el("p", { dir: "ltr" }, bdiLtr(err.error)) : null,
+          el("div", { class: "message-actions" }, [
+            el("button", { type: "button", class: "btn btn-primary", text: t("nav.reload"), onclick: () => loadAll() }),
+            el("a", { class: "btn", href: "#/", text: t("nav.home") }),
+          ]),
+        ])
+      );
+      return;
+    }
+
+    // Multi-project with 0 selected projects
+    if (isMulti && !pids.length) {
+      $("save-bar").hidden = true;
+      main.appendChild(
+        el("section", { class: "card" }, [
+          el("p", { class: "card-note", text: t("multi.noneSelected") }),
+        ])
+      );
+      return;
+    }
+
+    // Results region (aria-live)
+    const resultsRegion = el("section", {
+      class: "results-region",
+      "aria-live": "polite",
+      id: "results-region",
+    });
+    if (app.lastResults) {
+      resultsRegion.appendChild(renderResultsPanel(app.lastResults));
+    }
+    main.appendChild(resultsRegion);
+
+    // Main settings sections (shared by single & multi!)
+    const sections = el("div", { class: "sections" });
+    sections.appendChild(renderControlsSection(pids));
+    sections.appendChild(renderModelsSection(pids));
+    sections.appendChild(renderSwitchesSection(pids));
+    sections.appendChild(renderOtherSection(pids));
+    sections.appendChild(renderTasksSection(pids, isMulti));
+    sections.appendChild(renderFixedSection(pids, isMulti));
+    main.appendChild(sections);
+
+    $("save-bar").hidden = false;
+    updateSaveBar();
+  }
+
+  function renderMultiSelector() {
+    const projects = (app.state && app.state.projects) || [];
+    const selectedSet = new Set(app.route.ids);
+    const answeringIds = projects.filter((p) => p.answered).map((p) => p.id);
+    const selectedAnswering = answeringIds.filter((id) => selectedSet.has(id));
+
+    const details = el("details", {
+      class: "multi-picker",
+      open: app.multiMenuOpen,
+      ontoggle: (e) => {
+        app.multiMenuOpen = e.currentTarget.open;
+      },
+    });
+
+    details.appendChild(
+      el("summary", { "data-focus-id": "multi-summary" }, [
+        el("span", { text: t("multi.chooseLabel") + ": " }),
+        el("strong", { text: tp("multi.selectedCount", selectedAnswering.length) }),
+      ])
+    );
+
+    const menu = el("div", { class: "multi-menu" });
+    menu.appendChild(
+      el("div", { class: "multi-menu-head" }, [
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: t("multi.selectAll"),
+          onclick: () => applyMultiSelection(answeringIds),
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: t("multi.clearAll"),
+          onclick: () => applyMultiSelection([]),
+        }),
+      ])
+    );
+
+    for (const p of projects) {
+      const checked = selectedSet.has(p.id) && p.answered;
+      const badgeCls = !p.answered
+        ? "badge-error"
+        : p.control === "active"
+        ? "badge-active"
+        : p.control === "paused"
+        ? "badge-paused"
+        : "badge-stopped";
+      const badgeText = !p.answered ? t("multi.unavailable") : stateLabel(p.control);
+
+      const cb = el("input", {
+        type: "checkbox",
+        checked,
+        disabled: !p.answered,
+        "data-focus-id": "multi-cb:" + p.id,
+        onchange: (e) => {
+          const wantChecked = e.target.checked;
+          // Revert checkbox immediately if dirty until dialog resolves.
+          if (hasUnsavedChanges()) {
+            e.target.checked = !wantChecked;
+          }
+          const next = wantChecked
+            ? Array.from(new Set([...app.route.ids, p.id]))
+            : app.route.ids.filter((id) => id !== p.id);
+          applyMultiSelection(next, "multi-cb:" + p.id);
+        },
+      });
+
+      const label = el("label", { class: "multi-option" + (!p.answered ? " is-disabled" : "") }, [
+        cb,
+        el("span", { class: "multi-option-text" }, [
+          el("span", { class: "multi-option-row" }, [
+            el("span", null, bdiAuto(p.name)),
+            el("span", { class: "badge " + badgeCls, text: badgeText }),
+          ]),
+          !p.answered && p.error ? el("span", { class: "result-error-text", dir: "ltr" }, bdiLtr(p.error)) : null,
+        ]),
+      ]);
+      menu.appendChild(label);
+    }
+
+    details.appendChild(menu);
+
+    return el("div", { class: "multi-bar" }, [
+      details,
+      el("p", { class: "multi-hint", text: t("multi.mixedHint") }),
+    ]);
+  }
+
+  function applyMultiSelection(nextIds, focusId) {
+    const cleanNext = nextIds.filter((id) => {
+      const meta = projectMeta(id);
+      return meta && meta.answered;
+    });
+    const current = activeProjectIds();
+    if (deepEqual(cleanNext, current)) return;
+
+    confirmIfDirty(async () => {
+      clearAllStaged();
+      app.lastResults = null;
+      app.route = { view: "multi", ids: cleanNext, explicitIds: true };
+      const hash = multiHashFor(cleanNext);
+      app.suppressHashPrompt = true;
+      app.currentHash = hash;
+      if (window.location.hash !== hash) window.location.hash = hash;
+      app.suppressHashPrompt = false;
+
+      const missing = cleanNext.filter((id) => !app.settingsById[id]);
+      if (missing.length) {
+        const locked = await fetchProjectSettings(missing);
+        if (locked) {
+          render();
+          return;
+        }
+      }
+      render(focusId);
+    });
+  }
+
+  function renderResultsPanel(results) {
+    const panel = el("div", { class: "result-panel" });
+    panel.appendChild(
+      el("div", { class: "result-panel-head" }, [
+        el("h2", { text: results.kind === "action" ? t("result.actionTitle") : t("result.title") }),
+        el("button", {
+          type: "button",
+          class: "btn btn-sm btn-ghost",
+          text: t("result.dismiss"),
+          onclick: () => {
+            app.lastResults = null;
+            render();
+          },
+        }),
+      ])
+    );
+
+    if (results.anyRefused) {
+      panel.appendChild(el("p", { class: "card-note", text: t("result.refusedKept") }));
+    }
+
+    for (const entry of results.entries) {
+      const projBox = el("div", { class: "result-project" });
+      if (entry.projectId) {
+        projBox.appendChild(el("p", { class: "result-project-name" }, bdiAuto(projectName(entry.projectId))));
+      }
+      const list = el("ul", { class: "result-items" });
+      for (const item of entry.items) {
+        const descNode = item.op
+          ? describeOp(entry.projectId, item.op, item.meta, item.result)
+          : el("span", { text: t("save.dialogTitle") });
+        const li = el("li", { class: "result-item" }, [
+          el("span", {
+            class: "badge " + (item.ok ? "badge-active" : "badge-error"),
+            text: item.ok ? t("result.applied") : t("result.refused"),
+          }),
+          el("span", null, descNode),
+        ]);
+        if (!item.ok && item.error) {
+          li.appendChild(el("span", { class: "result-error-text", dir: "ltr" }, bdiLtr(item.error)));
+        }
+        list.appendChild(li);
+        if (item.warn && item.warn.length) {
+          for (const w of item.warn) {
+            list.appendChild(el("li", { class: "result-warn-text", dir: "ltr" }, bdiLtr(w)));
+          }
+        }
+      }
+      projBox.appendChild(list);
+
+      if (entry.wake && entry.woken === false) {
+        projBox.appendChild(
+          el("div", { class: "wake-warning" }, [
+            el("span", { text: t("result.wakeFailed") }),
+            entry.wakeError ? el("span", { class: "wake-error-detail", dir: "ltr" }, bdiLtr(entry.wakeError)) : null,
+          ])
+        );
+      }
+      panel.appendChild(projBox);
+    }
+
+    return panel;
+  }
+
+  // ---------- Controls section ----------
+  function renderControlsSection(pids) {
+    const states = pids.map((pid) => app.settingsById[pid].control);
+    const allSame = states.every((s) => s === states[0]);
+    const currentState = allSame ? states[0] : "mixed";
+    const totalWorking = pids.reduce((acc, pid) => acc + (app.settingsById[pid].workingWorkers || 0), 0);
+
+    const anyNotActive = states.some((s) => s !== "active");
+    const anyNotPaused = states.some((s) => s !== "paused");
+    const anyNotStopped = states.some((s) => s !== "stopped");
+    const stopStaged = isFieldModified(pids, "stop");
+
+    const badgeCls =
+      currentState === "active"
+        ? "badge-active"
+        : currentState === "paused"
+        ? "badge-paused"
+        : currentState === "stopped"
+        ? "badge-stopped"
+        : "badge-mixed";
+
+    const workersLabel =
+      totalWorking > 0 ? tp("controls.workingWorkers", totalWorking) : t("controls.workingNone");
+
+    const card = el("section", { class: "card", "aria-labelledby": "sec-controls" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-controls", text: t("section.controls") }),
+      ])
+    );
+
+    card.appendChild(
+      el("div", { class: "controls-grid" }, [
+        el("div", { class: "controls-meta" }, [
+          el("span", { class: "field-label", text: t("controls.stateLabel") + ":" }),
+          el("span", { class: "badge " + badgeCls }, [
+            el("span", { class: "badge-dot" }),
+            stateLabel(currentState),
+          ]),
+          el("span", { class: "badge badge-neutral", text: workersLabel }),
+        ]),
+        el("div", { class: "controls-buttons" }, [
+          el("button", {
+            type: "button",
+            class: "btn",
+            disabled: app.busy || !anyNotActive,
+            text: app.busy ? t("controls.acting") : t("controls.activate"),
+            "data-focus-id": "ctrl:activate",
+            onclick: () => runImmediateControl("activate"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn",
+            disabled: app.busy || !anyNotPaused,
+            text: t("controls.pause"),
+            "data-focus-id": "ctrl:pause",
+            onclick: () => runImmediateControl("pause"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn",
+            disabled: app.busy || !anyNotActive,
+            text: t("controls.resume"),
+            "data-focus-id": "ctrl:resume",
+            onclick: () => runImmediateControl("resume"),
+          }),
+          el("button", {
+            type: "button",
+            class: "btn " + (stopStaged ? "btn-danger-active" : "btn-danger"),
+            disabled: app.busy || !anyNotStopped,
+            "aria-pressed": stopStaged ? "true" : "false",
+            text: stopStaged ? t("controls.stopStaged") : t("controls.stop"),
+            "data-focus-id": "ctrl:stop",
+            onclick: () => {
+              if (stopStaged) clearSharedField(pids, "stop");
+              else setSharedField(pids, "stop", true);
+              render("ctrl:stop");
+            },
+          }),
+        ]),
+      ])
+    );
+
+    card.appendChild(
+      el("div", { class: "controls-notes" }, [
+        el("p", { text: t("controls.immediateNote") }),
+        el("p", { text: t("controls.stopNote") }),
+      ])
+    );
+
+    return card;
+  }
+
+  // ---------- Models section ----------
+  function renderModelsSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-models" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-models", text: t("section.models") }),
+        el("p", { class: "card-note", text: t("models.orchestratorNote") }),
+      ])
+    );
+
+    if (app.catalog && !app.catalog.known) {
+      card.appendChild(
+        el("div", { class: "notice-box" }, [
+          el("p", { text: t("models.catalogUnknown") }),
+          app.catalog.reason ? el("p", { class: "notice-detail", dir: "ltr" }, bdiLtr(app.catalog.reason)) : null,
+        ])
+      );
+    }
+
+    const rows = el("div", { class: "model-rows" });
+    for (const role of ROLES) {
+      rows.appendChild(renderRoleModelRow(pids, role));
+    }
+    card.appendChild(rows);
+    return card;
+  }
+
+  function renderRoleModelRow(pids, role) {
+    const modelState = sharedFieldState(pids, "roleModel:" + role);
+    const effortState = sharedFieldState(pids, "roleEffort:" + role);
+    const pairList = role === "implementer" ? allPairModels(pids) : [];
+    const anyPairMod = pairList.some((m) => isFieldModified(pids, "pairEffort:" + m));
+    const rowModified = modelState.modified || effortState.modified || anyPairMod;
+
+    // Effective display across selected projects (for default labels & sources).
+    const displays = pids.map((pid) => effectiveRoleDisplay(app.settingsById[pid], pid, role));
+    const sameModelDisplay = displays.every((d) => deepEqual(d.modelValue, displays[0].modelValue) && d.modelSource === displays[0].modelSource);
+    const sameEffortDisplay = displays.every((d) => d.effortValue === displays[0].effortValue && d.effortSource === displays[0].effortSource);
+
+    const isPairMode = role === "implementer" && !modelState.mixed && modelState.value === "default";
+
+    // Build model value node
+    let modelValueNode;
+    if (modelState.mixed || !sameModelDisplay) {
+      modelValueNode = el("span", { class: "badge badge-mixed", text: t("field.mixed") });
+    } else if (isPairMode) {
+      modelValueNode = tn("models.defaultPair", { models: bdiLtr((displays[0].modelValue || []).join(" / ")) });
+    } else if (displays[0].modelSource === "default") {
+      modelValueNode = tn("models.defaultWith", { value: bdiLtr(displays[0].modelValue) });
+    } else {
+      modelValueNode = bdiLtr(displays[0].modelValue);
+    }
+
+    const row = el("div", { class: "model-row" + (rowModified ? " is-modified" : "") });
+    const roleCol = el("div", { class: "model-role-col" }, [
+      el("span", { class: "model-role-name", text: roleLabel(role) }),
+      rowModified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+    ]);
+
+    // Model field
+    const modelField = el("div", { class: "field-col" }, [
+      el("div", { class: "field-label-row" }, [
+        el("span", { class: "field-label", text: t("models.modelLabel") }),
+        modelState.modified
+          ? el("button", {
+              type: "button",
+              class: "btn btn-sm btn-ghost",
+              text: t("field.undo"),
+              onclick: () => {
+                clearSharedField(pids, "roleModel:" + role);
+                render("roleModel:" + role);
+              },
+            })
+          : null,
+      ]),
+    ]);
+
+    if (catalogKnown()) {
+      modelField.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "picker-trigger",
+            "data-focus-id": "roleModel:" + role,
+            "aria-label": roleLabel(role) + " — " + t("models.modelLabel"),
+            onclick: () =>
+              openModelPicker({
+                isTask: false,
+                role,
+                targetLabel: roleLabel(role),
+                mixed: modelState.mixed,
+                currentModel: modelState.value,
+                focusId: "roleModel:" + role,
+              }),
+          },
+          [
+            el("span", { class: "picker-trigger-value" }, modelValueNode),
+            el("span", { class: "picker-trigger-action", text: t("models.changeModel") }),
+          ]
+        )
+      );
+    } else {
+      modelField.appendChild(el("div", { class: "readonly-value" }, modelValueNode));
+    }
+
+    // Effort field (for single-model roles, or when implementer has a picked single model)
+    const effortField = el("div", { class: "field-col" });
+    if (isPairMode) {
+      // Pair efforts are rendered cleanly right below!
+      effortField.appendChild(el("span", { class: "field-label", text: t("models.effortLabel") }));
+      effortField.appendChild(
+        el("div", { class: "readonly-value" }, [
+          el("span", { class: "source-tag", text: t("models.pairTitle") }),
+        ])
+      );
+    } else {
+      const effortId = "effort-" + role;
+      effortField.appendChild(
+        el("div", { class: "field-label-row" }, [
+          el("label", { class: "field-label", for: effortId, text: t("models.effortLabel") }),
+          effortState.modified
+            ? el("button", {
+                type: "button",
+                class: "btn btn-sm btn-ghost",
+                text: t("field.undo"),
+                onclick: () => {
+                  clearSharedField(pids, "roleEffort:" + role);
+                  render("roleEffort:" + role);
+                },
+              })
+            : null,
+        ])
+      );
+
+      if (!catalogKnown()) {
+        const effText =
+          effortState.mixed || !sameEffortDisplay
+            ? el("span", { class: "badge badge-mixed", text: t("field.mixed") })
+            : displays[0].effortSource === "default"
+            ? tn("models.defaultWith", { value: bdiLtr(displays[0].effortValue) })
+            : bdiLtr(displays[0].effortValue);
+        effortField.appendChild(el("div", { class: "readonly-value" }, effText));
+      } else {
+        const effectiveModelId = !modelState.mixed && sameModelDisplay && typeof displays[0].modelValue === "string" ? displays[0].modelValue : null;
+        const offered = effectiveModelId ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
+        if (offered && offered.length === 0) {
+          effortField.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
+        } else {
+          const select = el("select", {
+            id: effortId,
+            class: "select",
+            "data-focus-id": "roleEffort:" + role,
+            onchange: (e) => {
+              if (e.target.value === "__mixed__") return;
+              setSharedField(pids, "roleEffort:" + role, e.target.value);
+              render("roleEffort:" + role);
+            },
+          });
+          if (effortState.mixed) {
+            select.appendChild(el("option", { value: "__mixed__", text: t("field.mixed") }));
+          }
+          const defaultEffLabel =
+            sameEffortDisplay && displays[0].effortSource === "default"
+              ? t("models.defaultWith", { value: displays[0].effortValue })
+              : t("models.default");
+          select.appendChild(el("option", { value: "default", text: defaultEffLabel }));
+          const list = offered || STANDARD_EFFORTS;
+          for (const eff of list) {
+            select.appendChild(el("option", { value: eff, text: eff }));
+          }
+          if (!effortState.mixed && effortState.value !== "default" && !list.includes(effortState.value)) {
+            select.appendChild(el("option", { value: effortState.value, text: effortState.value }));
+          }
+          select.value = effortState.mixed ? "__mixed__" : effortState.value;
+          effortField.appendChild(select);
+
+          // Warn if picked model does not accept the currently effective effort.
+          if (effectiveModelId && offered && offered.length && sameEffortDisplay && !offered.includes(displays[0].effortValue)) {
+            effortField.appendChild(el("span", { class: "field-warn", text: t("models.effortMismatch") }));
+          }
+        }
+      }
+    }
+
+    row.appendChild(el("div", { class: "model-row-top" }, [roleCol, modelField, effortField]));
+
+    // Implementer pair efforts sub-panel when implementer is using the default pair
+    if (isPairMode && pairList.length) {
+      const pairBox = el("div", { class: "pair-box" });
+      pairBox.appendChild(el("p", { class: "field-hint", text: t("models.pairNote") }));
+      const grid = el("div", { class: "pair-grid" });
+
+      for (const pm of pairList) {
+        const key = "pairEffort:" + pm;
+        const st = sharedFieldState(pids, key);
+        const effId = "pair-eff-" + pm.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const pairItem = el("div", { class: "pair-item" + (st.modified ? " is-modified" : "") });
+
+        // Effective fallback effort for this pair model across chosen projects.
+        const fallbackEfforts = pids.map((pid) => {
+          const snap = app.settingsById[pid];
+          const pInfo = snap.models.implementer.pair && snap.models.implementer.pair[pm];
+          return pInfo ? pInfo.effort : snap.models.implementer.effort;
+        });
+        const sameFallback = fallbackEfforts.every((v) => v === fallbackEfforts[0]);
+
+        pairItem.appendChild(
+          el("div", { class: "field-label-row" }, [
+            el("label", { class: "field-label-strong", for: effId }, bdiLtr(pm)),
+            st.modified
+              ? el("button", {
+                  type: "button",
+                  class: "btn btn-sm btn-ghost",
+                  text: t("field.undo"),
+                  onclick: () => {
+                    clearSharedField(pids, key);
+                    render(key);
+                  },
+                })
+              : null,
+          ])
+        );
+
+        if (!catalogKnown()) {
+          const valNode = st.mixed
+            ? el("span", { class: "badge badge-mixed", text: t("field.mixed") })
+            : st.value === "default" && sameFallback
+            ? tn("models.defaultWith", { value: bdiLtr(fallbackEfforts[0]) })
+            : bdiLtr(st.value === "default" ? fallbackEfforts[0] || t("models.default") : st.value);
+          pairItem.appendChild(el("div", { class: "readonly-value" }, valNode));
+        } else {
+          const offered = offeredEffortsFor(pm, true) || STANDARD_EFFORTS;
+          if (offered.length === 0) {
+            pairItem.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
+          } else {
+            const sel = el("select", {
+              id: effId,
+              class: "select",
+              "data-focus-id": key,
+              onchange: (e) => {
+                if (e.target.value === "__mixed__") return;
+                setSharedField(pids, key, e.target.value);
+                render(key);
+              },
+            });
+            if (st.mixed) sel.appendChild(el("option", { value: "__mixed__", text: t("field.mixed") }));
+            const defaultLabel =
+              sameFallback && !st.modified && st.value === "default"
+                ? t("models.defaultWith", { value: fallbackEfforts[0] })
+                : t("models.default");
+            sel.appendChild(el("option", { value: "default", text: defaultLabel }));
+            for (const eff of offered) {
+              sel.appendChild(el("option", { value: eff, text: eff }));
+            }
+            if (!st.mixed && st.value !== "default" && !offered.includes(st.value)) {
+              sel.appendChild(el("option", { value: st.value, text: st.value }));
+            }
+            sel.value = st.mixed ? "__mixed__" : st.value;
+            pairItem.appendChild(sel);
+          }
+        }
+        grid.appendChild(pairItem);
+      }
+
+      pairBox.appendChild(grid);
+      row.appendChild(pairBox);
+    }
+
+    return row;
+  }
+
+  // ---------- Switches section ----------
+  function renderSwitchesSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-switches" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-switches", text: t("section.switches") }),
+      ])
+    );
+
+    const list = el("div", { class: "switch-list" });
+    for (const sw of SWITCHES) {
+      const key = "switch:" + sw;
+      const st = sharedFieldState(pids, key);
+      const inputId = "sw-" + sw;
+
+      const cb = el("input", {
+        id: inputId,
+        type: "checkbox",
+        class: "switch-input",
+        checked: !st.mixed && Boolean(st.value),
+        "data-focus-id": key,
+        onchange: (e) => {
+          setSharedField(pids, key, Boolean(e.target.checked));
+          render(key);
+        },
+      });
+      if (st.mixed) {
+        cb.indeterminate = true;
+        cb.setAttribute("aria-checked", "mixed");
+      }
+
+      const stateText = st.mixed ? t("field.mixed") : st.value ? t("switch.on") : t("switch.off");
+
+      const row = el("div", { class: "switch-row" + (st.modified ? " is-modified" : "") }, [
+        el("div", { class: "switch-info" }, [
+          el("div", { class: "switch-title-row" }, [
+            el("label", { class: "field-label-strong", for: inputId, text: switchLabel(sw) }),
+            st.mixed ? el("span", { class: "badge badge-mixed", text: t("field.mixed") }) : null,
+            st.modified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+          ]),
+          el("p", { class: "field-hint", text: switchDesc(sw) }),
+        ]),
+        el("div", { class: "switch-control" }, [
+          st.modified
+            ? el("button", {
+                type: "button",
+                class: "btn btn-sm btn-ghost",
+                text: t("field.undo"),
+                onclick: () => {
+                  clearSharedField(pids, key);
+                  render(key);
+                },
+              })
+            : null,
+          el("span", { class: "field-label", text: stateText }),
+          cb,
+        ]),
+      ]);
+      list.appendChild(row);
+    }
+
+    card.appendChild(list);
+    return card;
+  }
+
+  // ---------- Other settings section ----------
+  function parseLines(text) {
+    return String(text || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function renderOtherSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-other" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-other", text: t("section.other") }),
+      ])
+    );
+
+    const grid = el("div", { class: "other-grid" });
+
+    // Docs paths & guarded paths
+    for (const spec of [
+      { key: "docsPaths", id: "other-docs-paths", label: t("other.docsPaths"), hint: t("other.docsPathsHint") },
+      { key: "guarded", id: "other-guarded", label: t("other.guarded"), hint: t("other.guardedHint") },
+    ]) {
+      const st = sharedFieldState(pids, spec.key);
+      const group = el("div", { class: "field-group" + (st.modified ? " is-modified" : ""), "data-field-group": spec.key });
+      const badges = el("span", { class: "switch-title-row", "data-badges": spec.key }, [
+        el("label", { class: "field-label-strong", for: spec.id, text: spec.label }),
+        st.mixed ? el("span", { class: "badge badge-mixed", text: t("field.mixed") }) : null,
+        st.modified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+      ]);
+      const undoBtn = el("button", {
+        type: "button",
+        class: "btn btn-sm btn-ghost",
+        text: t("field.undo"),
+        hidden: !st.modified,
+        "data-undo": spec.key,
+        onclick: () => {
+          clearSharedField(pids, spec.key);
+          render(spec.key);
+        },
+      });
+      group.appendChild(el("div", { class: "field-label-row" }, [badges, undoBtn]));
+
+      const ta = el("textarea", {
+        id: spec.id,
+        class: "textarea",
+        dir: "ltr",
+        placeholder: st.mixed ? t("other.mixedPlaceholder") : "",
+        "data-focus-id": spec.key,
+        oninput: (e) => {
+          setSharedField(pids, spec.key, parseLines(e.target.value));
+          syncInlineFieldDecoration(pids, spec.key);
+          updateSaveBar();
+        },
+      });
+      ta.value = st.mixed ? "" : (st.value || []).join("\n");
+      group.appendChild(ta);
+      group.appendChild(el("p", { class: "field-hint", text: spec.hint }));
+      grid.appendChild(group);
+    }
+
+    // Quiet minutes
+    const qSt = sharedFieldState(pids, "quietMinutes");
+    const qGroup = el("div", { class: "field-group" + (qSt.modified ? " is-modified" : ""), "data-field-group": "quietMinutes" });
+    const qBadges = el("span", { class: "switch-title-row", "data-badges": "quietMinutes" }, [
+      el("label", { class: "field-label-strong", for: "other-quiet", text: t("other.quietMinutes") }),
+      qSt.mixed ? el("span", { class: "badge badge-mixed", text: t("field.mixed") }) : null,
+      qSt.modified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+    ]);
+    const qUndo = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      text: t("field.undo"),
+      hidden: !qSt.modified,
+      "data-undo": "quietMinutes",
+      onclick: () => {
+        clearSharedField(pids, "quietMinutes");
+        render("quietMinutes");
+      },
+    });
+    qGroup.appendChild(el("div", { class: "field-label-row" }, [qBadges, qUndo]));
+
+    const qInput = el("input", {
+      id: "other-quiet",
+      type: "number",
+      min: "1",
+      step: "1",
+      class: "input input-narrow",
+      dir: "ltr",
+      placeholder: qSt.mixed ? t("field.mixed") : "",
+      "data-focus-id": "quietMinutes",
+      oninput: (e) => {
+        const raw = e.target.value.trim();
+        const val = raw === "" ? null : Number(raw);
+        setSharedField(pids, "quietMinutes", val);
+        syncInlineFieldDecoration(pids, "quietMinutes");
+        updateSaveBar();
+      },
+    });
+    qInput.value = qSt.mixed || qSt.value === null || qSt.value === undefined ? "" : String(qSt.value);
+    qGroup.appendChild(qInput);
+    qGroup.appendChild(el("p", { class: "field-hint", text: t("other.quietMinutesHint") }));
+    grid.appendChild(qGroup);
+
+    card.appendChild(grid);
+    return card;
+  }
+
+  function syncInlineFieldDecoration(pids, key) {
+    const group = document.querySelector('[data-field-group="' + key + '"]');
+    if (!group) return;
+    const st = sharedFieldState(pids, key);
+    group.classList.toggle("is-modified", st.modified);
+    const undo = group.querySelector('[data-undo="' + key + '"]');
+    if (undo) undo.hidden = !st.modified;
+    const badges = group.querySelector('[data-badges="' + key + '"]');
+    if (badges) {
+      const label = badges.querySelector("label");
+      badges.textContent = "";
+      if (label) badges.appendChild(label);
+      if (st.mixed) badges.appendChild(el("span", { class: "badge badge-mixed", text: t("field.mixed") }));
+      if (st.modified) badges.appendChild(el("span", { class: "badge badge-accent", text: t("field.modified") }));
+    }
+  }
+
+  // ---------- Tasks & Plans section ----------
+  function lockedReasonForPlanDocs(plan) {
+    if (plan.status === "done") return t("tasks.locked.planDone");
+    return t("tasks.locked.docsStarted");
+  }
+
+  function lockedReasonForTask(task, control) {
+    if (FINISHED_STATES.has(task.state)) return t("tasks.locked.finished");
+    if (control === "skipDevops" && task.state === "merging") return t("tasks.locked.merging");
+    if (control === "implementer") {
+      if (task.kind === "docs") return t("tasks.locked.docsKind");
+      if (task.kind === "pipeline") return t("tasks.locked.pipelineKind");
+    }
+    return t("tasks.locked.finished");
+  }
+
+  function renderTasksSection(pids, isMulti) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-tasks" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-tasks", text: t("section.tasks") }),
+      ])
+    );
+
+    for (const pid of pids) {
+      const snap = app.settingsById[pid];
+      const group = el("div", { class: "project-task-group" });
+      if (isMulti) {
+        group.appendChild(el("h3", { class: "project-group-heading" }, bdiAuto(projectName(pid))));
+      }
+
+      const plans = snap.plans || [];
+      const tasks = snap.tasks || [];
+      if (!plans.length && !tasks.length) {
+        group.appendChild(el("p", { class: "card-note", text: t("tasks.empty") }));
+        card.appendChild(group);
+        continue;
+      }
+
+      const tasksByPlan = new Map();
+      for (const task of tasks) {
+        if (!tasksByPlan.has(task.plan)) tasksByPlan.set(task.plan, []);
+        tasksByPlan.get(task.plan).push(task);
+      }
+
+      const renderedPlans = new Set();
+      for (const plan of plans) {
+        renderedPlans.add(plan.name);
+        group.appendChild(renderPlanBlock(pid, snap, plan, tasksByPlan.get(plan.name) || []));
+      }
+      for (const [planName, planTasks] of tasksByPlan.entries()) {
+        if (renderedPlans.has(planName)) continue;
+        group.appendChild(
+          renderPlanBlock(
+            pid,
+            snap,
+            { name: planName, status: "open", skipDocs: false, canChangeDocs: false },
+            planTasks
+          )
+        );
+      }
+      card.appendChild(group);
+    }
+
+    return card;
+  }
+
+  function renderPlanBlock(pid, snap, plan, planTasks) {
+    const skipKey = "planSkipDocs:" + plan.name;
+    const skipVal = effectiveFieldValue(pid, skipKey);
+    const skipMod = isFieldStagedFor(pid, skipKey);
+    const skipId = "plan-skip-" + pid + "-" + plan.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+    const planCheck = el("label", { class: "check-label" + (!plan.canChangeDocs ? " is-disabled" : "") }, [
+      el("input", {
+        id: skipId,
+        type: "checkbox",
+        checked: Boolean(skipVal),
+        disabled: !plan.canChangeDocs,
+        "data-focus-id": pid + ":" + skipKey,
+        onchange: (e) => {
+          setProjectField(pid, skipKey, Boolean(e.target.checked));
+          render(pid + ":" + skipKey);
+        },
+      }),
+      el("span", { text: t("tasks.skipDocs") }),
+    ]);
+
+    const head = el("div", { class: "plan-head" }, [
+      el("div", { class: "plan-title-row" }, [
+        el("span", { class: "field-label", text: t("tasks.plan") }),
+        el("span", { class: "plan-name" }, bdiAuto(plan.name)),
+        el("span", {
+          class: "badge " + (plan.status === "done" ? "badge-active" : "badge-neutral"),
+          text: planStatusLabel(plan.status),
+        }),
+        skipMod ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+      ]),
+      el("div", { class: "task-skip-item" }, [
+        planCheck,
+        !plan.canChangeDocs ? el("span", { class: "lock-reason", text: lockedReasonForPlanDocs(plan) }) : null,
+      ]),
+    ]);
+
+    const block = el("div", { class: "plan-block" }, [head]);
+    if (planTasks.length) {
+      const list = el("ul", { class: "task-list" });
+      for (const task of planTasks) {
+        list.appendChild(renderTaskCard(pid, snap, task));
+      }
+      block.appendChild(list);
+    }
+    return block;
+  }
+
+  function renderTaskCard(pid, snap, task) {
+    const can = task.canChange || {};
+    const skipRevKey = "taskSkip:" + task.id + ":reviewer";
+    const skipDevKey = "taskSkip:" + task.id + ":devops";
+    const implModKey = "taskPick:" + task.id + ":implementer:model";
+    const implEffKey = "taskPick:" + task.id + ":implementer:effort";
+    const revModKey = "taskPick:" + task.id + ":reviewer:model";
+    const revEffKey = "taskPick:" + task.id + ":reviewer:effort";
+
+    const modified = [skipRevKey, skipDevKey, implModKey, implEffKey, revModKey, revEffKey].some((k) =>
+      isFieldStagedFor(pid, k)
+    );
+
+    const stateBadgeCls =
+      task.state === "merged"
+        ? "badge-active"
+        : task.state === "blocked" || task.state === "ci_failed"
+        ? "badge-error"
+        : task.state === "asking"
+        ? "badge-paused"
+        : "badge-neutral";
+
+    const kindBadge =
+      task.kind === "docs"
+        ? el("span", { class: "badge badge-accent", text: t("tasks.kindDocs") })
+        : task.kind === "pipeline"
+        ? el("span", { class: "badge badge-accent", text: t("tasks.kindPipeline") })
+        : null;
+
+    const head = el("div", { class: "task-head" }, [
+      el("div", { class: "task-title-row" }, [
+        el("span", { class: "task-name" }, bdiAuto(task.name)),
+        el("span", { class: "badge " + stateBadgeCls, text: taskStateLabel(task.state) }),
+        kindBadge,
+        modified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+      ]),
+    ]);
+
+    // Task skips (reviewer, DevOps)
+    const skipsRow = el("div", { class: "task-skips" });
+    for (const s of [
+      { key: skipRevKey, label: t("tasks.skipReviewer"), allowed: Boolean(can.skipReviewer), reasonKey: "skipReviewer" },
+      { key: skipDevKey, label: t("tasks.skipDevops"), allowed: Boolean(can.skipDevops), reasonKey: "skipDevops" },
+    ]) {
+      const checked = Boolean(effectiveFieldValue(pid, s.key));
+      skipsRow.appendChild(
+        el("div", { class: "task-skip-item" }, [
+          el("label", { class: "check-label" + (!s.allowed ? " is-disabled" : "") }, [
+            el("input", {
+              type: "checkbox",
+              checked,
+              disabled: !s.allowed,
+              "data-focus-id": pid + ":" + s.key,
+              onchange: (e) => {
+                setProjectField(pid, s.key, Boolean(e.target.checked));
+                render(pid + ":" + s.key);
+              },
+            }),
+            el("span", { text: s.label }),
+          ]),
+          !s.allowed ? el("span", { class: "lock-reason", text: lockedReasonForTask(task, s.reasonKey) }) : null,
+        ])
+      );
+    }
+
+    // Per-task model & effort picks (implementer & reviewer)
+    const picksGrid = el("div", { class: "task-picks-grid" }, [
+      renderTaskRolePick(pid, snap, task, "implementer", Boolean(can.implementer)),
+      renderTaskRolePick(pid, snap, task, "reviewer", Boolean(can.reviewer)),
+    ]);
+
+    return el("li", { class: "task-card" + (modified ? " is-modified" : "") }, [head, skipsRow, picksGrid]);
+  }
+
+  function renderTaskRolePick(pid, snap, task, role, allowed) {
+    const mk = "taskPick:" + task.id + ":" + role + ":model";
+    const ek = "taskPick:" + task.id + ":" + role + ":effort";
+    const isMod = isFieldStagedFor(pid, mk) || isFieldStagedFor(pid, ek);
+    const info = effectiveTaskRoleDisplay(snap, pid, task, role);
+
+    const box = el("div", { class: "task-pick-box" + (isMod ? " is-modified" : "") });
+    box.appendChild(
+      el("div", { class: "task-pick-head" }, [
+        el("span", { class: "field-label-strong", text: roleLabel(role) }),
+        !allowed ? el("span", { class: "lock-reason", text: lockedReasonForTask(task, role) }) : null,
+      ])
+    );
+
+    // Model display
+    const modelNode = info.isPair ? bdiLtr((info.modelValue || []).join(" / ")) : bdiLtr(info.modelValue);
+
+    const modelCol = el("div", { class: "field-col" }, [
+      el("div", { class: "field-label-row" }, [
+        el("span", { class: "field-label", text: t("models.modelLabel") }),
+        el("span", { class: "source-tag", text: t("source.from", { source: sourceLabel(info.modelSource) }) }),
+      ]),
+    ]);
+
+    if (catalogKnown() && allowed) {
+      modelCol.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "picker-trigger",
+            "data-focus-id": pid + ":" + mk,
+            "aria-label": task.name + " — " + roleLabel(role) + " — " + t("models.modelLabel"),
+            onclick: () =>
+              openModelPicker({
+                isTask: true,
+                projectId: pid,
+                taskId: task.id,
+                role,
+                targetLabel: task.name + " (" + roleLabel(role) + ")",
+                mixed: false,
+                currentModel: info.taskModel,
+                focusId: pid + ":" + mk,
+              }),
+          },
+          [
+            el("span", { class: "picker-trigger-value" }, modelNode),
+            el("span", { class: "picker-trigger-action", text: t("models.changeModel") }),
+          ]
+        )
+      );
+    } else {
+      modelCol.appendChild(el("div", { class: "readonly-value" }, modelNode));
+    }
+
+    // Effort display
+    const effId = "task-eff-" + pid + "-" + task.id + "-" + role;
+    const effortCol = el("div", { class: "field-col" }, [
+      el("div", { class: "field-label-row" }, [
+        el("label", { class: "field-label", for: effId, text: t("models.effortLabel") }),
+        el("span", { class: "source-tag", text: t("source.from", { source: sourceLabel(info.effortSource) }) }),
+      ]),
+    ]);
+
+    if (!catalogKnown() || !allowed) {
+      effortCol.appendChild(el("div", { class: "readonly-value" }, bdiLtr(info.effortValue)));
+    } else {
+      const effectiveModelId = typeof info.modelValue === "string" ? info.modelValue : null;
+      const offered = effectiveModelId ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
+      if (offered && offered.length === 0) {
+        effortCol.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
+      } else {
+        const sel = el("select", {
+          id: effId,
+          class: "select",
+          "data-focus-id": pid + ":" + ek,
+          onchange: (e) => {
+            setProjectField(pid, ek, e.target.value);
+            render(pid + ":" + ek);
+          },
+        });
+        const defLabel = info.taskEffort === "default" ? t("models.defaultWith", { value: info.effortValue }) : t("models.default");
+        sel.appendChild(el("option", { value: "default", text: defLabel }));
+        const list = offered || STANDARD_EFFORTS;
+        for (const eff of list) {
+          sel.appendChild(el("option", { value: eff, text: eff }));
+        }
+        if (info.taskEffort !== "default" && !list.includes(info.taskEffort)) {
+          sel.appendChild(el("option", { value: info.taskEffort, text: info.taskEffort }));
+        }
+        sel.value = info.taskEffort;
+        effortCol.appendChild(sel);
+
+        if (effectiveModelId && offered && offered.length && !offered.includes(info.effortValue)) {
+          effortCol.appendChild(el("span", { class: "field-warn", text: t("models.effortMismatch") }));
+        }
+      }
+    }
+
+    box.appendChild(el("div", { class: "task-pick-controls" }, [modelCol, effortCol]));
+    return box;
+  }
+
+  // ---------- Read-only fixed details ----------
+  function renderFixedSection(pids, isMulti) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-fixed" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-fixed", text: t("section.fixed") }),
+      ])
+    );
+
+    const container = el("div", { class: "fixed-project-list" });
+    for (const pid of pids) {
+      const fixed = app.settingsById[pid].fixed || {};
+      const block = el("div", { class: "project-task-group" });
+      if (isMulti) {
+        block.appendChild(el("h3", { class: "project-group-heading" }, bdiAuto(projectName(pid))));
+      }
+
+      const reqChecks = fixed.requiredChecks || [];
+      const reqNode = reqChecks.length
+        ? formatPathsNode(reqChecks)
+        : el("span", { class: "card-note", text: t("fixed.none") });
+
+      const localChecks = fixed.checks || [];
+      let localNode;
+      if (localChecks.length) {
+        const list = el("ul", { class: "fixed-checks" });
+        for (const ck of localChecks) {
+          const cmd = Array.isArray(ck.argv) ? ck.argv.join(" ") : "";
+          const row = el("li", { class: "fixed-check-row" }, [
+            el("strong", null, bdiAuto(ck.name || "")),
+            cmd ? codeLtr(cmd) : null,
+            ck.cwd && ck.cwd !== "." ? tn("fixed.cwd", { cwd: bdiLtr(ck.cwd) }) : null,
+            ck.timeoutSeconds ? el("span", { class: "card-note", text: tp("fixed.seconds", ck.timeoutSeconds) }) : null,
+          ]);
+          list.appendChild(row);
+        }
+        localNode = list;
+      } else if (fixed.noChecksReason) {
+        localNode = tn("fixed.noChecksReason", { reason: bdiLtr(fixed.noChecksReason) });
+      } else {
+        localNode = el("span", { class: "card-note", text: t("fixed.none") });
+      }
+
+      block.appendChild(
+        el("dl", { class: "fixed-grid" }, [
+          el("div", { class: "fixed-item" }, [
+            el("dt", { class: "fixed-key", text: t("fixed.repo") }),
+            el("dd", { class: "fixed-val" }, bdiLtr(fixed.repo || "")),
+          ]),
+          el("div", { class: "fixed-item" }, [
+            el("dt", { class: "fixed-key", text: t("fixed.branch") }),
+            el("dd", { class: "fixed-val" }, bdiLtr(fixed.branch || "")),
+          ]),
+          el("div", { class: "fixed-item" }, [
+            el("dt", { class: "fixed-key", text: t("fixed.requiredChecks") }),
+            el("dd", { class: "fixed-val" }, reqNode),
+          ]),
+          el("div", { class: "fixed-item" }, [
+            el("dt", { class: "fixed-key", text: t("fixed.localChecks") }),
+            el("dd", { class: "fixed-val" }, localNode),
+          ]),
+        ])
+      );
+      container.appendChild(block);
+    }
+
+    card.appendChild(container);
+    return card;
+  }
+
+  // ---------- Save bar ----------
+  function updateSaveBar() {
+    const plan = buildApplyPlan();
+    const status = $("save-bar-status");
+    const saveBtn = $("save-btn");
+    const discardBtn = $("discard-btn");
+
+    if (plan.totalChanges > 0) {
+      status.textContent = t("save.summary", {
+        changes: tp("save.changesCount", plan.totalChanges),
+        projects: tp("save.projectsCount", plan.projectCount),
+      });
+      status.classList.add("has-changes");
+      saveBtn.disabled = app.busy;
+      saveBtn.textContent = app.busy ? t("save.checking") : tp("save.buttonCount", plan.totalChanges);
+      discardBtn.hidden = false;
+      discardBtn.disabled = app.busy;
+    } else {
+      status.textContent = t("save.idle");
+      status.classList.remove("has-changes");
+      saveBtn.disabled = true;
+      saveBtn.textContent = t("save.button");
+      discardBtn.hidden = true;
+    }
+  }
+
+  // ---------- main render dispatcher ----------
+  function render(restoreFocusId) {
+    if (!app.strings) return;
+    applyChrome();
+
+    if (app.locked) {
+      renderStandaloneMessage(
+        t("msg.locked.title"),
+        tn("msg.locked.body", { shortcut: bdiLtr(SHORTCUT_NAME), command: codeLtr(DASHBOARD_CMD) }),
+        true
+      );
+      return;
+    }
+
+    if (app.networkError && !app.state) {
+      renderStandaloneMessage(t("msg.error.title"), t("msg.error.body"), true);
+      return;
+    }
+
+    if (!app.state) {
+      $("save-bar").hidden = true;
+      $("main").textContent = "";
+      $("main").appendChild(el("div", { class: "loading-box", text: t("nav.loading") }));
+      return;
+    }
+
+    // When T3 Code is not running, show only this message and nothing else of the app.
+    if (!app.state.t3Running) {
+      renderStandaloneMessage(t("msg.t3Stopped.title"), t("msg.t3Stopped.body"), true);
+      return;
+    }
+
+    // When T3 runs and no project is bound.
+    if (!app.state.projects || !app.state.projects.length) {
+      renderStandaloneMessage(t("msg.noProjects.title"), t("msg.noProjects.body"), true);
+      return;
+    }
+
+    if (app.route.view === "home") {
+      renderHome();
+    } else {
+      renderEditor();
+    }
+
+    if (restoreFocusId) {
+      const target = document.querySelector('[data-focus-id="' + CSS.escape(restoreFocusId) + '"]');
+      if (target && typeof target.focus === "function") target.focus();
+    }
+  }
+
+  // ---------- loading & lifecycle ----------
+  async function handleRouteChange() {
+    const parsed = parseHash(window.location.hash || "#/");
+    app.route = parsed;
+    app.currentHash = window.location.hash || "#/";
+    app.multiMenuOpen = false;
+
+    if (!app.state || app.locked || !app.state.t3Running) {
+      render();
+      return;
+    }
+
+    if (parsed.view === "multi" && !parsed.explicitIds) {
+      const answering = (app.state.projects || []).filter((p) => p.answered).map((p) => p.id);
+      app.route.ids = answering;
+    }
+
+    if (app.route.ids.length) {
+      $("main").textContent = "";
+      $("main").appendChild(el("div", { class: "loading-box", text: t("nav.loading") }));
+      const locked = await fetchProjectSettings(app.route.ids);
+      if (locked) {
+        render();
+        return;
+      }
+      if (!app.catalog) {
+        await fetchCatalog();
+      }
+    }
+
+    render();
+  }
+
+  async function loadAll() {
+    app.locked = false;
+    app.networkError = null;
+    app.settingsById = {};
+    app.projectErrors = {};
+    app.lastResults = null;
+    clearAllStaged();
+
+    if (app.strings) {
+      $("main").textContent = "";
+      $("main").appendChild(el("div", { class: "loading-box", text: t("nav.loading") }));
+    }
+
+    try {
+      const stateRes = await apiGet("/api/state");
+      if (stateRes.locked) {
+        render();
+        return;
+      }
+      if (!stateRes.ok || !stateRes.data || !stateRes.data.ok) {
+        app.networkError = (stateRes.data && stateRes.data.error) || "HTTP " + stateRes.status;
+        render();
+        return;
+      }
+      app.state = stateRes.data;
+      app.loadedAt = new Date();
+
+      if (app.state.t3Running && app.state.projects && app.state.projects.length) {
+        const catRes = await fetchCatalog();
+        if (catRes.locked) {
+          render();
+          return;
+        }
+      }
+
+      await handleRouteChange();
+    } catch (e) {
+      app.networkError = String(e);
+      render();
+    }
+  }
+
+  function wireEvents() {
+    $("lang-btn").addEventListener("click", () => {
+      app.lang = app.lang === "ar" ? "en" : "ar";
+      try {
+        localStorage.setItem(LANG_KEY, app.lang);
+      } catch (e) {}
+      applyChrome();
+      render();
+      if ($("save-dialog").open) renderSaveDialog();
+      if ($("model-dialog").open) renderModelPickerList();
+    });
+
+    $("theme-btn").addEventListener("click", () => {
+      app.theme = app.theme === "dark" ? "light" : "dark";
+      try {
+        localStorage.setItem(THEME_KEY, app.theme);
+      } catch (e) {}
+      applyChrome();
+    });
+
+    $("reload-btn").addEventListener("click", () => {
+      confirmIfDirty(() => loadAll());
+    });
+
+    $("brand-link").addEventListener("click", (e) => {
+      e.preventDefault();
+      confirmIfDirty(() => {
+        clearAllStaged();
+        app.lastResults = null;
+        navigateTo("#/");
+      });
+    });
+
+    $("save-btn").addEventListener("click", () => startSavePreview());
+    $("discard-btn").addEventListener("click", () => {
+      clearAllStaged();
+      render();
+    });
+
+    $("save-cancel-btn").addEventListener("click", () => {
+      $("save-dialog").close();
+      app.pendingDryRun = null;
+    });
+    $("save-confirm-btn").addEventListener("click", () => confirmSave());
+
+    $("model-search").addEventListener("input", () => renderModelPickerList());
+    $("model-close-btn").addEventListener("click", () => {
+      $("model-dialog").close();
+      app.pickerContext = null;
+    });
+
+    $("leave-stay-btn").addEventListener("click", () => {
+      $("leave-dialog").close();
+      app.pendingLeaveAction = null;
+    });
+    $("leave-discard-btn").addEventListener("click", () => {
+      const action = app.pendingLeaveAction;
+      app.pendingLeaveAction = null;
+      $("leave-dialog").close();
+      clearAllStaged();
+      if (action) action();
+    });
+
+    document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dlg = btn.closest("dialog");
+        if (dlg) dlg.close();
+      });
+    });
+
+    window.addEventListener("hashchange", () => {
+      if (app.suppressHashPrompt) return;
+      const targetHash = window.location.hash || "#/";
+      if (targetHash === app.currentHash) return;
+      if (hasUnsavedChanges()) {
+        app.suppressHashPrompt = true;
+        window.location.hash = app.currentHash;
+        app.suppressHashPrompt = false;
+        confirmIfDirty(() => {
+          clearAllStaged();
+          app.lastResults = null;
+          navigateTo(targetHash);
+        });
+        return;
+      }
+      app.lastResults = null;
+      handleRouteChange();
+    });
+
+    window.addEventListener("beforeunload", (e) => {
+      if (hasUnsavedChanges()) {
+        e.preventDefault();
+      }
+    });
+  }
+
+  async function init() {
+    wireEvents();
+    try {
+      const resp = await fetch("strings.json", { cache: "no-store" });
+      app.strings = await resp.json();
+    } catch (e) {
+      app.strings = { en: {}, ar: {} };
+    }
+    applyChrome();
+    await loadAll();
+  }
+
+  init();
+})();

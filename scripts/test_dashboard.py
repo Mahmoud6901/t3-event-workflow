@@ -274,28 +274,43 @@ class ServerTests(unittest.TestCase):
 
     def test_unlock_cookie_403s_and_cookie_survives_server_restart(self):
         port = self.server.server_address[1]
-        # Without cookie: page gets locked HTML, API gets 403 JSON.
-        status, headers, body = raw_request(port, "GET", "/")
-        self.assertEqual(status, 403)
-        self.assertIn("text/html", headers["Content-Type"])
-        text = body.decode("utf-8")
-        self.assertIn("not unlocked", text.lower())
-        self.assertIn("t3-workflow dashboard", text)
-        self.assertNotIn(self.secret, text)
+        expected_csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        self.assertFalse(hasattr(dashboard, "LOCKED_HTML"))
 
-        status, headers, body = raw_request(port, "GET", "/api/state")
+        # Without cookie: static files under dashboard/ are served (public, no data), while every /api/ route returns 403 JSON.
+        for static_path, snippet in (("/", b"Dashboard Home"), ("/app.js", b"console.log"), ("/sub/icon.svg", b"<svg>")):
+            status, headers, body = raw_request(port, "GET", static_path)
+            self.assertEqual(status, 200, static_path)
+            self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, static_path)
+            self.assertIn(snippet, body, static_path)
+
+        for api_path in ("/api/state", "/api/catalog", "/api/projects/proj-a/settings"):
+            status, headers, body = raw_request(port, "GET", api_path)
+            self.assertEqual(status, 403, api_path)
+            self.assertIn("application/json", headers["Content-Type"], api_path)
+            self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, api_path)
+            self.assertFalse(json.loads(body)["ok"], api_path)
+            self.assertNotIn(self.secret, body.decode("utf-8"), api_path)
+
+        status, headers, body = raw_request(
+            port, "POST", "/api/apply",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"},
+            body=json.dumps({"requests": [], "dryRun": True}),
+        )
         self.assertEqual(status, 403)
-        self.assertIn("application/json", headers["Content-Type"])
+        self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
         self.assertFalse(json.loads(body)["ok"])
 
         # A missing, wrong or old ticket, or the secret itself, on /unlock returns 403 and sets no cookie.
         old = self.unlock_path(time.time() - dashboard.TICKET_SECONDS - 5)
         for bad in ("/unlock", "/unlock?ticket=wrong", f"/unlock?key={self.secret}", f"/unlock?ticket={self.secret}", old,
                     "/unlock?ticket=1.2.caf%C3%A9"):
-            status, headers, _ = raw_request(port, "GET", bad)
+            status, headers, body = raw_request(port, "GET", bad)
             self.assertEqual(status, 403, bad)
+            self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, bad)
             self.assertNotIn("Set-Cookie", headers)
-        status, _, _ = raw_request(port, "GET", "/", headers={"Cookie": f"{dashboard.COOKIE_NAME}=caf\u00e9".encode("utf-8").decode("latin-1")})
+            self.assertNotIn(self.secret, body.decode("utf-8"))
+        status, _, _ = raw_request(port, "GET", "/api/state", headers={"Cookie": f"{dashboard.COOKIE_NAME}=caf\u00e9".encode("utf-8").decode("latin-1")})
         self.assertEqual(status, 403, "a cookie that is not ASCII")
 
         # A ticket sets the derived cookie, and works once: the address a browser keeps opens nothing later.
@@ -303,15 +318,17 @@ class ServerTests(unittest.TestCase):
         status, headers, _ = raw_request(port, "GET", path)
         self.assertEqual(status, 303)
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
         status, headers, _ = raw_request(port, "GET", path)
         self.assertEqual(status, 403, "the same ticket again")
         self.assertNotIn("Set-Cookie", headers)
 
         # The cookie works now and across a server restart.
         cookie = self.unlock(port)
-        status, _, body = raw_request(port, "GET", "/", headers={"Cookie": cookie})
+        status, headers, body = raw_request(port, "GET", "/api/state", headers={"Cookie": cookie})
         self.assertEqual(status, 200)
-        self.assertIn(b"Dashboard Home", body)
+        self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
+        self.assertTrue(json.loads(body)["ok"])
 
         # Restart a fresh server on a new ephemeral port using the same state folder: same cookie stays valid.
         restarted = self.start_server(port=0)
@@ -497,27 +514,35 @@ class ServerTests(unittest.TestCase):
 
     def test_static_files_content_types_no_directory_listing_and_no_path_escaping(self):
         port = self.server.server_address[1]
-        cookie = self.unlock(port)
+        expected_csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        # Static files and path-escape guards work without a cookie, and every answer sends CSP.
         for path, ctype, snippet in (
             ("/", "text/html", b"Dashboard Home"),
             ("/app.js", "application/javascript", b"console.log"),
             ("/style.css", "text/css", b"color: #111"),
             ("/sub/icon.svg", "image/svg+xml", b"<svg>"),
         ):
-            status, headers, body = raw_request(port, "GET", path, headers={"Cookie": cookie})
+            status, headers, body = raw_request(port, "GET", path)
             self.assertEqual(status, 200, path)
             self.assertIn(ctype, headers["Content-Type"], path)
+            self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, path)
             self.assertIn(snippet, body, path)
         # No directory listing.
-        status, _, _ = raw_request(port, "GET", "/sub", headers={"Cookie": cookie})
+        status, headers, _ = raw_request(port, "GET", "/sub")
         self.assertEqual(status, 404)
-        status, _, _ = raw_request(port, "GET", "/sub/", headers={"Cookie": cookie})
+        self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
+        status, _, _ = raw_request(port, "GET", "/sub/")
         self.assertEqual(status, 404)
-        # Path escaping attempts are refused.
+        # Path escaping attempts are refused (even without a cookie).
         for escape in ("/../outside.txt", "/%2e%2e/outside.txt", "/sub/../../outside.txt", "/..\\outside.txt"):
-            status, _, body = raw_request(port, "GET", escape, headers={"Cookie": cookie})
+            status, headers, body = raw_request(port, "GET", escape)
             self.assertEqual(status, 403, escape)
+            self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, escape)
             self.assertNotIn(b"top secret", body, escape)
+        # Wrong Host on static path is still refused with 403 and CSP.
+        status, headers, _ = raw_request(port, "GET", "/", headers={"Host": f"evil.example:{port}"})
+        self.assertEqual(status, 403)
+        self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
 
 
 class LifecycleTests(unittest.TestCase):

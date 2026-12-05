@@ -7,9 +7,10 @@ through that project's own copy (homes.run -> harness.py dashboard).
 A secret kept beside the port in the shared state/ folder (dashboard.json, fenced from every T3 session) locks both
 the browser and the harness route. GET /unlock?ticket=<ticket> sets an HttpOnly, SameSite=Strict cookie derived from
 the secret with HMAC and redirects to /. A ticket is made from the secret for one opening: it works once, for two
-minutes, so the address a browser keeps in its history opens nothing later. Every other route requires that cookie,
-every request requires Host to be 127.0.0.1:<port> or localhost:<port>, and every POST requires Origin to match and a
-JSON body. The secret is never printed, logged, put in an address or written to health or errors.
+minutes, so the address a browser keeps in its history opens nothing later. Every /api/ route requires that cookie,
+the static pages under dashboard/ are public and hold no data, every request requires Host to be 127.0.0.1:<port> or
+localhost:<port>, every POST requires Origin to match and a JSON body, and every answer sends a strict
+Content-Security-Policy. The secret is never printed, logged, put in an address or written to health or errors.
 
 The server and its request handler are in dashboard_http.py, loaded only when a server is made: the hooks import this
 file on every tool call, and http.server is slow to import.
@@ -51,19 +52,7 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 SCRIPT = Path(__file__).resolve()
 STATIC_DIR = places.CODE / "dashboard"
 WAKE_MESSAGE = "use t3 workflow: settings changed from the dashboard. Run t3-workflow '{\"op\":\"next\"}' and carry on."
-LOCKED_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>T3 event workflow — Browser not unlocked</title>
-</head>
-<body>
-  <h1>This browser is not unlocked yet</h1>
-  <p>Open the dashboard from its shortcut or by running <code>t3-workflow dashboard</code>.</p>
-</body>
-</html>
-"""
+CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
