@@ -3689,6 +3689,159 @@ class FlowTests(unittest.TestCase):
         finally:
             engine.close()
 
+    # Dashboard entry, settings snapshot, and uncapped model catalog.
+
+    def test_dashboard_runs_all_setting_ops_without_authorization_audits_and_tells_once(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind(docs=True)
+        self.queue("Fix login")
+        self.start()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            # Disallowed operations are refused.
+            for bad_op in ("queue_set", "next", "spec", "restart", "setup_github", "init", "answer"):
+                with self.assertRaises(flow.Refused, msg=bad_op):
+                    engine.dashboard(PROJECT, {"op": bad_op})
+            # Single-op call: pause -> wake False; resume -> wake True; stop -> wake False and cancels no workers.
+            paused = engine.dashboard(PROJECT, {"op": "control", "action": "pause"})
+            self.assertEqual((paused["control"], paused["wake"]), ("paused", False))
+            resumed = engine.dashboard(PROJECT, {"op": "control", "action": "resume"})
+            self.assertEqual((resumed["control"], resumed["wake"]), ("active", True))
+            activated = engine.dashboard(PROJECT, {"op": "control", "action": "activate"})
+            self.assertEqual((activated["control"], activated["wake"]), ("active", True))
+            # Batch of all remaining setting ops plus one refused op in the middle.
+            batch = engine.dashboard(PROJECT, {"changes": [
+                {"op": "lead", "on": False},
+                {"op": "reviewer", "on": False},
+                {"op": "devops", "on": False},
+                {"op": "docs", "on": False, "paths": ["README.md"]},
+                {"op": "ci", "on": False},
+                {"op": "guarded", "paths": ["db/"]},
+                {"op": "quiet", "minutes": 45},
+                {"op": "skip", "task": "Fix login", "role": "reviewer", "on": True},
+                {"op": "skip", "plan": "M30", "role": "docs", "on": True},
+                {"op": "pick", "role": "implementer", "efforts": {"gemini-4-neon": "high"}},
+                {"op": "queue_set", "plans": []},  # Refused: must not undo earlier or later changes.
+                {"op": "pick", "task": "Fix login", "role": "reviewer", "model": "gemini-4-neon"},
+            ]})
+            self.assertFalse(batch["wake"])
+            oks = [r["ok"] for r in batch["results"]]
+            self.assertEqual(oks, [True] * 10 + [False, True])
+            self.assertIn("cannot run queue_set", batch["results"][10]["error"])
+            # Audit rows record dashboard:<op>.
+            audit_ops = [row[0] for row in engine.db.execute(
+                "SELECT operation FROM audit WHERE project=? AND operation LIKE 'dashboard:%' ORDER BY id", (PROJECT,))]
+            self.assertEqual(audit_ops, [
+                "dashboard:control", "dashboard:control", "dashboard:control",
+                "dashboard:lead", "dashboard:reviewer", "dashboard:devops", "dashboard:docs",
+                "dashboard:ci", "dashboard:guarded", "dashboard:quiet", "dashboard:skip",
+                "dashboard:skip", "dashboard:pick", "dashboard:pick"])
+            # Stop keeps its existing behavior (does not cancel running workers).
+            stopped = engine.dashboard(PROJECT, {"op": "control", "action": "stop"})
+            self.assertEqual((stopped["control"], stopped["wake"]), ("stopped", False))
+        finally:
+            engine.close()
+        # Next delivers every "From the dashboard:" line once, and not again on the following next.
+        step = self.orchestrator("next")
+        self.assertTrue(step["ok"])
+        dash_lines = [line for line in step["tell"] if line.startswith("From the dashboard:")]
+        self.assertEqual(len(dash_lines), 15, dash_lines)
+        self.assertEqual([c for c in step["calls"] if c["tool"] == "task_cancel"], [], "stop cancels no workers")
+        again = self.orchestrator("next")
+        self.assertEqual([line for line in again["tell"] if line.startswith("From the dashboard:")], [])
+
+    def test_dashboard_dry_run_returns_results_warnings_and_errors_without_saving(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fix login")
+        self.start()  # Opus (Anthropic)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            before_version = self.stored()["version"]
+            before_protection = list(self.hub.protection)
+            before_audit = engine.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            dry = engine.dashboard(PROJECT, {"dryRun": True, "changes": [
+                {"op": "pick", "task": "Fix login", "role": "reviewer", "model": "claude-sonnet-5-5"},
+                {"op": "quiet", "minutes": 0},  # Invalid
+                {"op": "ci", "on": False},  # Must not mutate GitHub in dryRun
+                {"op": "control", "action": "resume"},
+            ]})
+            self.assertTrue(dry["wake"])
+            self.assertEqual([r["ok"] for r in dry["results"]], [True, False, True, True])
+            self.assertTrue(any("claude-sonnet-5-5" in w and "gemini-4-neon" in w for w in dry["results"][0]["warn"]),
+                            dry["results"][0])
+            self.assertIn("quietMinutes", dry["results"][1]["error"])
+            self.assertEqual(self.stored()["version"], before_version, "dryRun saves nothing")
+            self.assertEqual(self.hub.protection, before_protection, "dryRun does not touch GitHub")
+            self.assertEqual(engine.db.execute("SELECT COUNT(*) FROM audit").fetchone()[0], before_audit)
+            self.assertEqual(self.stored()["tell"], [])
+        finally:
+            engine.close()
+
+    def test_settings_returns_full_read_only_snapshot_including_old_bindings(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind(checks=[{"name": "tests", "argv": ["pytest"], "cwd": ".", "timeoutSeconds": 120}],
+                  docs=["README.md", "site/"], guarded=["db/"], quietMinutes=25)
+        self.queue("Fix login")
+        self.start()
+        self.assertTrue(self.orchestrator("pick", role="implementer", efforts={"gemini-4-neon": "high"},
+                                          authorization="Neon high.")["ok"])
+        self.assertTrue(self.orchestrator("pick", task="Fix login", role="reviewer", model="gemini-4-neon", effort="medium",
+                                          authorization="Neon reviews Fix login.")["ok"])
+        self.assertTrue(self.orchestrator("skip", task="Fix login", role="devops", on=True, authorization="Skip DevOps.")["ok"])
+        # Simulate an old binding missing leadOn / reviewerOn.
+        self.edited_state(lambda s: [s.pop("leadOn", None), s.pop("reviewerOn", None)])
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            before_version = self.stored()["version"]
+            snap = engine.settings(PROJECT)
+            self.assertEqual(self.stored()["version"], before_version, "settings is read-only")
+            self.assertEqual(snap["control"], "active")
+            self.assertEqual(snap["fixed"]["repo"], REPO)
+            self.assertEqual(snap["fixed"]["branch"], "main")
+            self.assertEqual(snap["fixed"]["requiredChecks"], ["acceptance"])
+            self.assertEqual(snap["fixed"]["checks"][0]["name"], "tests")
+            self.assertEqual(snap["switches"], {"lead": True, "reviewer": True, "devops": True, "docs": True, "ci": True})
+            self.assertEqual(snap["docsPaths"], ["README.md", "site/", "AGENTS.md"])
+            self.assertEqual(snap["guarded"], ["db/"])
+            self.assertEqual(snap["quietMinutes"], 25)
+            self.assertEqual(snap["models"]["implementer"]["pair"]["claude-opus-5-5"],
+                             {"effort": "xhigh", "effortSource": "default", "ownEffort": False})
+            self.assertEqual(snap["models"]["implementer"]["pair"]["gemini-4-neon"],
+                             {"effort": "high", "effortSource": "pick", "ownEffort": True})
+            self.assertEqual(snap["plans"], [{"name": "M30", "status": "open", "devops": True, "docs": True,
+                                              "skipDocs": False, "canChangeDocs": True}])
+            (task,) = snap["tasks"]
+            self.assertEqual((task["id"], task["name"], task["plan"], task["state"], task["kind"]),
+                             ("t1", "Fix login", "M30", "implementing", "task"))
+            self.assertEqual(task["skips"], ["devops"])
+            self.assertEqual(task["picks"], {"reviewer": {"model": "gemini-4-neon", "effort": "medium"}})
+            self.assertEqual(task["canChange"], {"skipReviewer": True, "skipDevops": True,
+                                                 "implementer": True, "reviewer": True})
+        finally:
+            engine.close()
+
+    def test_catalog_lists_every_model_uncapped_with_approval_roles_and_reads_fresh(self):
+        self.assertFalse(flow.Flow.catalog()["known"])
+        many = [{"slug": f"org/model-{i:02d}", "capabilities": {"optionDescriptors": [
+            {"id": "thinking_effort", "options": levels("low", "high")}]}} for i in range(25)]
+        self.t3_caches(goose=many + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        cat = flow.Flow.catalog()
+        self.assertTrue(cat["known"])
+        self.assertGreater(len(cat["models"]), flow.MATCHES, "not capped at MATCHES")
+        by_key = {(m["provider"], m["model"]): m for m in cat["models"]}
+        self.assertEqual(by_key[("Claude", "claude-opus-5-5")]["approved"], True)
+        self.assertIn("lead", by_key[("Claude", "claude-opus-5-5")]["roles"])
+        self.assertEqual(by_key[("Claude", "claude-opus-5-5")]["efforts"], CLAUDE_EFFORTS)
+        self.assertEqual(by_key[("goose", "anthropic/claude-opus-5.5")]["approved"], True)
+        self.assertEqual(by_key[("goose", "org/model-00")]["approved"], False)
+        self.assertEqual(by_key[("goose", "org/model-00")]["roles"], [])
+        self.assertEqual(by_key[("goose", "org/model-00")]["efforts"], ["low", "high"])
+        # Reads fresh from T3's lists on each call.
+        self.t3_caches(goose=GOOSE_LIST[:1], claude=None, codex=None, antigravity=None)
+        fresh = flow.Flow.catalog()
+        self.assertEqual([(m["provider"], m["model"]) for m in fresh["models"]], [("goose", "qwen/qwen3.8-flash")])
+
 
 class QuotaTests(unittest.TestCase):
     """How the end of a failed run, as T3's wake notice gives it, tells a quota from any other failure, and its reset."""

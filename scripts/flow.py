@@ -35,6 +35,7 @@ PROVIDERS = {"claudeAgent": ("Claude", "effort"), "codex": ("Codex", "reasoningE
 MATCHES = 20  # Models one search shows.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = ("implementer", "reviewer", "devops", "lead", "docs")
+DASHBOARD_OPS = ("control", "pick", "lead", "reviewer", "devops", "docs", "ci", "guarded", "quiet", "skip")
 AUTHORS = ("implementer", "docs")  # Roles that write a task's PR in their own checkout.
 # Roles whose default may give way at setup to another approved model of the role that T3 runs.
 SPARE = ("implementer", "lead", "docs")
@@ -906,6 +907,23 @@ def pick_warnings(config, state, role, task=None, lists=None, spent=None):
     return warns
 
 
+def dashboard_pick_note(req, result):
+    """One human-readable 'From the dashboard:' line describing a pick change."""
+    role = req.get("role")
+    parts = []
+    if "model" in req:
+        parts.append("default model" if req["model"] in CLEAR else f"model {req['model']}")
+    if "effort" in req:
+        parts.append("default effort" if req["effort"] in CLEAR else f"effort {req['effort']}")
+    if "efforts" in req:
+        pairs = ", ".join(f"{m}={'default' if v in CLEAR else v}" for m, v in req["efforts"].items())
+        parts.append(f"pair efforts ({pairs})")
+    detail = ", ".join(parts)
+    if req.get("task") is not None:
+        return f"From the dashboard: set {result['name']} ({result['plan']}) {role} to {detail}."
+    return f"From the dashboard: set {role} to {detail}."
+
+
 def default_jev(config, context, role="implementer"):
     """Jev's valid model for one role of one task, {} when its answer was invalid; add_worker fills in what it leaves
     out. Raises when Jev gives no answer, so the caller records the problem and the worker starts without advice."""
@@ -1118,6 +1136,228 @@ class Flow:
                 for p in PROVIDERS for m in sorted(lists.get(p, {})) if all(w in m.lower() for w in words)]
         return {"known": True, "providers": {name: why.get(p, "ready") for p, (name, _) in PROVIDERS.items()},
                 "defaults": defaults, "models": hits[:MATCHES], "more": max(0, len(hits) - MATCHES)}
+
+    @staticmethod
+    def catalog():
+        """Every model this computer's T3 runs, uncapped: provider name, offered efforts, whether it has an ability
+        card (approved), and for which roles. Read from T3's lists on each call."""
+        lists, why = t3_lists()
+        if lists is None:
+            return {"known": False, "providers": {}, "models": [],
+                    "reason": "T3's model lists are not on this computer, so nothing can be checked or picked."}
+        route_roles = {(r["provider"], r["model"]): list(item.get("roles") or [])
+                       for name, item in approved().items() for r in routes(item, name)}
+        entries = []
+        for p in PROVIDERS:
+            for m in sorted(lists.get(p, {})):
+                roles = route_roles.get((p, m))
+                entries.append({"model": m, "provider": PROVIDERS[p][0], "efforts": list(lists[p][m]),
+                                "approved": roles is not None, "roles": list(roles or [])})
+        return {"known": True, "providers": {name: why.get(p, "ready") for p, (name, _) in PROVIDERS.items()},
+                "models": entries}
+
+    def settings(self, project):
+        """Everything a settings page shows, read-only."""
+        config, state = self.load(project)
+        models = {}
+        for role in ROLES:
+            info = role_model(config, state, role)
+            if role == "implementer":
+                pick = (state.get("picks") or {}).get("implementer") or {}
+                pair_efforts = pick.get("pairEfforts") or {}
+                info["pair"] = {
+                    m: {"effort": pair_effort(config, state, m),
+                        "effortSource": "pick" if (m in pair_efforts or pick.get("effort")) else "default",
+                        "ownEffort": m in pair_efforts}
+                    for m in PAIR}
+            models[role] = info
+        plans = [{"name": name, "status": plan["status"], "devops": devops_on(state, name),
+                  "docs": docs_on(state, name), "skipDocs": bool(plan.get("skipDocs")),
+                  "canChangeDocs": can_change_plan_docs(state, name)}
+                 for name, plan in state["plans"].items()]
+        tasks = [{"id": t["id"], "name": t["task"], "plan": t["plan"], "state": t["state"],
+                  "kind": t.get("kind", "task"), "skips": list(t.get("skips") or []),
+                  "picks": {role: {k: v for k, v in tp.items() if k in ("model", "effort")}
+                            for role, tp in (t.get("picks") or {}).items()},
+                  "canChange": {"skipReviewer": can_change_task_skip(state, t, "reviewer"),
+                                "skipDevops": can_change_task_skip(state, t, "devops"),
+                                "implementer": can_change_task_pick(state, t, "implementer"),
+                                "reviewer": can_change_task_pick(state, t, "reviewer")}}
+                 for t in state["tasks"].values()]
+        return {
+            "projectId": project,
+            "control": state["control"],
+            "fixed": {"repo": config["github"]["repo"], "branch": config["branch"],
+                      "requiredChecks": list(config["github"]["requiredChecks"]),
+                      "checks": [copy.deepcopy(c) for c in config.get("checks") or []],
+                      "noChecksReason": config.get("noChecksReason")},
+            "models": models,
+            "switches": {"lead": lead_on(state), "reviewer": reviewer_on(state),
+                         "devops": state.get("devopsOn", True), "docs": state.get("docsOn", True),
+                         "ci": state.get("ciOn", True)},
+            "docsPaths": docs_owns(state),
+            "guarded": list(state.get("guarded") or []),
+            "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
+            "plans": plans,
+            "tasks": tasks,
+        }
+
+    def _dashboard_change(self, config, state, item, lists, ci_result=None):
+        """Apply one validated dashboard change onto (config, state). Returns (op, result, wake, note)."""
+        require(isinstance(item, dict), "Each change must be an object")
+        op = text(item.get("op"), "op")
+        require(op in DASHBOARD_OPS, f"The dashboard cannot run {op}")
+        wake = False
+        if op == "control":
+            action = item.get("action")
+            require(action in {"activate", "pause", "resume", "stop"}, "action is activate, pause, resume or stop")
+            state["control"] = {"activate": "active", "resume": "active", "pause": "paused", "stop": "stopped"}[action]
+            result = {"control": state["control"]}
+            wake = action in {"activate", "resume"}
+            verbs = {"activate": "activated", "pause": "paused", "resume": "resumed", "stop": "stopped"}
+            note = f"From the dashboard: {verbs[action]} the workflow."
+        elif op == "lead":
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            state["leadOn"] = on
+            result = {"lead": on}
+            note = f"From the dashboard: turned the lead {'on' if on else 'off'}."
+        elif op == "reviewer":
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            state["reviewerOn"] = on
+            result = {"reviewer": on}
+            note = f"From the dashboard: turned the reviewer {'on' if on else 'off'}."
+        elif op == "devops":
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            state["devopsOn"] = on
+            keep = sorted(name for name, plan in state["plans"].items()
+                          if plan["started"] and plan["status"] != "done" and plan.get("devops", True) != on)
+            result = {"devops": on, "keep": keep}
+            note = f"From the dashboard: turned DevOps {'on' if on else 'off'}."
+        elif op == "docs":
+            on, raw = item.get("on"), item.get("paths")
+            require(on is not None or raw is not None, "Give on, paths or both")
+            require(on is None or isinstance(on, bool), "on is true or false")
+            paths = docs_paths(raw) if raw is not None else None
+            if on is not None:
+                state["docsOn"] = on
+            if paths is not None:
+                state["docsPaths"] = paths
+            now_on = state.get("docsOn", True)
+            keep = sorted(name for name, plan in state["plans"].items()
+                          if plan["started"] and plan["status"] != "done" and docs_on(state, name) != now_on)
+            result = {"docs": now_on, "paths": docs_owns(state), "keep": keep}
+            parts = []
+            if on is not None:
+                parts.append(f"turned the docs worker {'on' if on else 'off'}")
+            if paths is not None:
+                parts.append(f"set docs paths to {', '.join(result['paths'])}")
+            note = f"From the dashboard: {'; '.join(parts)}."
+        elif op == "guarded":
+            paths = guarded_paths(item.get("paths"))
+            state["guarded"] = paths
+            result = {"guarded": paths}
+            note = f"From the dashboard: set guarded paths to {', '.join(paths) if paths else 'none'}."
+        elif op == "quiet":
+            result = self.apply_quiet(config, item)
+            note = f"From the dashboard: set quiet minutes to {result['quietMinutes']}."
+        elif op == "skip":
+            role = item.get("role")
+            require(role in {"reviewer", "devops", "docs"}, "role is reviewer, devops or docs")
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            result = self.apply_skip(state, role, on, item)
+            if role == "docs":
+                note = f"From the dashboard: {'skipped' if on else 'unskipped'} docs for plan {result['plan']}."
+            else:
+                note = f"From the dashboard: {'skipped' if on else 'unskipped'} {role} for {result['name']} ({result['plan']})."
+        elif op == "pick":
+            result = self.apply_pick(config, state, item, lists)
+            note = dashboard_pick_note(item, result)
+        else:  # ci
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            changed, removed = ci_result if ci_result is not None else ([], [])
+            state["ciOn"] = on
+            if on:
+                state.pop("ciRemoved", None)
+            else:
+                saved = state.get("ciRemoved") or []
+                state["ciRemoved"] = saved + [c for c in removed if c["context"] not in {s["context"] for s in saved}]
+            freed = [] if on else [t for t in state["tasks"].values() if t["state"] in {"ci_failed", "pipeline_wait"}]
+            for task in freed:
+                for key in ("ciFailed", "pipeline", "waitingOn"):
+                    task.pop(key, None)
+                self.move(task, "confirmed", "CI is off")
+            result = {"ci": on, "changed": changed, "freed": [t["id"] for t in freed]}
+            note = f"From the dashboard: turned CI {'on' if on else 'off'}."
+        return op, result, wake, note
+
+    def _dashboard_commit_one(self, project, item, lists):
+        """Commit one dashboard change in its own transaction with audit op dashboard:<op> and a tell line."""
+        require(isinstance(item, dict), "Each change must be an object")
+        op = text(item.get("op"), "op")
+        require(op in DASHBOARD_OPS, f"The dashboard cannot run {op}")
+        ci_result = None
+        if op == "ci":
+            on = item.get("on")
+            require(isinstance(on, bool), "on is true or false")
+            config, state = self.load(project)
+            gh = self.hub_for(config["github"]["repo"])
+            if on:
+                back = list(state.get("ciRemoved") or [])
+                back += [{"context": n} for n in config["github"]["requiredChecks"] if n not in {c["context"] for c in back}]
+                ci_result = (gh.restore_ci_checks(config["branch"], back), [])
+            else:
+                ci_result = gh.drop_ci_checks(config["branch"])
+        out = {}
+
+        def change(config, state):
+            _, result, wake, note = self._dashboard_change(config, state, item, lists, ci_result=ci_result)
+            state["tell"].append(note)
+            out["wake"] = wake
+            return result
+        result = self.transact(project, change, f"dashboard:{op}")
+        return result, out["wake"]
+
+    def dashboard(self, project, req):
+        """Run one setting operation or a list of `changes` for the user at the dashboard: no orchestrator thread and
+        no authorization words needed. Refuses every non-setting operation. Supports `dryRun: true`."""
+        require(isinstance(req, dict), "Request must be an object")
+        dry_run = req.get("dryRun", False)
+        require(isinstance(dry_run, bool), "dryRun is true or false")
+        config, state = self.load(project)  # Verify the project is bound.
+        lists = t3_lists()[0]
+        if "changes" in req:
+            changes = req["changes"]
+            require(isinstance(changes, list), "changes must be a list")
+            results, any_wake = [], False
+            if dry_run:
+                for item in changes:
+                    snap_c, snap_s = copy.deepcopy(config), copy.deepcopy(state)
+                    try:
+                        _, res, wake, _ = self._dashboard_change(config, state, item, lists)
+                        results.append({"ok": True, **res})
+                        any_wake = any_wake or wake
+                    except (Refused, github.Failed) as error:
+                        config, state = snap_c, snap_s
+                        results.append({"ok": False, "error": str(error)})
+                return {"results": results, "wake": any_wake}
+            for item in changes:
+                try:
+                    res, wake = self._dashboard_commit_one(project, item, lists)
+                    results.append({"ok": True, **res})
+                    any_wake = any_wake or wake
+                except (Refused, github.Failed) as error:
+                    results.append({"ok": False, "error": str(error)})
+            return {"results": results, "wake": any_wake}
+        if dry_run:
+            _, res, wake, _ = self._dashboard_change(config, state, req, lists)
+            return {**res, "wake": wake}
+        res, wake = self._dashboard_commit_one(project, req, lists)
+        return {**res, "wake": wake}
 
     def apply_pick(self, config, state, req, lists):
         """Apply a validated pick change to state (for a role, the implementer pair's efforts, or a single task)."""
