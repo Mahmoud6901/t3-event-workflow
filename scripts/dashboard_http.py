@@ -139,12 +139,9 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                                             ("Referrer-Policy", "no-referrer")],
                              no_store=True)
             return
-        self._send_bytes(
-            403,
-            b"This unlock link is invalid or has expired. Open the dashboard from its shortcut or by running t3-workflow dashboard.\n",
-            "text/plain; charset=utf-8",
-            no_store=True,
-        )
+        # A ticket that is wrong, old or used sets nothing and goes to the page, which works when this browser is
+        # unlocked already (an old address from its history) and else says, in the user's language, how to open it.
+        self._send_bytes(303, b"", "text/plain; charset=utf-8", extra_headers=[("Location", "/")], no_store=True)
 
     def _use_ticket(self, stamp):
         """True the first time a ticket is used. Used ones are kept only as long as a ticket could still work."""

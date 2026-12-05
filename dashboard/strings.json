@@ -48,12 +48,12 @@
     "multi.mixedHint": "Fields where chosen projects differ show \"Mixed\" and keep each project's own value unless you change them.",
 
     "section.controls": "Controls",
-    "controls.stateLabel": "Binding state",
+    "controls.stateLabel": "State",
     "controls.activate": "Activate",
     "controls.pause": "Pause",
     "controls.resume": "Resume",
     "controls.stop": "Stop",
-    "controls.stopStaged": "Stop staged (undo)",
+    "controls.stopStaged": "Stops on save (undo)",
     "controls.immediateNote": "Activate, pause and resume act right away.",
     "controls.stopNote": "Stop also cancels running workers, so it goes through Save.",
     "controls.workingWorkers": {
@@ -196,8 +196,8 @@
     "save.willRefuse": "Refused",
     "save.willApply": "Ready",
     "save.warningsTitle": "Warnings",
-    "save.refusalsNote": "Refused changes will stay staged so you can correct them.",
-    "save.noneApplicable": "Every staged change was refused. Close this window to correct them.",
+    "save.refusalsNote": "Refused changes stay on the page so you can correct them.",
+    "save.noneApplicable": "Every change was refused. Close this window to correct them.",
 
     "change.stopCancel": {
       "one": "Stop {project} and cancel 1 running worker",
@@ -234,7 +234,7 @@
     "result.refused": "Refused",
     "result.dismiss": "Dismiss",
     "result.wakeFailed": "The orchestrator could not be told right now and will act on its next turn.",
-    "result.refusedKept": "Refused changes stay staged below so you can fix them.",
+    "result.refusedKept": "Refused changes stay below so you can correct them.",
 
     "leave.title": "Unsaved changes",
     "leave.body": "You have unsaved changes. If you continue, they will be discarded.",
@@ -260,7 +260,7 @@
     "msg.t3Stopped.body": "يعمل سير العمل فقط أثناء تشغيل T3 Code، لذا لا يوجد ما يُعرَض الآن. افتح T3 Code، ثم أعد تحميل هذه الصفحة.",
     "msg.noProjects.title": "لم يُعَدّ أي مشروع بعد",
     "msg.noProjects.body": "في مشروع T3 على GitHub، افتح جلسة Claude أو Codex واكتب: \"use t3 workflow: set up this project\". سيظهر المشروع هنا بعد ذلك.",
-    "msg.locked.title": "هذا المتصفح غير مُفعَّل بعد",
+    "msg.locked.title": "لم يُفتح قفل هذا المتصفح بعد",
     "msg.locked.body": "افتح لوحة التحكم من اختصارها المسمّى \"{shortcut}\"، أو بتشغيل الأمر {command}.",
     "msg.error.title": "تعذّر الاتصال بخادم لوحة التحكم",
     "msg.error.body": "تأكّد من أن خادم لوحة التحكم يعمل، ثم أعد تحميل هذه الصفحة.",
@@ -274,8 +274,8 @@
 
     "state.active": "نشط",
     "state.paused": "متوقف مؤقتًا",
-    "state.stopped": "موقوف",
-    "state.mixed": "متباين",
+    "state.stopped": "متوقف",
+    "state.mixed": "مختلف",
 
     "multi.title": "عدة مشاريع",
     "multi.chooseLabel": "المشاريع المختارة",
@@ -291,15 +291,15 @@
     "multi.selectAll": "تحديد الكل",
     "multi.clearAll": "مسح التحديد",
     "multi.unavailable": "غير متاح",
-    "multi.mixedHint": "الحقول التي تختلف فيها المشاريع المختارة تظهر بوسم «متباين»، ويحتفظ كل مشروع بقيمته ما لم تغيّرها.",
+    "multi.mixedHint": "الحقول التي تختلف فيها المشاريع المختارة تظهر بوسم «مختلف»، ويحتفظ كل مشروع بقيمته ما لم تغيّرها.",
 
     "section.controls": "التحكّم",
-    "controls.stateLabel": "حالة الربط",
+    "controls.stateLabel": "الحالة",
     "controls.activate": "تفعيل",
     "controls.pause": "إيقاف مؤقت",
     "controls.resume": "استئناف",
     "controls.stop": "إيقاف كامل",
-    "controls.stopStaged": "الإيقاف الكامل مُجهَّز (تراجع)",
+    "controls.stopStaged": "سيتوقف عند الحفظ (تراجع)",
     "controls.immediateNote": "يُطبَّق التفعيل والإيقاف المؤقت والاستئناف فورًا.",
     "controls.stopNote": "الإيقاف الكامل يلغي العمّال قيد العمل أيضًا، لذا يمرّ عبر زر الحفظ.",
     "controls.workingWorkers": {
@@ -329,7 +329,7 @@
     "models.defaultPair": "الثنائي الافتراضي ({models})",
     "models.pairTitle": "مستوى جهد ثنائي المُنفِّذ",
     "models.pairNote": "افتراضيًا، يتناوب هذان النموذجان على التنفيذ، ولكل منهما مستوى جهد مستقل.",
-    "models.noEffort": "بلا جهد",
+    "models.noEffort": "لا يوجد",
     "models.effortMismatch": "هذا النموذج لا يقبل مستوى الجهد الحالي؛ اختر أحد المستويات المتاحة له.",
     "source.task": "المهمة",
     "source.project": "المشروع",
@@ -358,20 +358,20 @@
     "switch.devops": "DevOps",
     "switch.devopsDesc": "استخدام عامل DevOps لتحديث طلبات الدمج وفرز إخفاقات CI ودمجها في الخطط الجديدة.",
     "switch.docs": "عامل التوثيق",
-    "switch.docsDesc": "تحديث README والوثائق وAGENTS.md بعد انتهاء الخطة.",
+    "switch.docsDesc": "تحديث README والوثائق و AGENTS.md بعد انتهاء الخطة.",
     "switch.ci": "CI",
     "switch.ciDesc": "اشتراط فحوصات GitHub CI قبل الدمج؛ أوقفه عند تعذّر تشغيل Actions.",
     "switch.on": "مُفعَّل",
-    "switch.off": "مُوقَف",
+    "switch.off": "مُعطَّل",
 
     "section.other": "إعدادات أخرى",
     "other.docsPaths": "مسارات التوثيق",
     "other.docsPathsHint": "مسار واحد في كل سطر بالنسبة إلى جذر المستودع. يُدرَج AGENTS.md دائمًا.",
     "other.guarded": "المسارات المحمية",
     "other.guardedHint": "مسار واحد في كل سطر. أي طلب دمج يمسّ هذه المسارات ينتظر إجابتك. اتركه فارغًا لعدم حماية أي مسار.",
-    "other.quietMinutes": "دقائق الهدوء",
+    "other.quietMinutes": "دقائق الصمت",
     "other.quietMinutesHint": "الدقائق قبل استبدال عامل صامت (عدد صحيح لا يقل عن 1).",
-    "other.mixedPlaceholder": "متباين بين المشاريع المختارة — عدّل للاستبدال في الجميع",
+    "other.mixedPlaceholder": "مختلف بين المشاريع المختارة — عدّل للاستبدال في الجميع",
 
     "section.tasks": "الخطط والمهام",
     "tasks.empty": "لا توجد خطط أو مهام في هذا المشروع بعد.",
@@ -394,7 +394,7 @@
     "tasks.state.pipeline_wait": "تنتظر خط التكامل",
     "tasks.state.blocked": "مُعلَّقة",
     "tasks.state.merged": "مدموجة",
-    "tasks.state.dropped": "مُسقَطة",
+    "tasks.state.dropped": "ملغاة",
     "tasks.state.unchanged": "بلا تغيير",
     "tasks.planStatus.open": "مفتوحة",
     "tasks.planStatus.done": "مكتملة",
@@ -422,7 +422,7 @@
       "other": "{n} ثانية"
     },
 
-    "field.mixed": "متباين",
+    "field.mixed": "مختلف",
     "field.modified": "مُعدَّل",
     "field.undo": "تراجع",
 
@@ -436,7 +436,7 @@
       "many": "حفظ {n} تغييرًا",
       "other": "حفظ {n} تغيير"
     },
-    "save.discardAll": "تجاهل",
+    "save.discardAll": "إلغاء التغييرات",
     "save.checking": "جارٍ فحص التغييرات…",
     "save.saving": "جارٍ الحفظ…",
     "save.dialogTitle": "مراجعة التغييرات",
@@ -462,8 +462,8 @@
     "save.willRefuse": "مرفوض",
     "save.willApply": "جاهز",
     "save.warningsTitle": "تنبيهات",
-    "save.refusalsNote": "ستبقى التغييرات المرفوضة مُجهَّزة لتتمكّن من تصحيحها.",
-    "save.noneApplicable": "رُفضت كل التغييرات المُجهَّزة. أغلق هذه النافذة لتصحيحها.",
+    "save.refusalsNote": "تبقى التغييرات المرفوضة في الصفحة لتتمكّن من تصحيحها.",
+    "save.noneApplicable": "رُفضت كل التغييرات. أغلق هذه النافذة لتصحيحها.",
 
     "change.stopCancel": {
       "zero": "إيقاف {project} (لا عمّال قيد العمل لإلغائهم)",
@@ -478,17 +478,17 @@
     "change.control.pause": "إيقاف {project} مؤقتًا",
     "change.control.resume": "استئناف {project}",
     "change.switchOn": "تفعيل {name}",
-    "change.switchOff": "إيقاف {name}",
+    "change.switchOff": "تعطيل {name}",
     "change.docsPaths": "ضبط مسارات التوثيق على {paths}",
     "change.guarded": "ضبط المسارات المحمية على {paths}",
     "change.guardedNone": "مسح المسارات المحمية",
     "change.quiet": {
-      "zero": "ضبط دقائق الهدوء على 0 دقيقة",
-      "one": "ضبط دقائق الهدوء على دقيقة واحدة",
-      "two": "ضبط دقائق الهدوء على دقيقتين",
-      "few": "ضبط دقائق الهدوء على {n} دقائق",
-      "many": "ضبط دقائق الهدوء على {n} دقيقة",
-      "other": "ضبط دقائق الهدوء على {n} دقيقة"
+      "zero": "ضبط دقائق الصمت على 0 دقيقة",
+      "one": "ضبط دقائق الصمت على دقيقة واحدة",
+      "two": "ضبط دقائق الصمت على دقيقتين",
+      "few": "ضبط دقائق الصمت على {n} دقائق",
+      "many": "ضبط دقائق الصمت على {n} دقيقة",
+      "other": "ضبط دقائق الصمت على {n} دقيقة"
     },
     "change.pickRole": "ضبط {role}: {detail}",
     "change.pickTask": "ضبط {role} للمهمة {task}: {detail}",
@@ -507,12 +507,12 @@
     "result.applied": "تم التطبيق",
     "result.refused": "مرفوض",
     "result.dismiss": "إخفاء",
-    "result.wakeFailed": "تعذّر إبلاغ المُنسِّق الآن، وسيتصرّف في دورته القادمة.",
-    "result.refusedKept": "تبقى التغييرات المرفوضة مُجهَّزة أدناه لتتمكّن من تصحيحها.",
+    "result.wakeFailed": "تعذّر إبلاغ المُنسِّق الآن، وسينفّذ ذلك في دوره التالي.",
+    "result.refusedKept": "تبقى التغييرات المرفوضة أدناه لتتمكّن من تصحيحها.",
 
     "leave.title": "تغييرات غير محفوظة",
-    "leave.body": "لديك تغييرات غير محفوظة. إن تابعت الآن فسيتم تجاهلها.",
+    "leave.body": "لديك تغييرات غير محفوظة. إن تابعت الآن فستُلغى.",
     "leave.stay": "البقاء",
-    "leave.discard": "تجاهل والمتابعة"
+    "leave.discard": "إلغاء التغييرات والمتابعة"
   }
 }

@@ -301,12 +301,12 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
         self.assertFalse(json.loads(body)["ok"])
 
-        # A missing, wrong or old ticket, or the secret itself, on /unlock returns 403 and sets no cookie.
+        # A missing, wrong or old ticket, or the secret itself, on /unlock sets no cookie and goes to the page.
         old = self.unlock_path(time.time() - dashboard.TICKET_SECONDS - 5)
         for bad in ("/unlock", "/unlock?ticket=wrong", f"/unlock?key={self.secret}", f"/unlock?ticket={self.secret}", old,
                     "/unlock?ticket=1.2.caf%C3%A9"):
             status, headers, body = raw_request(port, "GET", bad)
-            self.assertEqual(status, 403, bad)
+            self.assertEqual((status, headers.get("Location")), (303, "/"), bad)
             self.assertEqual(headers.get("Content-Security-Policy"), expected_csp, bad)
             self.assertNotIn("Set-Cookie", headers)
             self.assertNotIn(self.secret, body.decode("utf-8"))
@@ -320,7 +320,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
         self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
         status, headers, _ = raw_request(port, "GET", path)
-        self.assertEqual(status, 403, "the same ticket again")
+        self.assertEqual(status, 303, "the same ticket again goes to the page")
         self.assertNotIn("Set-Cookie", headers)
 
         # The cookie works now and across a server restart.

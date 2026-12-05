@@ -1693,6 +1693,7 @@
     const anyNotPaused = states.some((s) => s !== "paused");
     const anyNotStopped = states.some((s) => s !== "stopped");
     const stopStaged = isFieldModified(pids, "stop");
+    const startAction = states.every((s) => s === "paused" || s === "active") && states.includes("paused") ? "resume" : "activate";
 
     const badgeCls =
       currentState === "active"
@@ -1724,13 +1725,14 @@
           el("span", { class: "badge badge-neutral", text: workersLabel }),
         ]),
         el("div", { class: "controls-buttons" }, [
+          // Activating and resuming do the same in the engine, so one button starts work: it says Resume after a pause.
           el("button", {
             type: "button",
             class: "btn",
             disabled: app.busy || !anyNotActive,
-            text: app.busy ? t("controls.acting") : t("controls.activate"),
-            "data-focus-id": "ctrl:activate",
-            onclick: () => runImmediateControl("activate"),
+            text: app.busy ? t("controls.acting") : startAction === "resume" ? t("controls.resume") : t("controls.activate"),
+            "data-focus-id": "ctrl:start",
+            onclick: () => runImmediateControl(startAction),
           }),
           el("button", {
             type: "button",
@@ -1739,14 +1741,6 @@
             text: t("controls.pause"),
             "data-focus-id": "ctrl:pause",
             onclick: () => runImmediateControl("pause"),
-          }),
-          el("button", {
-            type: "button",
-            class: "btn",
-            disabled: app.busy || !anyNotActive,
-            text: t("controls.resume"),
-            "data-focus-id": "ctrl:resume",
-            onclick: () => runImmediateControl("resume"),
           }),
           el("button", {
             type: "button",
@@ -1920,7 +1914,9 @@
         effortField.appendChild(el("div", { class: "readonly-value" }, effText));
       } else {
         const effectiveModelId = !modelState.mixed && sameModelDisplay && typeof displays[0].modelValue === "string" ? displays[0].modelValue : null;
-        const offered = effectiveModelId ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
+        // The engine takes a model's own extra levels only when that model is chosen; a default model takes the standard ones.
+        const offered =
+          effectiveModelId && displays[0].modelSource !== "default" ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
         if (offered && offered.length === 0) {
           effortField.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
         } else {
@@ -2494,7 +2490,8 @@
       effortCol.appendChild(el("div", { class: "readonly-value" }, bdiLtr(info.effortValue)));
     } else {
       const effectiveModelId = typeof info.modelValue === "string" ? info.modelValue : null;
-      const offered = effectiveModelId ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
+      const offered =
+        effectiveModelId && info.modelSource !== "default" ? offeredEffortsFor(effectiveModelId, true) : STANDARD_EFFORTS.slice();
       if (offered && offered.length === 0) {
         effortCol.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
       } else {
