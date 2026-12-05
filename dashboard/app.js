@@ -33,6 +33,7 @@
     pendingLeaveAction: null,
     pickerContext: null,
     multiMenuOpen: false,
+    showFinished: {}, // { [pid]: true } where finished plans and tasks are shown
     suppressHashPrompt: false,
   };
 
@@ -2272,19 +2273,28 @@
         continue;
       }
 
+      // A long-lived project has hundreds of finished tasks, and nothing on one can change: they stay behind a button.
+      const showFinished = Boolean(app.showFinished[pid]);
+      const finishedCount = tasks.filter((task) => FINISHED_STATES.has(task.state)).length;
       const tasksByPlan = new Map();
       for (const task of tasks) {
+        if (!showFinished && FINISHED_STATES.has(task.state)) continue;
         if (!tasksByPlan.has(task.plan)) tasksByPlan.set(task.plan, []);
         tasksByPlan.get(task.plan).push(task);
       }
 
+      let shown = 0;
       const renderedPlans = new Set();
       for (const plan of plans) {
         renderedPlans.add(plan.name);
-        group.appendChild(renderPlanBlock(pid, snap, plan, tasksByPlan.get(plan.name) || []));
+        const planTasks = tasksByPlan.get(plan.name) || [];
+        if (!showFinished && plan.status === "done" && !planTasks.length) continue;
+        shown += 1;
+        group.appendChild(renderPlanBlock(pid, snap, plan, planTasks));
       }
       for (const [planName, planTasks] of tasksByPlan.entries()) {
         if (renderedPlans.has(planName)) continue;
+        shown += 1;
         group.appendChild(
           renderPlanBlock(
             pid,
@@ -2292,6 +2302,25 @@
             { name: planName, status: "open", skipDocs: false, canChangeDocs: false },
             planTasks
           )
+        );
+      }
+      if (!shown) {
+        group.appendChild(el("p", { class: "card-note", text: t("tasks.allFinished") }));
+      }
+      if (finishedCount || plans.some((plan) => plan.status === "done")) {
+        const focusId = pid + ":showFinished";
+        group.appendChild(
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-ghost",
+            "aria-expanded": showFinished ? "true" : "false",
+            "data-focus-id": focusId,
+            text: showFinished ? t("tasks.hideFinished") : t("tasks.showFinished", { n: finishedCount }),
+            onclick: () => {
+              app.showFinished[pid] = !showFinished;
+              render(focusId);
+            },
+          })
         );
       }
       card.appendChild(group);

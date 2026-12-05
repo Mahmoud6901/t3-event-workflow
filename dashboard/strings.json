@@ -125,6 +125,9 @@
 
     "section.tasks": "Plans and tasks",
     "tasks.empty": "No plans or tasks in this project yet.",
+    "tasks.allFinished": "Every plan and task here is finished.",
+    "tasks.showFinished": "Show finished plans and tasks ({n})",
+    "tasks.hideFinished": "Hide finished plans and tasks",
     "tasks.plan": "Plan",
     "tasks.skipDocs": "Skip docs worker for this plan",
     "tasks.skipReviewer": "Skip reviewer",
@@ -375,6 +378,9 @@
 
     "section.tasks": "الخطط والمهام",
     "tasks.empty": "لا توجد خطط أو مهام في هذا المشروع بعد.",
+    "tasks.allFinished": "كل الخطط والمهام هنا مكتملة.",
+    "tasks.showFinished": "إظهار الخطط والمهام المكتملة ({n})",
+    "tasks.hideFinished": "إخفاء الخطط والمهام المكتملة",
     "tasks.plan": "الخطة",
     "tasks.skipDocs": "تخطّي عامل التوثيق لهذه الخطة",
     "tasks.skipReviewer": "تخطّي المُراجِع",

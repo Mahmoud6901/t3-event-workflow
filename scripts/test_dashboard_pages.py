@@ -8,7 +8,9 @@ import copy
 import json
 from pathlib import Path
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -551,6 +553,14 @@ class DashboardPagesTests(unittest.TestCase):
         self.assertEqual(missing, [], f"Keys used in JS missing from strings.json: {missing}")
         unused = sorted(set(en.keys()) - used_keys)
         self.assertEqual(unused, [], f"Unused keys in strings.json: {unused}")
+
+    def test_the_page_scripts_parse(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH, so nothing here can parse JavaScript")
+        for script in sorted(DASHBOARD_DIR.glob("*.js")):
+            done = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, f"{script.name}: {done.stderr.strip()[-300:]}")
 
     def test_pages_comply_with_strict_csp_and_make_no_external_requests(self):
         html = (DASHBOARD_DIR / "index.html").read_text(encoding="utf-8")
