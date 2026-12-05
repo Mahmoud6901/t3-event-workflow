@@ -237,6 +237,54 @@ class InstallTests(unittest.TestCase):
             else:
                 self.assertEqual(problems, ["Neither `claude` nor `codex` is on PATH: the orchestrator runs on one of them."])
 
+    def test_dashboard_action_starts_server_opens_unlock_url_and_never_prints_the_key(self):
+        import contextlib
+        import io
+        import dashboard
+        secret = dashboard.ensure_state(install.STATE, default_port=52345)["key"]
+        opened = []
+        out = io.StringIO()
+        with patch.object(install.dashboard, "ensure_running", return_value=(52345, secret)), \
+                patch.object(install.webbrowser, "open", side_effect=opened.append), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(install.main(["dashboard", "--home", str(self.home)]), 0)
+        self.assertEqual(opened, [f"http://127.0.0.1:52345/unlock?key={secret}"])
+        printed = out.getvalue()
+        self.assertIn("http://127.0.0.1:52345/", printed)
+        self.assertNotIn(secret, printed)
+        self.assertNotIn("unlock", printed)
+
+    def test_status_shows_dashboard_address_and_state_and_uninstall_stops_and_removes_its_files(self):
+        import contextlib
+        import io
+        import dashboard
+        import watcher
+        secret = dashboard.ensure_state(install.STATE, default_port=52400)["key"]
+        (install.STATE / dashboard.LOG_FILE).write_text("started\n", encoding="utf-8")
+        (install.STATE / dashboard.PID_FILE).write_text("999999", encoding="utf-8")
+        # Not running:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(install.main(["status", "--home", str(self.home)]), 0)
+        self.assertIn("[ ] Dashboard (http://127.0.0.1:52400/): not running", out.getvalue())
+        self.assertNotIn(secret, out.getvalue())
+        # Running (simulated with lock held):
+        lock = watcher.hold(install.STATE, dashboard.LOCK)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["status", "--home", str(self.home)]), 0)
+        finally:
+            lock.close()
+        self.assertIn("[x] Dashboard (http://127.0.0.1:52400/): running", out.getvalue())
+        self.assertNotIn(secret, out.getvalue())
+        # Uninstall stops the server and removes its files.
+        with patch.object(install.dashboard, "stop", return_value=True) as stop:
+            self.run_installer("uninstall")
+        stop.assert_called_once_with(install.STATE)
+        for path in dashboard.state_files(install.STATE):
+            self.assertFalse(path.exists(), path)
+
 
 if __name__ == "__main__":
     unittest.main()

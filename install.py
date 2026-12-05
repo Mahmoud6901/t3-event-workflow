@@ -2,10 +2,11 @@
 """Install the T3 event workflow on this computer (Windows, macOS or Linux).
 
     t3-workflow install     add the hooks and instruction pointers (safe to repeat)
-    t3-workflow status      show what is installed, and each project's own copy
+    t3-workflow status      show what is installed, the dashboard and each project's own copy
+    t3-workflow dashboard   make sure the dashboard server runs and open it in the default browser
     t3-workflow upgrade     after updating the package: move each project into its own copy and bring every copy
                             to this version (each bound project runs its own copy of the code, with its own data)
-    t3-workflow uninstall   remove them again
+    t3-workflow uninstall   remove them again and stop the dashboard server
     t3-workflow sweep       remove the workers' worktrees nobody uses now, as the watcher does every 30 minutes;
                             --dry-run only shows which would go and which stay, and why
 
@@ -33,9 +34,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import webbrowser
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import dashboard  # noqa: E402 - standard library only, like this file
 import health  # noqa: E402 - standard library only, like this file
 import homes  # noqa: E402
 import places  # noqa: E402
@@ -256,6 +259,18 @@ class Installer:
         return f"{manual} failed; run it yourself." if done.returncode else None
 
     # ---- commands --------------------------------------------------------------
+    def remove_dashboard(self):
+        """Stop the dashboard server and remove its files under state/."""
+        note = None
+        if not self.dry_run and not dashboard.stop(STATE):
+            note = "The dashboard server did not stop; stop it and remove its files in state/."
+        for path in dashboard.state_files(STATE):
+            try:
+                self.delete(path)
+            except OSError:
+                note = note or f"Could not remove {path} (in use?)."
+        return note
+
     def apply(self, remove=False):
         self.set_hooks(self.home / ".claude" / "settings.json", hook_groups(), remove)
         self.set_hooks(self.home / ".codex" / "hooks.json", hook_groups("codex"), remove)
@@ -263,7 +278,8 @@ class Installer:
         self.set_pointer(self.home / ".codex" / "AGENTS.md", remove)
         note = self.set_goose_models(remove)
         watcher_note = self.set_watcher(remove)
-        note = "\n".join(n for n in (note, watcher_note) if n) or None
+        dashboard_note = self.remove_dashboard() if remove else None
+        note = "\n".join(n for n in (note, watcher_note, dashboard_note) if n) or None
         if not remove and not self.dry_run:
             STATE.mkdir(parents=True, exist_ok=True)
         return note
@@ -421,20 +437,41 @@ def swept_lines(name, result, dry_run):
     return lines or [f"{name}: no unused worktree to remove"]
 
 
+def dashboard_status(state):
+    """Whether the dashboard server is running, and its plain address (never the key)."""
+    is_running = dashboard.running(state)
+    port = dashboard.saved_port(state) or dashboard.DEFAULT_PORT
+    return [(f"Dashboard ({dashboard.plain_url(port)}): {'running' if is_running else 'not running'}", is_running)]
+
+
+def open_dashboard(state):
+    """Make sure the dashboard server runs and open its unlock address in the default browser. Never prints the key."""
+    try:
+        port, key = dashboard.ensure_running(state)
+    except Exception as error:  # noqa: BLE001
+        print(f"Could not start the dashboard: {dashboard.sanitize(error, dashboard.read_secret(state))}")
+        return 1
+    webbrowser.open(dashboard.unlock_url(port, key))
+    print(f"Opened the dashboard at {dashboard.plain_url(port)}")
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["hook"]:  # t3-workflow hook <runtime> <hook>: what the installed hooks run.
         import t3_hooks
         return t3_hooks.main(argv[1:])
     parser = argparse.ArgumentParser(prog="t3-workflow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["install", "status", "upgrade", "sweep", "uninstall"])
+    parser.add_argument("action", choices=["install", "status", "upgrade", "sweep", "dashboard", "uninstall"])
     parser.add_argument("--home", default=Path.home(), help=argparse.SUPPRESS)  # For tests.
     parser.add_argument("--dry-run", action="store_true",
                         help="show which files would change; for sweep, which worktrees would go and which stay")
     args = parser.parse_args(argv)
+    if args.action == "dashboard":
+        return open_dashboard(STATE)
     installer = Installer(args.home, args.dry_run)
     if args.action == "status":
-        for name, ok in installer.status() + project_status(STATE):
+        for name, ok in installer.status() + dashboard_status(STATE) + project_status(STATE):
             print(f"  [{'x' if ok else ' '}] {name}")
         for line in worktree_lines(STATE):
             print(f"  {line}")
