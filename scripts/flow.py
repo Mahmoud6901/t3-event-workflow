@@ -16,6 +16,7 @@ import subprocess
 import sys
 import zoneinfo
 
+import dashboard
 import github
 import health
 import jev
@@ -1119,7 +1120,8 @@ class Flow:
             exists = self.db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone()
             require(not exists, f"Project {project} is already bound")
             self.db.execute("INSERT INTO projects VALUES (?,?,?)", (project, store.packed(config), store.packed(state)))
-        return {"projectId": project, "control": "paused", "repo": config["github"]["repo"]}
+        return {"projectId": project, "control": "paused", "repo": config["github"]["repo"],
+                "dashboard": dashboard.address()}
 
     def models(self, req):
         """For setup and model changes: which providers T3 can run, whether it runs each role's default, and the models
@@ -2680,6 +2682,7 @@ class Flow:
                           "tasks": {t["id"]: list(t["skips"]) for t in state["tasks"].values() if t.get("skips")}},
                 "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
                 "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent)),
+                "dashboard": dashboard.address(),
                 **({"worktrees": {"removed": swept.get("removed", 0), "kept": len(swept.get("kept") or [])}}
                    if swept.get("removed") or swept.get("kept") else {})}
 

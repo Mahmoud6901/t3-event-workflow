@@ -136,6 +136,9 @@ stops the dashboard server and removes it all again. Every file it edits is back
 | Windows Startup folder | `t3-workflow-watch.cmd`, which starts the watcher at logon |
 | `~/Library/LaunchAgents/com.t3-workflow.watch.plist` (macOS) | The same, as a LaunchAgent |
 | `~/.config/systemd/user/t3-workflow-watch.service` (Linux) | The same, as a systemd user unit, enabled with `systemctl --user enable` |
+| Desktop and Start menu Programs (Windows) | `T3 Workflow dashboard.lnk`, a shortcut that opens the settings dashboard with no console window |
+| `~/Applications/T3 Workflow dashboard.app` (macOS) | The same, as an app bundle |
+| `~/.local/share/applications/t3-workflow-dashboard.desktop` (Linux) | The same, as a desktop entry (plus an executable copy on the desktop when a desktop folder exists) |
 
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
 its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once.
@@ -219,6 +222,28 @@ accounts would be a hard wall.
 After `uv tool upgrade t3-event-workflow`, run `t3-workflow upgrade`. It moves each binding an older
 version kept in the shared data into its own copy, and brings every copy to the new version. `t3-workflow status` names a copy that
 is older. Workers that started before keep working, and each project's watcher restarts on the new code.
+
+## The dashboard
+
+The settings dashboard lets you view and change your workflow settings in a browser. It has one page
+per project (**Projects**) and one page to **Edit several projects** together (fields where chosen
+projects differ show **Mixed** and keep each project's own value unless you change them).
+
+- **Controls:** **Activate**, **Pause**, **Resume** and **Stop**. Activate, pause and resume act right
+  away; Stop also cancels running workers, so it goes through **Save**.
+- **Models:** **Model** and **Effort** for each worker (Lead, Implementer, Reviewer, DevOps and Docs
+  worker), **Implementer pair efforts**, and per-task implementer and reviewer choices under **Plans
+  and tasks**. The orchestrator's model is not set here; change it in T3 Code's own model picker.
+- **Switches and other settings:** Lead, Reviewer, DevOps, Docs worker and CI switches, plus **Docs
+  paths**, **Guarded paths** and **Quiet minutes**.
+- **Skips:** **Skip reviewer** or **Skip DevOps** for a task, and **Skip docs worker for this plan**.
+- **One Save:** clicking **Save** opens **Review changes** first to show what will change (and any
+  warnings or refused changes) before **Confirm and save**.
+
+Open it from the **T3 Workflow dashboard** shortcut, by running `t3-workflow dashboard`, or at the
+address `t3-workflow status` shows once your browser is unlocked. It is available in English and
+Arabic (`العربية`) with light and dark themes, runs only on this computer, and everything it does can
+also be done by telling the orchestrator.
 
 ## The dashboard server
 

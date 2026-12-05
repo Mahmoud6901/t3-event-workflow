@@ -22,6 +22,8 @@ one up first, to state/backups in its data folder (a clone's own state/, else ~/
     ~/.t3/userdata/settings.json  OpenRouter models T3 does not list for goose (only while T3 is closed)
     Windows Startup folder    t3-workflow-watch.cmd: starts scripts/watch.py at logon, in place of t3-capacity-watch.cmd
     macOS / Linux             a LaunchAgent / a systemd user unit that does the same
+    Shortcut                  "T3 Workflow dashboard" on Desktop and Start menu (Windows), ~/Applications (macOS),
+                              or ~/.local/share/applications and Desktop (Linux), opening the dashboard with no console
 """
 import argparse
 from datetime import datetime
@@ -32,6 +34,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import webbrowser
@@ -45,12 +48,39 @@ import places  # noqa: E402
 import store  # noqa: E402
 import watcher  # noqa: E402
 STATE, SECRETS = places.STATE, places.SECRETS  # A clone's own state/, or ~/.t3-workflow for an installed copy.
+INSTALL_SCRIPT = Path(__file__).resolve()
 HOOK_SCRIPT = ROOT / "scripts" / "t3_hooks.py"
 WATCH_SCRIPT = ROOT / "scripts" / "watch.py"
-STARTUP = Path("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup")  # Under the home folder.
+WIN_PROGRAMS = Path("AppData/Roaming/Microsoft/Windows/Start Menu/Programs")  # Under the home folder.
+WIN_DESKTOP = Path("Desktop")  # Under the home folder; fallback when Known Folders and registry are unavailable.
+STARTUP = WIN_PROGRAMS / "Startup"  # Under the home folder.
 WATCH_ENTRY, OLD_WATCH_ENTRY = "t3-workflow-watch.cmd", "t3-capacity-watch.cmd"
 LAUNCH_AGENT, AGENT_LABEL = Path("Library/LaunchAgents/com.t3-workflow.watch.plist"), "com.t3-workflow.watch"  # macOS
 SYSTEMD_UNIT = Path(".config/systemd/user/t3-workflow-watch.service")  # Linux
+SHORTCUT_NAME = "T3 Workflow dashboard"
+MAC_APP = Path("Applications") / f"{SHORTCUT_NAME}.app"  # Under the home folder.
+MAC_EXEC = "t3-workflow-dashboard"
+LINUX_APPLICATIONS = Path(".local/share/applications")
+LINUX_DESKTOP_FILE = "t3-workflow-dashboard.desktop"
+ICON_ICO = ROOT / "assets" / "dashboard.ico"
+ICON_PNG = ROOT / "assets" / "dashboard.png"
+ICON_ICNS = ROOT / "assets" / "dashboard.icns"
+# Windows Known Folder GUIDs and User Shell Folders registry value names.
+KNOWN_FOLDERS = {
+    "Desktop": ("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", "Desktop"),
+    "Programs": ("{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}", "Programs"),
+}
+LNK_CLSID = bytes.fromhex("0114020000000000c000000000000046")
+PS_SHORTCUT = (
+    "$ws = New-Object -ComObject WScript.Shell\n"
+    "$sc = $ws.CreateShortcut($env:T3_SC_PATH)\n"
+    "$sc.TargetPath = $env:T3_SC_TARGET\n"
+    "$sc.Arguments = $env:T3_SC_ARGS\n"
+    "$sc.WorkingDirectory = $env:T3_SC_WORKDIR\n"
+    "$sc.Description = $env:T3_SC_DESC\n"
+    "if ($env:T3_SC_ICON) { $sc.IconLocation = $env:T3_SC_ICON }\n"
+    "$sc.Save()\n"
+)
 PLATFORM = sys.platform
 BEGIN, END = "<!-- BEGIN T3 EVENT WORKFLOW DEFAULT -->", "<!-- END T3 EVENT WORKFLOW DEFAULT -->"
 WINDOWS = os.name == "nt"
@@ -58,6 +88,115 @@ WINDOWS = os.name == "nt"
 
 def fwd(path):
     return str(path).replace("\\", "/")
+
+
+def windows_python():
+    """pythonw.exe when it exists (no console window), else the running Python."""
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    return pythonw if pythonw.exists() else Path(sys.executable)
+
+
+def desktop_quote(word):
+    """Quote one argument for a Freedesktop .desktop Exec= line."""
+    escaped = (str(word).replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`")
+               .replace("$", "\\$").replace("%", "%%"))
+    return f'"{escaped}"'
+
+
+def _windows_known_folder(kind):
+    """Ask Windows where Desktop or Start Menu Programs lives (it may be moved into a synced folder).
+    Tries SHGetKnownFolderPath first, then User Shell Folders in the registry, else None."""
+    guid_text, reg_name = KNOWN_FOLDERS[kind]
+    try:
+        import ctypes
+        import uuid
+        guid = ctypes.create_string_buffer(uuid.UUID(guid_text).bytes_le, 16)
+        ptr = ctypes.c_void_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(guid, ctypes.c_uint32(0), ctypes.c_void_p(0), ctypes.byref(ptr))
+        if hr == 0 and ptr.value:
+            try:
+                value = ctypes.wstring_at(ptr.value)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(ptr)
+            if value:
+                return Path(value)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+            value, _ = winreg.QueryValueEx(key, reg_name)
+        expanded = os.path.expandvars(str(value)) if value else ""
+        if expanded:
+            return Path(expanded)
+    except (ImportError, OSError, ValueError):
+        pass
+    return None
+
+
+def _read_lnk(path):
+    """Read target, working dir, arguments and icon from a Windows .lnk file, or None when unreadable."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 76:
+        return None
+    header_size, = struct.unpack_from("<I", data, 0)
+    if header_size != 0x4C or data[4:20] != LNK_CLSID:
+        return None
+    flags, = struct.unpack_from("<I", data, 20)
+    pos = 76
+    if flags & 0x01:  # HasLinkTargetIDList
+        if pos + 2 > len(data):
+            return None
+        idlist_size, = struct.unpack_from("<H", data, pos)
+        pos += 2 + idlist_size
+    target = ""
+    if flags & 0x02:  # HasLinkInfo
+        if pos + 4 > len(data):
+            return None
+        info_size, = struct.unpack_from("<I", data, pos)
+        if info_size < 28 or pos + info_size > len(data):
+            return None
+        info = data[pos : pos + info_size]
+        info_header_size, info_flags = struct.unpack_from("<II", info, 4)
+        if info_flags & 0x01:  # VolumeIDAndLocalBasePath
+            if info_header_size >= 0x24 and len(info) >= 32:
+                uni_off, = struct.unpack_from("<I", info, 28)
+                if uni_off and uni_off < len(info):
+                    raw = info[uni_off:]
+                    chars = []
+                    for i in range(0, len(raw) - 1, 2):
+                        ch = raw[i : i + 2]
+                        if ch == b"\x00\x00":
+                            break
+                        chars.append(ch)
+                    target = b"".join(chars).decode("utf-16-le", errors="replace")
+            if not target:
+                ansi_off, = struct.unpack_from("<I", info, 16)
+                if ansi_off and ansi_off < len(info):
+                    end = info.find(b"\x00", ansi_off)
+                    raw = info[ansi_off : end if end != -1 else len(info)]
+                    target = raw.decode("mbcs" if os.name == "nt" else "latin-1", errors="replace")
+        pos += info_size
+    unicode_strings = bool(flags & 0x80)
+    fields = {"target": target}
+    for bit, name in ((0x04, "description"), (0x08, "relative_path"), (0x10, "working_dir"),
+                      (0x20, "arguments"), (0x40, "icon")):
+        if flags & bit:
+            if pos + 2 > len(data):
+                return None
+            count, = struct.unpack_from("<H", data, pos)
+            pos += 2
+            size = count * 2 if unicode_strings else count
+            if pos + size > len(data):
+                return None
+            raw = data[pos : pos + size]
+            fields[name] = raw.decode("utf-16-le" if unicode_strings else "latin-1", errors="replace")
+            pos += size
+    return fields
 
 
 # Codex's shell, patch and MCP tools. Its code-mode wrapper is left out: Codex hooks the calls inside it by their own names.
@@ -122,8 +261,12 @@ def pointer_block():
 
 
 class Installer:
-    def __init__(self, home, dry_run=False):
+    def __init__(self, home, dry_run=False, custom_home=None):
         self.home = Path(home)
+        self.custom_home = (
+            os.path.normcase(os.path.realpath(self.home)) != os.path.normcase(os.path.realpath(Path.home()))
+            if custom_home is None else bool(custom_home)
+        )
         self.stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
         self.backups = STATE / "backups"
         self.dry_run = dry_run
@@ -154,6 +297,25 @@ class Installer:
             self.changed.append(str(path))
             if not self.dry_run:
                 path.unlink()
+
+    def write_raw(self, path, data, executable=False):
+        """Write an installer-owned file (such as a shortcut entry) without cluttering backups; set +x on POSIX."""
+        old = path.read_bytes() if path.is_file() else None
+        mode_ok = True
+        if old == data and executable and os.name != "nt":
+            try:
+                mode_ok = bool(path.stat().st_mode & 0o111)
+            except OSError:
+                mode_ok = False
+        if old == data and mode_ok:
+            return
+        self.changed.append(str(path))
+        if self.dry_run:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        if executable and os.name != "nt":
+            path.chmod(0o755)
 
     # ---- hooks -------------------------------------------------------------
     def set_hooks(self, path, groups, remove=False):
@@ -223,9 +385,7 @@ class Installer:
 
     def watcher_command(self):
         if WINDOWS:
-            pythonw = Path(sys.executable).with_name("pythonw.exe")
-            python = pythonw if pythonw.exists() else Path(sys.executable)  # pythonw runs without a console window.
-            return f'@start "" "{python}" "{WATCH_SCRIPT}"\n'
+            return f'@start "" "{windows_python()}" "{WATCH_SCRIPT}"\n'
         if PLATFORM == "darwin":
             return plistlib.dumps({"Label": AGENT_LABEL, "ProgramArguments": [sys.executable, str(WATCH_SCRIPT)],
                                    "RunAtLoad": True, "ProcessType": "Background"}).decode("utf-8")
@@ -258,6 +418,218 @@ class Installer:
             return f"{manual} did not run ({error}); run it yourself."
         return f"{manual} failed; run it yourself." if done.returncode else None
 
+    # ---- dashboard shortcut ----------------------------------------------------
+    def windows_shortcut_paths(self):
+        """Desktop and Start Menu Programs .lnk paths. A test's --home folder always wins over Windows lookups."""
+        desktop = (None if self.custom_home else _windows_known_folder("Desktop")) or (self.home / WIN_DESKTOP)
+        programs = (None if self.custom_home else _windows_known_folder("Programs")) or (self.home / WIN_PROGRAMS)
+        paths = [desktop / f"{SHORTCUT_NAME}.lnk", programs / f"{SHORTCUT_NAME}.lnk"]
+        seen, unique = set(), []
+        for path in paths:
+            key = os.path.normcase(os.path.abspath(str(path)))
+            if key not in seen:
+                seen.add(key)
+                unique.append(path)
+        return unique
+
+    def windows_shortcut_spec(self):
+        """(target, arguments, icon) for the Windows .lnk; holds no secret and no address."""
+        target = str(windows_python())
+        args = f'"{INSTALL_SCRIPT}" dashboard --from-shortcut'
+        icon = str(ICON_ICO) if ICON_ICO.is_file() else ""
+        return target, args, icon
+
+    def _windows_lnk_matches(self, path):
+        info = _read_lnk(path)
+        if not info:
+            return False
+        target, args, icon = self.windows_shortcut_spec()
+        return (os.path.normcase(info.get("target", "")) == os.path.normcase(target)
+                and info.get("arguments", "") == args
+                and os.path.normcase(info.get("icon", "")) == os.path.normcase(icon))
+
+    def _create_windows_lnk(self, path):
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        if not shell:
+            return "powershell is not on PATH"
+        target, args, icon = self.windows_shortcut_spec()
+        env = {
+            **os.environ,
+            "T3_SC_PATH": str(path),
+            "T3_SC_TARGET": target,
+            "T3_SC_ARGS": args,
+            "T3_SC_WORKDIR": str(ROOT),
+            "T3_SC_DESC": "Open the T3 event workflow settings dashboard",
+            "T3_SC_ICON": f"{icon},0" if icon else "",
+        }
+        kwargs = {"capture_output": True, "text": True, "timeout": 30, "env": env}
+        if getattr(subprocess, "CREATE_NO_WINDOW", 0):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", PS_SHORTCUT], **kwargs)
+        except (OSError, subprocess.SubprocessError) as error:
+            return str(error)
+        if done.returncode:
+            detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
+            return detail.splitlines()[-1] if detail else f"exit {done.returncode}"
+        if not path.is_file():
+            return "shortcut file was not created"
+        return None
+
+    def mac_shortcut_files(self):
+        """Files inside ~/Applications/T3 Workflow dashboard.app: (path, bytes, executable)."""
+        app = self.home / MAC_APP
+        plist = {
+            "CFBundleName": SHORTCUT_NAME,
+            "CFBundleDisplayName": SHORTCUT_NAME,
+            "CFBundleIdentifier": "com.t3-workflow.dashboard",
+            "CFBundleVersion": "1.0",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleExecutable": MAC_EXEC,
+            "CFBundlePackageType": "APPL",
+            "LSUIElement": True,
+        }
+        files = []
+        if ICON_ICNS.is_file():
+            plist["CFBundleIconFile"] = ICON_ICNS.name
+            files.append((app / "Contents" / "Resources" / ICON_ICNS.name, ICON_ICNS.read_bytes(), False))
+        files.insert(0, (app / "Contents" / "Info.plist", plistlib.dumps(plist), False))
+        script = f"#!/bin/sh\nexec {shlex.join([sys.executable, str(INSTALL_SCRIPT), 'dashboard', '--from-shortcut'])}\n"
+        files.insert(1, (app / "Contents" / "MacOS" / MAC_EXEC, script.encode("utf-8"), True))
+        return app, files
+
+    def linux_desktop_dir(self):
+        """The user's desktop folder on Linux: xdg-user-dir DESKTOP, else ~/Desktop (tests' --home always wins)."""
+        if not self.custom_home and shutil.which("xdg-user-dir"):
+            try:
+                done = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True, timeout=10)
+                if done.returncode == 0:
+                    raw = done.stdout.strip()
+                    if raw:
+                        path = Path(raw).expanduser()
+                        # xdg-user-dir returns $HOME itself when a desktop folder is disabled.
+                        if os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(self.home)):
+                            return None
+                        return path
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return self.home / "Desktop"
+
+    def linux_desktop_entry(self):
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={SHORTCUT_NAME}",
+            "Comment=Open the T3 event workflow settings dashboard",
+            f"Exec={desktop_quote(sys.executable)} {desktop_quote(INSTALL_SCRIPT)} dashboard --from-shortcut",
+            "Terminal=false",
+            "Categories=Development;Utility;",
+        ]
+        if ICON_PNG.is_file():
+            lines.append(f"Icon={ICON_PNG}")
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def set_shortcut(self, remove=False):
+        """Add or remove the 'T3 Workflow dashboard' shortcut. Best effort: failures return a note instead of aborting."""
+        if WINDOWS:
+            paths = self.windows_shortcut_paths()
+            if remove:
+                errors = []
+                for path in paths:
+                    try:
+                        self.delete(path)
+                    except OSError as error:
+                        errors.append(str(error))
+                return f"Could not remove the {SHORTCUT_NAME} shortcut ({'; '.join(errors)})." if errors else None
+            errors = []
+            for path in paths:
+                if self._windows_lnk_matches(path):
+                    continue
+                if self.dry_run:
+                    self.changed.append(str(path))
+                    continue
+                error = self._create_windows_lnk(path)
+                if error:
+                    errors.append(error)
+                else:
+                    self.changed.append(str(path))
+            if errors:
+                reason = "; ".join(dict.fromkeys(errors))
+                return f"Could not create the {SHORTCUT_NAME} shortcut ({reason}); open the dashboard with t3-workflow dashboard."
+            return None
+        if PLATFORM == "darwin":
+            app, files = self.mac_shortcut_files()
+            if remove:
+                if app.exists():
+                    self.changed.append(str(app))
+                    if not self.dry_run:
+                        try:
+                            shutil.rmtree(app)
+                        except OSError as error:
+                            return f"Could not remove {app}: {error}."
+                return None
+            try:
+                for path, data, executable in files:
+                    self.write_raw(path, data, executable=executable)
+            except OSError as error:
+                return f"Could not create the {SHORTCUT_NAME} shortcut ({error}); open the dashboard with t3-workflow dashboard."
+            return None
+        app_file = self.home / LINUX_APPLICATIONS / LINUX_DESKTOP_FILE
+        desktop = self.linux_desktop_dir()
+        desktop_file = desktop / LINUX_DESKTOP_FILE if desktop else None
+        if remove:
+            errors = []
+            for path in (app_file, desktop_file):
+                if path is None:
+                    continue
+                try:
+                    self.delete(path)
+                except OSError as error:
+                    errors.append(str(error))
+            return f"Could not remove the {SHORTCUT_NAME} shortcut ({'; '.join(errors)})." if errors else None
+        entry = self.linux_desktop_entry()
+        try:
+            self.write_raw(app_file, entry, executable=False)
+            if desktop_file is not None and desktop.is_dir():
+                self.write_raw(desktop_file, entry, executable=True)
+        except OSError as error:
+            return f"Could not create the {SHORTCUT_NAME} shortcut ({error}); open the dashboard with t3-workflow dashboard."
+        return None
+
+    def shortcut_ok(self):
+        if WINDOWS:
+            return all(self._windows_lnk_matches(path) for path in self.windows_shortcut_paths())
+        if PLATFORM == "darwin":
+            app = self.home / MAC_APP
+            plist_path = app / "Contents" / "Info.plist"
+            exec_path = app / "Contents" / "MacOS" / MAC_EXEC
+            if not (plist_path.is_file() and exec_path.is_file()):
+                return False
+            try:
+                text = exec_path.read_text(encoding="utf-8")
+            except OSError:
+                return False
+            return shlex.quote(str(INSTALL_SCRIPT)) in text and "dashboard" in text
+        app_file = self.home / LINUX_APPLICATIONS / LINUX_DESKTOP_FILE
+        desktop = self.linux_desktop_dir()
+        targets = [(app_file, False)]
+        if desktop and desktop.is_dir():
+            targets.append((desktop / LINUX_DESKTOP_FILE, True))
+        quoted = desktop_quote(INSTALL_SCRIPT)
+        for path, need_exec in targets:
+            if not path.is_file():
+                return False
+            try:
+                text = path.read_text(encoding="utf-8")
+                if need_exec and os.name != "nt" and not (path.stat().st_mode & 0o111):
+                    return False
+            except OSError:
+                return False
+            if quoted not in text or "dashboard" not in text:
+                return False
+        return True
+
     # ---- commands --------------------------------------------------------------
     def remove_dashboard(self):
         """Stop the dashboard server and remove its files under state/. A marker tells the watcher, which runs on
@@ -282,13 +654,14 @@ class Installer:
         self.set_pointer(self.home / ".codex" / "AGENTS.md", remove)
         note = self.set_goose_models(remove)
         watcher_note = self.set_watcher(remove)
+        shortcut_note = self.set_shortcut(remove)
         dashboard_note = self.remove_dashboard() if remove else self.delete(STATE / dashboard.OFF_FILE)
-        note = "\n".join(n for n in (note, watcher_note, dashboard_note) if n) or None
+        note = "\n".join(n for n in (note, watcher_note, shortcut_note, dashboard_note) if n) or None
         if not remove and not self.dry_run:
             STATE.mkdir(parents=True, exist_ok=True)
         return note
 
-    def status(self):
+    def _core_status(self):
         rows = []
         for name, path, runtime in (("Claude hooks", self.home / ".claude" / "settings.json", "claude"),
                                     ("Codex hooks", self.home / ".codex" / "hooks.json", "codex")):
@@ -299,6 +672,15 @@ class Installer:
         entry = self.watcher_entry()
         rows.append(("Watcher at logon", entry.exists() and str(WATCH_SCRIPT) in entry.read_text(encoding="utf-8")
                      and not (WINDOWS and (self.home / STARTUP / OLD_WATCH_ENTRY).exists())))
+        return rows
+
+    def is_installed(self):
+        """Whether the workflow is installed on this computer (any hook, pointer or logon watcher is in place)."""
+        return any(ok for _, ok in self._core_status()) or self.watcher_entry().exists()
+
+    def status(self):
+        rows = self._core_status()
+        rows.append((f"Dashboard shortcut ({SHORTCUT_NAME})", self.shortcut_ok()))
         key = bool(os.environ.get("TYPESAFE_API_KEY")) or (SECRETS / "typesafe-api-key.txt").is_file()
         rows.append((f"Jev API key, optional ({SECRETS / 'typesafe-api-key.txt'} or TYPESAFE_API_KEY)", key))
         return rows
@@ -332,7 +714,8 @@ NEXT_STEPS = f"""Next steps:
   4. Restart T3 Code so its Claude and Codex sessions load the hooks. The watcher starts at your next logon, or
      with the next workflow turn.
   5. In a T3 project hosted on GitHub, open a Claude or Codex session and say "use t3 workflow: set up this
-     project". The binding starts paused."""
+     project". The binding starts paused.
+  6. Settings dashboard: open the "{SHORTCUT_NAME}" shortcut (or run t3-workflow dashboard) to change settings."""
 
 
 def shared_bindings(state):
@@ -444,18 +827,61 @@ def swept_lines(name, result, dry_run):
 def dashboard_status(state):
     """Whether the dashboard server is running, and its plain address (never the key)."""
     is_running = dashboard.running(state)
-    port = dashboard.saved_port(state) or dashboard.DEFAULT_PORT
-    return [(f"Dashboard ({dashboard.plain_url(port)}): {'running' if is_running else 'not running'}", is_running)]
+    return [(f"Dashboard ({dashboard.address(state)}): {'running' if is_running else 'not running'}", is_running)]
 
 
-def open_dashboard(state):
-    """Make sure the dashboard server runs and open its unlock address in the default browser. Never prints the key."""
+def notify_error(title, message):
+    """Show an error to the user when the dashboard command ran from its shortcut with no console."""
+    try:
+        if WINDOWS:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+        elif PLATFORM == "darwin":
+            osascript = shutil.which("osascript")
+            if osascript:
+                subprocess.run(
+                    [osascript, "-e", "on run argv",
+                     "-e", 'display dialog (item 1 of argv) with title (item 2 of argv) buttons {"OK"} default button "OK" with icon stop',
+                     "-e", "end run", "--", message, title],
+                    capture_output=True, timeout=60,
+                )
+        else:
+            notify = shutil.which("notify-send")
+            if notify:
+                done = subprocess.run([notify, "--urgency=critical", title, message], capture_output=True, timeout=15)
+                if done.returncode == 0:
+                    return
+            zenity = shutil.which("zenity")
+            if zenity:
+                subprocess.run([zenity, "--error", f"--title={title}", f"--text={message}"], capture_output=True, timeout=60)
+    except (AttributeError, OSError, subprocess.SubprocessError):
+        pass
+
+
+def open_dashboard(state, from_shortcut=False):
+    """Make sure the dashboard server runs and open its unlock address in the default browser. Never prints or logs the key."""
     try:
         port, key = dashboard.ensure_running(state)
     except Exception as error:  # noqa: BLE001
-        print(f"Could not start the dashboard: {dashboard.sanitize(error, dashboard.read_secret(state))}")
+        secret = dashboard.read_secret(state)
+        message = f"Could not start the dashboard: {dashboard.sanitize(error, secret)}"
+        dashboard.log(state, message, secret)
+        print(message)
+        if from_shortcut or sys.stdout is None:
+            notify_error(SHORTCUT_NAME, message)
         return 1
-    webbrowser.open(dashboard.unlock_url(port, key))
+    url = dashboard.unlock_url(port, key)
+    ticket_value = url.rsplit("=", 1)[-1]
+    try:
+        webbrowser.open(url)
+    except Exception as error:  # noqa: BLE001
+        clean = dashboard.sanitize(dashboard.sanitize(dashboard.sanitize(error, key), url), ticket_value)
+        message = f"Could not open the dashboard in a browser: {clean}"
+        dashboard.log(state, message, key)
+        print(message)
+        if from_shortcut or sys.stdout is None:
+            notify_error(SHORTCUT_NAME, message)
+        return 1
     print(f"Opened the dashboard at {dashboard.plain_url(port)}")
     return 0
 
@@ -467,13 +893,15 @@ def main(argv=None):
         return t3_hooks.main(argv[1:])
     parser = argparse.ArgumentParser(prog="t3-workflow", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["install", "status", "upgrade", "sweep", "dashboard", "uninstall"])
-    parser.add_argument("--home", default=Path.home(), help=argparse.SUPPRESS)  # For tests.
+    parser.add_argument("--home", default=None, help=argparse.SUPPRESS)  # For tests.
+    parser.add_argument("--from-shortcut", action="store_true", help=argparse.SUPPRESS)  # Show a dialog on startup errors.
     parser.add_argument("--dry-run", action="store_true",
                         help="show which files would change; for sweep, which worktrees would go and which stay")
     args = parser.parse_args(argv)
     if args.action == "dashboard":
-        return open_dashboard(STATE)
-    installer = Installer(args.home, args.dry_run)
+        return open_dashboard(STATE, from_shortcut=args.from_shortcut)
+    custom_home = args.home is not None
+    installer = Installer(Path.home() if args.home is None else args.home, args.dry_run, custom_home=custom_home)
     if args.action == "status":
         for name, ok in installer.status() + dashboard_status(STATE) + project_status(STATE):
             print(f"  [{'x' if ok else ' '}] {name}")
@@ -487,8 +915,20 @@ def main(argv=None):
             print(f"  Problem{f' in {name}' if name else ''}: {problem['part']} failed {problem['failures']} times in a row "
                   f"since {problem['since']}: {problem['lastError']}")
         return 1 if problems else 0
-    if args.action in ("upgrade", "sweep"):
-        lines, ok = upgrade(STATE) if args.action == "upgrade" else sweep(STATE, args.dry_run)
+    if args.action == "upgrade":
+        lines, ok = upgrade(STATE)
+        if installer.is_installed() and not installer.shortcut_ok():
+            shortcut_note = installer.set_shortcut(remove=False)
+            if installer.changed:
+                verb = "would add" if args.dry_run else "added"
+                lines.append(f"Dashboard shortcut ({SHORTCUT_NAME}): {verb} ({', '.join(installer.changed)})")
+            if shortcut_note:
+                lines.append(f"Note: {shortcut_note}")
+        for line in lines:
+            print(f"  {line}")
+        return 0 if ok else 1
+    if args.action == "sweep":
+        lines, ok = sweep(STATE, args.dry_run)
         for line in lines:
             print(f"  {line}")
         return 0 if ok else 1

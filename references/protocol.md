@@ -17,7 +17,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | answer | `{"op":"answer","ask":"a7","answer":"merge"}` | `task` or `spec`, `state` |
 | restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` | `task` or `spec`, `state` |
 | control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` (`cancelled` on `stop`) |
-| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems |
+| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems, `dashboard` address |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
 | pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn` |
@@ -150,7 +150,7 @@ A refused command changes nothing. Its error says what to do.
 
 ## The binding
 
-`init` creates a binding, paused; [setup](setup.md#3-bind-it) lists its fields.
+`init` creates a binding, paused, and returns its `dashboard` address; [setup](setup.md#3-bind-it) lists its fields.
 
 Jev picks stand-ins at a limit (no effort), not for the implementer pair. No answer: the best-scored.
 

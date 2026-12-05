@@ -188,6 +188,54 @@ class HarnessDashboardTests(unittest.TestCase):
         self.assertFalse(direct_wrong["ok"])
         self.assertEqual(direct_wrong, direct_missing)
 
+    def test_init_and_status_return_plain_dashboard_address_from_shared_state_or_default(self):
+        # Without a saved port in shared state, init and status return the default port address.
+        (self.state / dashboard.STATE_FILE).unlink()
+        workspace_b = self.root / "work" / "beta"
+        (workspace_b / ".git").mkdir(parents=True)
+        init_default = harness.run(
+            ["--db", str(self.db)],
+            json.dumps({"op": "init", "projectId": "proj-beta", "threadId": "orch-beta",
+                        "workspace": str(workspace_b), "repo": "owner/beta",
+                        "requiredChecks": ["acceptance"], "noChecksReason": "Test"}),
+            hub=lambda repo: None, jev=lambda config, context, role: {},
+        )
+        self.assertTrue(init_default["ok"], init_default)
+        self.assertEqual(init_default["dashboard"], f"http://127.0.0.1:{dashboard.DEFAULT_PORT}/")
+        status_default = harness.run(
+            ["--db", str(self.db)],
+            json.dumps({"op": "status", "projectId": "proj-beta", "threadId": "orch-beta"}),
+            hub=lambda repo: None, jev=lambda config, context, role: {},
+        )
+        self.assertTrue(status_default["ok"], status_default)
+        self.assertEqual(status_default["dashboard"], f"http://127.0.0.1:{dashboard.DEFAULT_PORT}/")
+
+        # Once a port is saved in the shared state folder, both init and status (including in a project's own copy)
+        # return that plain address and never the secret or a ticket.
+        saved = dashboard.save_port(self.state, 51999)
+        workspace_c = self.root / "work" / "gamma"
+        (workspace_c / ".git").mkdir(parents=True)
+        init_saved = harness.run(
+            ["--db", str(self.db)],
+            json.dumps({"op": "init", "projectId": "proj-gamma", "threadId": "orch-gamma",
+                        "workspace": str(workspace_c), "repo": "owner/gamma",
+                        "requiredChecks": ["acceptance"], "noChecksReason": "Test"}),
+            hub=lambda repo: None, jev=lambda config, context, role: {},
+        )
+        self.assertTrue(init_saved["ok"], init_saved)
+        self.assertEqual(init_saved["dashboard"], "http://127.0.0.1:51999/")
+        self.assertNotIn(saved["key"], json.dumps(init_saved))
+        self.assertNotIn("ticket", json.dumps(init_saved))
+
+        status_copy = homes.run(
+            self.home, [],
+            stdin_text=json.dumps({"op": "status", "projectId": "proj-alpha", "threadId": "orch-alpha"}),
+        )
+        self.assertTrue(status_copy["ok"], status_copy)
+        self.assertEqual(status_copy["dashboard"], "http://127.0.0.1:51999/")
+        self.assertNotIn(saved["key"], json.dumps(status_copy))
+        self.assertNotIn("ticket", json.dumps(status_copy))
+
 
 class ServerTests(unittest.TestCase):
     def setUp(self):

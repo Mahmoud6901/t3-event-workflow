@@ -201,6 +201,11 @@ def plain_url(port):
     return f"http://127.0.0.1:{int(port)}/"
 
 
+def address(state_dir=None):
+    """The dashboard's plain address (never the secret or a ticket), from the saved port or the default."""
+    return plain_url(saved_port(state_dir) or DEFAULT_PORT)
+
+
 def _ticket_mac(secret, stamp):
     return hmac.new(secret.encode("utf-8"), f"{TICKET_CONTEXT}:{stamp}".encode("utf-8"), hashlib.sha256).hexdigest()
 

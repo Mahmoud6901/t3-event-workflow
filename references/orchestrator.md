@@ -66,6 +66,7 @@ resume only on the user's own words (`control`), and pass those words as `author
 | "Skip the reviewer (or DevOps) for <task>", "skip docs for <plan>" | `skip` with their words as `authorization` (`on:false` to undo) |
 | "Wait 45 minutes for quiet workers" | `quiet` with `minutes` and their words as `authorization` |
 | "Guard <path>" (or stop) | `guarded` with the new list and their words as `authorization` |
+| "Open the dashboard", "where are the settings?" | `status` for `dashboard`, then tell them the **T3 Workflow dashboard** shortcut and that address; changes made there reach you as `From the dashboard:` lines in `next` to report in your next message |
 | New or changed work | Plan it as above |
 
 Then run `next` and carry on with step 2 of [every wake](#every-wake).

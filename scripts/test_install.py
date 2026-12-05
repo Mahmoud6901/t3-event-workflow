@@ -1,13 +1,46 @@
 """The installer against a temporary home folder."""
+import contextlib
+import ctypes
+import io
 import json
+import os
 from pathlib import Path
+import plistlib
+import struct
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import install  # noqa: E402
+
+
+def make_fake_lnk(path, target, arguments="", icon=""):
+    """Write a minimal MS-SHLLINK (.lnk) file in a test fake so _read_lnk reads it without running PowerShell."""
+    flags = 0x02 | 0x80  # HasLinkInfo | IsUnicode
+    if arguments:
+        flags |= 0x20
+    if icon:
+        flags |= 0x40
+    header = struct.pack("<I", 0x4C) + install.LNK_CLSID + struct.pack("<I", flags) + b"\x00" * 52
+    vol_id = struct.pack("<IIIIB", 17, 0, 0, 16, 0)
+    ansi_offset = 36 + len(vol_id)
+    ansi_bytes = target.encode("latin-1", errors="replace") + b"\x00"
+    uni_offset = ansi_offset + len(ansi_bytes)
+    uni_bytes = target.encode("utf-16-le") + b"\x00\x00"
+    info_size = uni_offset + len(uni_bytes)
+    link_info = (struct.pack("<IIIIIIIII", info_size, 0x24, 1, 36, ansi_offset, 0, 0, uni_offset, 0)
+                 + vol_id + ansi_bytes + uni_bytes)
+    parts = [header, link_info]
+    if arguments:
+        parts.append(struct.pack("<H", len(arguments)) + arguments.encode("utf-16-le"))
+    if icon:
+        icon_path = icon.rsplit(",", 1)[0]
+        parts.append(struct.pack("<H", len(icon_path)) + icon_path.encode("utf-16-le"))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(b"".join(parts))
 
 
 class InstallTests(unittest.TestCase):
@@ -29,6 +62,18 @@ class InstallTests(unittest.TestCase):
         (t3 / "caches" / "acpRegistry_goose.json").write_text(json.dumps({"models": [{"slug": "vendor/listed-model"}]}))
         patch.object(install.Installer, "t3_running", return_value=False).start()
         patch.object(install, "STATE", self.home / "workflow" / "state").start()  # Backups land in the temp folder.
+        self.ps_calls = []
+        self._real_which = install.shutil.which
+
+        def fake_run(args, **kwargs):
+            if any("WScript.Shell" in str(a) for a in args):
+                env = kwargs.get("env") or {}
+                self.ps_calls.append((list(args), dict(env)))
+                make_fake_lnk(env["T3_SC_PATH"], env["T3_SC_TARGET"], env.get("T3_SC_ARGS", ""), env.get("T3_SC_ICON", ""))
+                return install.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return install.subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        patch.object(install.subprocess, "run", side_effect=fake_run).start()
         self.addCleanup(patch.stopall)
 
     def tearDown(self):
@@ -290,6 +335,334 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(dashboard.wanted(install.STATE))
         self.run_installer("install")
         self.assertTrue(dashboard.wanted(install.STATE))
+
+    def test_windows_shortcut_lifecycle_dry_run_upgrade_and_failure_note(self):
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(install.shutil, "which", lambda name: "C:/Windows/System32/powershell.exe" if name == "powershell" else None):
+            desktop = self.home / "Desktop" / "T3 Workflow dashboard.lnk"
+            programs = self.home / install.WIN_PROGRAMS / "T3 Workflow dashboard.lnk"
+            # Dry run reports what would change and writes nothing (nor calls PowerShell).
+            self.ps_calls.clear()
+            dry = install.Installer(self.home, dry_run=True)
+            self.assertIsNone(dry.apply(remove=False))
+            self.assertIn(str(desktop), dry.changed)
+            self.assertIn(str(programs), dry.changed)
+            self.assertEqual(self.ps_calls, [])
+            self.assertFalse(desktop.exists())
+            self.assertFalse(programs.exists())
+            self.assertFalse(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+
+            # Install creates both .lnk files with the command and icon, holding no secret or address.
+            note = self.run_installer("install")
+            self.assertTrue(desktop.is_file())
+            self.assertTrue(programs.is_file())
+            self.assertEqual(len(self.ps_calls), 2)
+            for path in (desktop, programs):
+                info = install._read_lnk(path)
+                self.assertEqual(os.path.normcase(info["target"]), os.path.normcase(str(install.windows_python())))
+                self.assertIn(str(install.INSTALL_SCRIPT), info["arguments"])
+                self.assertIn("dashboard", info["arguments"])
+                self.assertNotIn("127.0.0.1", info["arguments"])
+                self.assertNotIn("unlock", info["arguments"])
+                self.assertEqual(os.path.normcase(info["icon"]), os.path.normcase(str(install.ICON_ICO)))
+            self.assertTrue(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            status_out = io.StringIO()
+            with contextlib.redirect_stdout(status_out):
+                self.assertEqual(install.main(["status", "--home", str(self.home)]), 0)
+            self.assertIn(f"[x] Dashboard shortcut ({install.SHORTCUT_NAME})", status_out.getvalue())
+            # Idempotent: repeat install makes no change and does not invoke PowerShell again.
+            self.ps_calls.clear()
+            self.assertEqual(self.run_installer("install").changed, [])
+            self.assertEqual(self.ps_calls, [])
+
+            # Upgrade adds a missing shortcut when the workflow is installed (and dry-run upgrade leaves it alone).
+            desktop.unlink()
+            self.assertFalse(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["upgrade", "--dry-run", "--home", str(self.home)]), 0)
+            self.assertIn("would add", out.getvalue())
+            self.assertFalse(desktop.exists())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["upgrade", "--home", str(self.home)]), 0)
+            self.assertIn("added", out.getvalue())
+            self.assertTrue(desktop.is_file())
+
+            # Uninstall dry-run leaves shortcuts in place; real uninstall removes both.
+            dry_rm = install.Installer(self.home, dry_run=True)
+            dry_rm.apply(remove=True)
+            self.assertIn(str(desktop), dry_rm.changed)
+            self.assertTrue(desktop.is_file() and programs.is_file())
+            self.run_installer("uninstall")
+            self.assertFalse(desktop.exists())
+            self.assertFalse(programs.exists())
+            # After uninstall (workflow no longer installed), upgrade does not recreate shortcuts.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["upgrade", "--home", str(self.home)]), 0)
+            self.assertFalse(desktop.exists())
+            self.assertFalse(programs.exists())
+
+            # When PowerShell fails, install still succeeds and returns a note naming what to run instead.
+            with patch.object(install.subprocess, "run",
+                              return_value=install.subprocess.CompletedProcess(["powershell"], 1, stdout="", stderr="COM denied")):
+                installer = install.Installer(self.home)
+                fail_note = installer.apply(remove=False)
+            self.assertIsNotNone(fail_note)
+            self.assertIn(install.SHORTCUT_NAME, fail_note)
+            self.assertIn("t3-workflow dashboard", fail_note)
+            self.assertFalse(desktop.exists())
+            self.assertTrue(dict(install.Installer(self.home).status())["Claude hooks"])
+            # Also when powershell is missing from PATH:
+            with patch.object(install.shutil, "which", return_value=None):
+                fail_note = install.Installer(self.home).set_shortcut(remove=False)
+            self.assertIn("t3-workflow dashboard", fail_note)
+
+    def test_windows_known_folder_and_registry_lookup_never_override_custom_home(self):
+        moved_desktop = self.home / "Synced" / "Desktop"
+        moved_programs = self.home / "Synced" / "Programs"
+        # With custom_home=True (--home), neither ctypes nor winreg is consulted.
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(install, "_windows_known_folder", side_effect=AssertionError("must not query Windows")):
+            paths = install.Installer(self.home, custom_home=True).windows_shortcut_paths()
+        self.assertEqual(paths, [self.home / "Desktop" / "T3 Workflow dashboard.lnk",
+                                 self.home / install.WIN_PROGRAMS / "T3 Workflow dashboard.lnk"])
+        # With custom_home=False, SHGetKnownFolderPath is used first (mocked through ctypes).
+        fake_ptr_values = {
+            "Desktop": str(moved_desktop),
+            "Programs": str(moved_programs),
+        }
+        import uuid
+        guid_map = {uuid.UUID(guid).bytes_le: kind for kind, (guid, _) in install.KNOWN_FOLDERS.items()}
+        freed = []
+
+        def fake_shget(guid_buf, flags, token, out_ptr):
+            kind = guid_map[bytes(guid_buf)[:16]]
+            out_ptr._obj.value = 1 if kind == "Desktop" else 2
+            return 0
+
+        fake_windll = types.SimpleNamespace(
+            shell32=types.SimpleNamespace(SHGetKnownFolderPath=fake_shget),
+            ole32=types.SimpleNamespace(CoTaskMemFree=lambda p: freed.append(p.value)),
+        )
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(ctypes, "windll", fake_windll, create=True), \
+                patch.object(ctypes, "wstring_at", lambda v: fake_ptr_values["Desktop" if v == 1 else "Programs"]):
+            paths = install.Installer(self.home, custom_home=False).windows_shortcut_paths()
+        self.assertEqual(paths, [moved_desktop / "T3 Workflow dashboard.lnk", moved_programs / "T3 Workflow dashboard.lnk"])
+        self.assertEqual(freed, [1, 2])
+        # When SHGetKnownFolderPath fails, User Shell Folders via winreg is used.
+        reg_desktop = self.home / "RegDesktop"
+        reg_programs = self.home / "RegPrograms"
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        fake_winreg = types.SimpleNamespace(
+            HKEY_CURRENT_USER=object(),
+            OpenKey=lambda root, sub: FakeKey(),
+            QueryValueEx=lambda key, name: (str(reg_desktop if name == "Desktop" else reg_programs), 1),
+        )
+        broken_windll = types.SimpleNamespace(
+            shell32=types.SimpleNamespace(SHGetKnownFolderPath=lambda *a: -1),
+            ole32=types.SimpleNamespace(CoTaskMemFree=lambda *a: None),
+        )
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(ctypes, "windll", broken_windll, create=True), \
+                patch.dict(sys.modules, {"winreg": fake_winreg}):
+            paths = install.Installer(self.home, custom_home=False).windows_shortcut_paths()
+        self.assertEqual(paths, [reg_desktop / "T3 Workflow dashboard.lnk", reg_programs / "T3 Workflow dashboard.lnk"])
+
+    def test_macos_shortcut_lifecycle_dry_run_upgrade_and_failure_note(self):
+        with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "darwin"):
+            app = self.home / "Applications" / "T3 Workflow dashboard.app"
+            plist_path = app / "Contents" / "Info.plist"
+            exec_path = app / "Contents" / "MacOS" / install.MAC_EXEC
+            # Dry run reports files and creates nothing.
+            dry = install.Installer(self.home, dry_run=True)
+            dry.apply(remove=False)
+            self.assertIn(str(plist_path), dry.changed)
+            self.assertIn(str(exec_path), dry.changed)
+            self.assertFalse(app.exists())
+            # Install creates the .app bundle with plist, script and icon; no secret or address.
+            self.run_installer("install")
+            self.assertTrue(plist_path.is_file() and exec_path.is_file())
+            plist = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(plist["CFBundleName"], install.SHORTCUT_NAME)
+            self.assertEqual(plist["CFBundleExecutable"], install.MAC_EXEC)
+            self.assertEqual(plist["CFBundleIconFile"], install.ICON_ICNS.name)
+            self.assertTrue((app / "Contents" / "Resources" / install.ICON_ICNS.name).is_file())
+            script = exec_path.read_text(encoding="utf-8")
+            self.assertIn(str(install.INSTALL_SCRIPT), script)
+            self.assertIn("dashboard", script)
+            self.assertNotIn("127.0.0.1", script)
+            self.assertTrue(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            # Idempotent:
+            self.assertEqual(self.run_installer("install").changed, [])
+            # Upgrade adds it back when missing while installed:
+            exec_path.unlink()
+            self.assertFalse(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["upgrade", "--home", str(self.home)]), 0)
+            self.assertIn("added", out.getvalue())
+            self.assertTrue(exec_path.is_file())
+            # Uninstall dry-run keeps it; real uninstall removes the bundle.
+            dry_rm = install.Installer(self.home, dry_run=True)
+            dry_rm.apply(remove=True)
+            self.assertIn(str(app), dry_rm.changed)
+            self.assertTrue(app.exists())
+            self.run_installer("uninstall")
+            self.assertFalse(app.exists())
+            # Failure note when writing fails:
+            with patch.object(install.Installer, "write_raw", side_effect=OSError("read-only")):
+                note = install.Installer(self.home).set_shortcut(remove=False)
+            self.assertIn(install.SHORTCUT_NAME, note)
+            self.assertIn("t3-workflow dashboard", note)
+
+    def test_linux_shortcut_lifecycle_desktop_copy_dry_run_upgrade_and_failure_note(self):
+        with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "linux"), \
+                patch.object(install.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None):
+            app_file = self.home / ".local" / "share" / "applications" / "t3-workflow-dashboard.desktop"
+            desktop_dir = self.home / "Desktop"
+            desktop_file = desktop_dir / "t3-workflow-dashboard.desktop"
+            # Without a Desktop folder, only the applications entry is created.
+            self.run_installer("install")
+            self.assertTrue(app_file.is_file())
+            self.assertFalse(desktop_file.exists())
+            entry = app_file.read_text(encoding="utf-8")
+            self.assertIn(f"Name={install.SHORTCUT_NAME}", entry)
+            self.assertIn(install.desktop_quote(install.INSTALL_SCRIPT), entry)
+            self.assertIn("dashboard", entry)
+            self.assertIn(f"Icon={install.ICON_PNG}", entry)
+            self.assertNotIn("127.0.0.1", entry)
+            self.assertTrue(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+
+            # When a Desktop folder exists, install also places a copy there (dry-run writes nothing).
+            desktop_dir.mkdir()
+            self.assertFalse(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            dry = install.Installer(self.home, dry_run=True)
+            dry.apply(remove=False)
+            self.assertIn(str(desktop_file), dry.changed)
+            self.assertFalse(desktop_file.exists())
+            self.run_installer("install")
+            self.assertTrue(desktop_file.is_file())
+            if os.name != "nt":
+                self.assertTrue(desktop_file.stat().st_mode & 0o111)
+            self.assertTrue(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
+            self.assertEqual(self.run_installer("install").changed, [])
+
+            # Upgrade restores a missing shortcut while installed.
+            desktop_file.unlink()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(install.main(["upgrade", "--home", str(self.home)]), 0)
+            self.assertIn("added", out.getvalue())
+            self.assertTrue(desktop_file.is_file())
+
+            # Uninstall removes both files.
+            self.run_installer("uninstall")
+            self.assertFalse(app_file.exists())
+            self.assertFalse(desktop_file.exists())
+
+            # xdg-user-dir DESKTOP is used when custom_home=False (never when --home is given).
+            xdg_desktop = self.home / "Bureau"
+            with patch.object(install.shutil, "which", lambda name: "/usr/bin/xdg-user-dir" if name == "xdg-user-dir" else None), \
+                    patch.object(install.subprocess, "run",
+                                 return_value=install.subprocess.CompletedProcess(["xdg-user-dir"], 0, stdout=f"{xdg_desktop}\n", stderr="")):
+                self.assertEqual(install.Installer(self.home, custom_home=False).linux_desktop_dir(), xdg_desktop)
+                self.assertEqual(install.Installer(self.home, custom_home=True).linux_desktop_dir(), self.home / "Desktop")
+
+            # Failure note when writing fails:
+            with patch.object(install.Installer, "write_raw", side_effect=OSError("disk full")):
+                note = install.Installer(self.home).set_shortcut(remove=False)
+            self.assertIn(install.SHORTCUT_NAME, note)
+            self.assertIn("t3-workflow dashboard", note)
+
+    def test_open_dashboard_failure_from_shortcut_notifies_per_os_logs_and_hides_secret(self):
+        import dashboard
+        secret = dashboard.ensure_state(install.STATE, default_port=52399)["key"]
+        boom = RuntimeError(f"failed with secret {secret}")
+
+        # Windows: MessageBoxW via ctypes
+        boxes = []
+        fake_windll = types.SimpleNamespace(
+            user32=types.SimpleNamespace(MessageBoxW=lambda hwnd, msg, title, flags: boxes.append((title, msg, flags)) or 1)
+        )
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(ctypes, "windll", fake_windll, create=True), \
+                patch.object(install.dashboard, "ensure_running", side_effect=boom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(["dashboard", "--from-shortcut", "--home", str(self.home)]), 1)
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(boxes[0][0], install.SHORTCUT_NAME)
+        self.assertIn("Could not start the dashboard", boxes[0][1])
+        self.assertNotIn(secret, boxes[0][1])
+        logged = (install.STATE / dashboard.LOG_FILE).read_text(encoding="utf-8")
+        self.assertIn("Could not start the dashboard", logged)
+        self.assertNotIn(secret, logged)
+        # Under pythonw.exe (sys.stdout is None), the message box also shows even without --from-shortcut.
+        boxes.clear()
+        with patch.object(install, "WINDOWS", True), \
+                patch.object(ctypes, "windll", fake_windll, create=True), \
+                patch.object(install.dashboard, "ensure_running", side_effect=boom), \
+                patch.object(install.sys, "stdout", None):
+            self.assertEqual(install.main(["dashboard", "--home", str(self.home)]), 1)
+        self.assertEqual(len(boxes), 1)
+        self.assertNotIn(secret, boxes[0][1])
+
+        # macOS: osascript
+        mac_calls = []
+        with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "darwin"), \
+                patch.object(install.shutil, "which", lambda name: "/usr/bin/osascript" if name == "osascript" else None), \
+                patch.object(install.subprocess, "run",
+                             side_effect=lambda args, **kw: mac_calls.append(args) or install.subprocess.CompletedProcess(args, 0)), \
+                patch.object(install.dashboard, "ensure_running", side_effect=boom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(["dashboard", "--from-shortcut", "--home", str(self.home)]), 1)
+        self.assertEqual(len(mac_calls), 1)
+        self.assertEqual(mac_calls[0][0], "/usr/bin/osascript")
+        self.assertIn(install.SHORTCUT_NAME, mac_calls[0])
+        self.assertFalse(any(secret in str(a) for a in mac_calls[0]))
+
+        # Linux: notify-send first, then zenity fallback when notify-send is absent.
+        linux_calls = []
+        with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "linux"), \
+                patch.object(install.shutil, "which", lambda name: "/usr/bin/notify-send" if name == "notify-send" else None), \
+                patch.object(install.subprocess, "run",
+                             side_effect=lambda args, **kw: linux_calls.append(args) or install.subprocess.CompletedProcess(args, 0)), \
+                patch.object(install.dashboard, "ensure_running", side_effect=boom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(["dashboard", "--from-shortcut", "--home", str(self.home)]), 1)
+        self.assertEqual(linux_calls[0][0], "/usr/bin/notify-send")
+        self.assertFalse(any(secret in str(a) for a in linux_calls[0]))
+
+        linux_calls.clear()
+        with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "linux"), \
+                patch.object(install.shutil, "which", lambda name: "/usr/bin/zenity" if name == "zenity" else None), \
+                patch.object(install.subprocess, "run",
+                             side_effect=lambda args, **kw: linux_calls.append(args) or install.subprocess.CompletedProcess(args, 0)), \
+                patch.object(install.dashboard, "ensure_running", side_effect=boom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(install.main(["dashboard", "--from-shortcut", "--home", str(self.home)]), 1)
+        self.assertEqual(linux_calls[0][0], "/usr/bin/zenity")
+        self.assertFalse(any(secret in str(a) for a in linux_calls[0]))
+
+    def test_next_steps_names_the_shortcut_and_icon_assets_are_valid(self):
+        self.assertIn(install.SHORTCUT_NAME, install.NEXT_STEPS)
+        png = install.ICON_PNG.read_bytes()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        w, h = struct.unpack_from(">II", png, 16)
+        self.assertEqual((w, h), (256, 256))
+        ico = install.ICON_ICO.read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", ico, 0)
+        self.assertEqual((reserved, kind, count), (0, 1, 4))
+        icns = install.ICON_ICNS.read_bytes()
+        self.assertTrue(icns.startswith(b"icns"))
 
 
 if __name__ == "__main__":

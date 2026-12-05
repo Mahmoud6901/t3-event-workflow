@@ -27,7 +27,7 @@ packages = ["t3_workflow"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-t3_workflow = ["SKILL.md", "README.md", "scripts/*.py", "references/*.md", "agents/*.yaml", "assets/*.json", "dashboard/*"]
+t3_workflow = ["SKILL.md", "README.md", "scripts/*.py", "references/*.md", "agents/*.yaml", "assets/*.json", "assets/*.ico", "assets/*.png", "assets/*.icns", "dashboard/*"]
 
 [tool.setuptools.exclude-package-data]
 t3_workflow = ["scripts/test_*.py"]
