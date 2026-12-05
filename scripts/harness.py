@@ -6,6 +6,8 @@ command to the --request form: a short command whatever the operation's size, ru
     The JSON operation the hook saved for TOKEN, on stdin, in FILE, or as base64
 A worker (the command its brief gives):
     python harness.py [--db DB] worker <command> --worker ID --token TOKEN [arguments]
+The dashboard server (key and request on stdin, never in argv):
+    python harness.py [--db DB] dashboard
 A refused or failed call prints {"ok": false, "error": ...} and exits 1.
 
 In the shared install, a project with its own copy (homes.py) is served by that copy: setup's `init` makes it, and a
@@ -14,6 +16,7 @@ worker whose brief names this file is passed on to the copy that holds its id an
 import argparse
 import base64
 import binascii
+import hmac
 import json
 import os
 from pathlib import Path
@@ -23,6 +26,7 @@ import shutil
 import sys
 import time
 
+import dashboard
 import flow
 import github
 import homes
@@ -89,6 +93,7 @@ def parser():
     worker.add_argument("--detail")
     worker.add_argument("--path", help="The worker's checkout; the folder the command runs in by default")
     worker.add_argument("--file", help="submit: the lead's JSON file with the spec and the plan")
+    sub.add_parser("dashboard")
     return top
 
 
@@ -102,8 +107,38 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
     if homes_root is None and not places.HOME and Path(args.db).resolve() == Path(DEFAULT_DB).resolve():
         homes_root = homes.ROOT
     engine = None
+    request = None
     try:
-        request = None
+        if args.mode == "dashboard":
+            if args.request or args.op_base64 or args.input:
+                raise flow.Refused("Dashboard requests travel on stdin")
+            request = json.loads(stdin_text or "")
+            if not isinstance(request, dict):
+                raise flow.Refused("The operation must be one JSON object")
+            expected = dashboard.read_secret()
+            provided = request.get("key")
+            if not isinstance(provided, str) or not expected or not hmac.compare_digest(provided, expected):
+                raise flow.Refused("Invalid dashboard key")
+            action = request.get("do")
+            if action == "catalog":
+                return {"ok": True, **flow.Flow.catalog()}
+            if action not in {"settings", "apply"}:
+                raise flow.Refused("do is settings, catalog or apply")
+            project = flow.text(request.get("projectId"), "projectId")
+            if homes_root:
+                passed = forward(args, request, Path(homes_root))
+                if passed is not None:
+                    return passed
+            engine = flow.Flow(Path(args.db), hub=hub, jev=jev)
+            if action == "settings":
+                result = engine.settings(project)
+            else:
+                body = {k: v for k, v in request.items() if k not in {"key", "do", "projectId"}}
+                result = engine.dashboard(project, body)
+                if result.get("wake") and not body.get("dryRun", False):
+                    config, _ = engine.load(project)
+                    result = {**result, "orchestrator": config.get("orchestrator")}
+            return {"ok": True, **result}
         if args.mode != "worker":
             raw = (take_request(args.db, args.request) if args.request
                    else base64.b64decode(args.op_base64, validate=True).decode("utf-8") if args.op_base64
@@ -123,7 +158,8 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
             result = engine.orchestrator(request)
         return {"ok": True, **result}
     except (flow.Refused, github.Failed, homes.Failed, ValueError, binascii.Error) as error:
-        return {"ok": False, "error": str(error)}
+        secret = request.get("key") if isinstance(request, dict) else None
+        return {"ok": False, "error": dashboard.sanitize(error, secret)}
     finally:
         if engine:
             engine.close()
@@ -132,6 +168,12 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
 def forward(args, request, root):
     """The answer of the project's own copy when it has one (setup's `init` makes it), else None."""
     ascii_flag = ["--ascii"] if args.ascii else []
+    if args.mode == "dashboard":
+        project = request.get("projectId")
+        home = homes.for_project(project, root) if isinstance(project, str) and project else None
+        if not home:
+            return None
+        return homes.run(home, [*ascii_flag, "dashboard"], stdin_text=json.dumps(request, ensure_ascii=False))
     if args.mode == "worker":
         home = homes.holder(args.worker, args.token, root)
         if not home:

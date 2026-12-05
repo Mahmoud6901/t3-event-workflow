@@ -179,10 +179,13 @@ def holder(worker_id, token, root=ROOT):
     return None
 
 
-def run(home, argv, stdin_text=None):
+def run(home, argv, stdin_text=None, timeout=None):
     """One harness call in the home's own copy; its JSON answer."""
-    done = subprocess.run([sys.executable, "-B", str(Path(home) / "scripts" / "harness.py"), *argv], input=stdin_text,
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        done = subprocess.run([sys.executable, "-B", str(Path(home) / "scripts" / "harness.py"), *argv], input=stdin_text,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"ok": False, "error": f"The project's own workflow did not answer: {type(error).__name__}: {error}"}
     try:
         return json.loads(done.stdout)
     except ValueError:

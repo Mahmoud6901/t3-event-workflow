@@ -425,6 +425,7 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(watch.main(), 0)
 
     def test_each_pass_keeps_every_projects_own_watcher_alive(self):
+        import dashboard
         root = Path(self.tmp.name) / "state" / "homes"
         for name in ("app-1", "shop-2"):
             (root / name / "state").mkdir(parents=True)
@@ -432,8 +433,23 @@ class WatchTests(unittest.TestCase):
         ensure = MagicMock(return_value=False)
         with patch.object(watch, "HOMES", root), patch.object(watch.watcher, "ensure", ensure):
             self.watch_once()
+        self.assertEqual([c.args for c in ensure.call_args_list], [
+            (self.db.parent, watch.DASHBOARD_SCRIPT, dashboard.LOCK),
+            *[(root / n / "state", root / n / "scripts" / "watch.py") for n in ("app-1", "shop-2")],
+        ])
+
+    def test_each_pass_keeps_the_dashboard_alive_even_while_t3_is_closed(self):
+        import dashboard
+        root = Path(self.tmp.name) / "state" / "homes"
+        root.mkdir(parents=True)
+        ensure = MagicMock(return_value=False)
+        with patch.object(watch, "HOMES", root), patch.object(watch.watcher, "ensure", ensure), \
+                patch.object(watch, "DEFAULT_DB", self.db), patch.object(watch, "NATIVE_DB", self.native_path), \
+                patch.object(watch, "LOG", self.db.parent / "watch.log"), patch.object(watch, "t3_running", return_value=False), \
+                patch.object(sys, "argv", ["watch.py", "--once"]):
+            self.assertEqual(watch.main(), 0)
         self.assertEqual([c.args for c in ensure.call_args_list],
-                         [(root / n / "state", root / n / "scripts" / "watch.py") for n in ("app-1", "shop-2")])
+                         [(self.db.parent, watch.DASHBOARD_SCRIPT, dashboard.LOCK)])
 
     def test_a_watcher_whose_code_changed_ends_so_the_new_code_starts(self):
         with patch.object(watch, "code_version", side_effect=["before", "after"]), patch.object(watch.time, "sleep") as sleep, \

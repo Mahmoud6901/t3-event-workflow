@@ -48,6 +48,15 @@ class WatcherLifeTests(unittest.TestCase):
         watcher.hold(self.state).close()
         self.assertFalse(watcher.running(self.state))
 
+    def test_a_named_lock_is_independent_of_the_watchers_own_lock(self):
+        lock = watcher.hold(self.state, "dashboard.lock")
+        self.addCleanup(lock.close)
+        self.assertTrue(watcher.running(self.state, "dashboard.lock"))
+        self.assertFalse(watcher.running(self.state))
+        with patch.object(watcher, "start") as start:
+            self.assertFalse(watcher.ensure(self.state, self.state / "dashboard.py", "dashboard.lock"))
+        start.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

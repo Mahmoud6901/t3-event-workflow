@@ -29,8 +29,8 @@ def hold(state_dir, name=LOCK):
     return handle
 
 
-def running(state_dir):
-    handle = hold(state_dir)
+def running(state_dir, name=LOCK):
+    handle = hold(state_dir, name)
     if handle is None:
         return True
     handle.close()  # Closing releases the lock, on Windows too.
@@ -53,10 +53,10 @@ def start(script=SCRIPT):
         subprocess.Popen(command, creationflags=flags, **options)
 
 
-def ensure(state_dir, script=SCRIPT):
+def ensure(state_dir, script=SCRIPT, name=LOCK):
     """Start the watcher (`script`, of the copy whose data is state_dir) when nothing holds its lock; True when one was
     started. T3_WORKFLOW_NO_WATCHER=1 starts none: for tests, and for running without a background process."""
-    if os.environ.get("T3_WORKFLOW_NO_WATCHER") == "1" or running(state_dir):
+    if os.environ.get("T3_WORKFLOW_NO_WATCHER") == "1" or running(state_dir, name):
         return False
     start(script)
     return True

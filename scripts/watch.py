@@ -34,6 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dashboard  # noqa: E402
 import flow  # noqa: E402
 import health  # noqa: E402
 import homes  # noqa: E402
@@ -50,7 +51,8 @@ NATIVE_DB = flow.T3_STATE
 T3_CLI = T3_HOME / "bin" / ("t3.cmd" if os.name == "nt" else "t3")
 DEFAULT_DB = flow.DEFAULT_DB
 LOG = DEFAULT_DB.parent / "watch.log"
-HOMES = None if places.HOME else homes.ROOT  # The shared watcher keeps each project's own watcher alive.
+HOMES = None if places.HOME else homes.ROOT  # The shared watcher keeps each project's own watcher and the dashboard alive.
+DASHBOARD_SCRIPT = dashboard.SCRIPT
 
 
 def code_version():
@@ -355,6 +357,9 @@ def main():
                 finally:
                     engine.close()
                 health.ok(DEFAULT_DB.parent, "scan", beat=True)
+            if HOMES and Path(DEFAULT_DB).resolve().parent == Path(HOMES).resolve().parent:
+                if watcher.ensure(DEFAULT_DB.parent, DASHBOARD_SCRIPT, dashboard.LOCK):
+                    log("started the dashboard server")
             if HOMES and t3_running():
                 for home, _ in homes.listing(HOMES):
                     if watcher.ensure(home / "state", home / "scripts" / "watch.py"):

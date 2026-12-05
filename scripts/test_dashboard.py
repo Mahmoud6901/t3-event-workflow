@@ -1,0 +1,563 @@
+"""The local dashboard server, its secret, harness route, lifecycle and wake handling."""
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+from urllib import parse
+
+import dashboard
+import flow
+import harness
+import health
+import homes
+import places
+import watcher
+
+CODE = Path(__file__).resolve().parent.parent
+
+
+def raw_request(port, method, path, headers=None, body=None):
+    """One HTTP request directly to 127.0.0.1:port with full control over Host, Origin, Cookie and raw path."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        hdrs = dict(headers or {})
+        if "Host" not in hdrs and "host" not in hdrs:
+            hdrs["Host"] = f"127.0.0.1:{port}"
+        conn.putrequest(method, path, skip_host=True)
+        for k, v in hdrs.items():
+            conn.putheader(k, v)
+        if body is not None:
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            if "Content-Length" not in hdrs:
+                conn.putheader("Content-Length", str(len(raw)))
+            conn.endheaders(raw)
+        else:
+            conn.endheaders()
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read()
+    finally:
+        conn.close()
+
+
+class SecretTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "state"
+
+    def test_the_secret_is_made_once_and_kept_with_the_port_and_never_logged(self):
+        self.assertIsNone(dashboard.read_secret(self.state))
+        first = dashboard.ensure_state(self.state)
+        second = dashboard.ensure_state(self.state)
+        self.assertEqual(first, second)
+        self.assertEqual(first["port"], dashboard.DEFAULT_PORT)
+        self.assertGreaterEqual(len(first["key"]), 32)
+        self.assertEqual(dashboard.read_secret(self.state), first["key"])
+        # Saving a new port keeps the exact same secret.
+        updated = dashboard.save_port(self.state, 51234)
+        self.assertEqual(updated, {"key": first["key"], "port": 51234})
+        self.assertEqual(dashboard.read_state(self.state), updated)
+        # Logging scrubs the secret if anything ever passes it through.
+        dashboard.log(self.state, f"something failed with {first['key']}", first["key"])
+        logged = (self.state / dashboard.LOG_FILE).read_text(encoding="utf-8")
+        self.assertNotIn(first["key"], logged)
+        self.assertIn("[redacted]", logged)
+
+
+class HarnessDashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.shared = self.root / "shared"
+        self.state = self.shared / "state"
+        self.db = self.state / "harness.sqlite3"
+        self.homes = self.state / "homes"
+        self.workspace = self.root / "work" / "alpha"
+        (self.workspace / ".git").mkdir(parents=True)
+        for name, value in (("T3CODE_HOME", str(self.root / "t3")), ("TYPESAFE_API_KEY", ""), ("T3_WORKFLOW_NO_WATCHER", "1")):
+            patcher = patch.dict(os.environ, {name: value})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, attr, value in ((places, "SHARED", self.shared), (flow, "T3_CACHES", self.root / "t3" / "caches")):
+            patcher = patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.secret = dashboard.ensure_state(self.state)["key"]
+        # Create a bound project in its own copy (home).
+        self.home = homes.create("proj-alpha", self.workspace, self.homes, CODE, self.shared)
+        init = harness.run(["--db", str(homes.database(self.home))], json.dumps({
+            "op": "init", "projectId": "proj-alpha", "threadId": "orch-alpha", "workspace": str(self.workspace),
+            "repo": "owner/alpha", "requiredChecks": ["acceptance"], "noChecksReason": "Test"}),
+            hub=lambda repo: None, jev=lambda config, context, role: {})
+        self.assertTrue(init["ok"], init)
+
+    def call(self, payload, argv=None, homes_root=None):
+        return harness.run([*(argv or []), "--db", str(self.db), "dashboard"],
+                           json.dumps(payload), homes_root=homes_root)
+
+    def test_missing_and_wrong_key_return_the_exact_same_refusal_and_never_leak_the_secret(self):
+        missing = self.call({"do": "catalog"})
+        wrong = self.call({"key": "0" * 64, "do": "catalog"})
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing, wrong)
+        self.assertNotIn(self.secret, json.dumps(missing))
+        # Key must travel on stdin, never in argv flags.
+        flag_refused = harness.run(["--db", str(self.db), "--op-base64", "e30=", "dashboard"],
+                                   json.dumps({"key": self.secret, "do": "catalog"}))
+        self.assertFalse(flag_refused["ok"])
+
+    def test_right_key_reads_catalog_and_forwards_settings_and_apply_to_the_projects_copy(self):
+        cat = self.call({"key": self.secret, "do": "catalog"}, homes_root=self.homes)
+        self.assertTrue(cat["ok"], cat)
+        self.assertIn("models", cat)
+        # Settings forwarded to the copy (which verifies the secret via places.SHARED).
+        snap = self.call({"key": self.secret, "do": "settings", "projectId": "proj-alpha"}, homes_root=self.homes)
+        self.assertTrue(snap["ok"], snap)
+        self.assertEqual(snap["projectId"], "proj-alpha")
+        self.assertEqual(snap["control"], "paused")
+        # Dry-run apply does not change state.
+        dry = self.call({"key": self.secret, "do": "apply", "projectId": "proj-alpha",
+                         "changes": [{"op": "quiet", "minutes": 45}, {"op": "control", "action": "activate"}],
+                         "dryRun": True}, homes_root=self.homes)
+        self.assertTrue(dry["ok"], dry)
+        self.assertTrue(dry["wake"])
+        self.assertNotIn("orchestrator", dry)
+        self.assertEqual(self.call({"key": self.secret, "do": "settings", "projectId": "proj-alpha"},
+                                   homes_root=self.homes)["control"], "paused")
+        # Real apply updates the copy's DB and returns orchestrator for the wake.
+        applied = self.call({"key": self.secret, "do": "apply", "projectId": "proj-alpha",
+                             "changes": [{"op": "quiet", "minutes": 45}, {"op": "control", "action": "activate"}],
+                             "dryRun": False}, homes_root=self.homes)
+        self.assertTrue(applied["ok"], applied)
+        self.assertTrue(applied["wake"])
+        self.assertEqual(applied["orchestrator"], "orch-alpha")
+        after = self.call({"key": self.secret, "do": "settings", "projectId": "proj-alpha"}, homes_root=self.homes)
+        self.assertEqual(after["control"], "active")
+        self.assertEqual(after["quietMinutes"], 45)
+
+    def test_copy_subprocess_rejects_wrong_key_and_never_receives_key_in_argv(self):
+        seen = []
+        real_run = homes.run
+
+        def spy(home, argv, stdin_text=None, timeout=None):
+            seen.append((argv, stdin_text))
+            return real_run(home, argv, stdin_text=stdin_text, timeout=timeout)
+
+        with patch.object(homes, "run", side_effect=spy):
+            res = self.call({"key": self.secret, "do": "settings", "projectId": "proj-alpha"}, homes_root=self.homes)
+        self.assertTrue(res["ok"], res)
+        (argv, stdin_text), = seen
+        self.assertEqual(argv, ["dashboard"])
+        self.assertNotIn(self.secret, " ".join(argv))
+        self.assertIn(self.secret, stdin_text)
+        # Calling the copy directly with a wrong key fails with the same refusal.
+        direct_wrong = homes.run(self.home, ["dashboard"], stdin_text=json.dumps({
+            "key": "bad", "do": "settings", "projectId": "proj-alpha"}))
+        direct_missing = homes.run(self.home, ["dashboard"], stdin_text=json.dumps({
+            "do": "settings", "projectId": "proj-alpha"}))
+        self.assertFalse(direct_wrong["ok"])
+        self.assertEqual(direct_wrong, direct_missing)
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.shared = self.root / "shared"
+        self.state = self.shared / "state"
+        self.homes = self.state / "homes"
+        self.static = self.root / "dashboard"
+        self.static.mkdir()
+        (self.static / "index.html").write_text("<h1>Dashboard Home</h1>\n", encoding="utf-8")
+        (self.static / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+        (self.static / "style.css").write_text("body { color: #111; }\n", encoding="utf-8")
+        (self.static / "sub").mkdir()
+        (self.static / "sub" / "icon.svg").write_text("<svg></svg>", encoding="utf-8")
+        (self.root / "outside.txt").write_text("top secret outside\n", encoding="utf-8")
+        for name, value in (("T3CODE_HOME", str(self.root / "t3")), ("TYPESAFE_API_KEY", ""), ("T3_WORKFLOW_NO_WATCHER", "1")):
+            patcher = patch.dict(os.environ, {name: value})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, attr, value in ((places, "SHARED", self.shared), (flow, "T3_CACHES", self.root / "t3" / "caches")):
+            patcher = patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.secret = dashboard.ensure_state(self.state)["key"]
+        self.home_a = self.bind_copy("proj-a", "orch-a", self.root / "work" / "alpha-app")
+        self.home_b = self.bind_copy("mcp:beta-2", "orch-b", self.root / "work" / "beta-app")
+        self.t3_up = True
+        self.wakes = []
+        self.wake_error = None
+        self.server = self.start_server()
+
+    def bind_copy(self, project_id, orchestrator, workspace):
+        (workspace / ".git").mkdir(parents=True)
+        home = homes.create(project_id, workspace, self.homes, CODE, self.shared)
+        init = harness.run(["--db", str(homes.database(home))], json.dumps({
+            "op": "init", "projectId": project_id, "threadId": orchestrator, "workspace": str(workspace),
+            "repo": f"owner/{workspace.name}", "requiredChecks": ["acceptance"], "noChecksReason": "Test"}),
+            hub=lambda repo: None, jev=lambda config, context, role: {})
+        self.assertTrue(init["ok"], init)
+        return home
+
+    def start_server(self, port=0):
+        def send_wake(thread_id, text):
+            if self.wake_error:
+                raise self.wake_error
+            self.wakes.append((thread_id, text))
+            return {"ok": True}
+
+        srv = dashboard.create_server(
+            state_dir=self.state, homes_root=self.homes, static_dir=self.static, port=port,
+            t3_running_fn=lambda: self.t3_up, send_wake_fn=send_wake,
+            catalog_fn=lambda: {"known": True, "providers": {"Claude": "ready"},
+                                "models": [{"model": "claude-opus-4", "provider": "Claude", "efforts": ["high"],
+                                            "approved": True, "roles": ["implementer"]}]},
+        )
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(self._stop_server, srv, thread)
+        return srv
+
+    @staticmethod
+    def _stop_server(srv, thread):
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5)
+
+    def unlock(self, port=None):
+        port = port or self.server.server_address[1]
+        status, headers, _ = raw_request(port, "GET", f"/unlock?key={self.secret}")
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), "/")
+        set_cookie = headers.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=Strict", set_cookie)
+        self.assertIn("Path=/", set_cookie)
+        self.assertNotIn(self.secret, set_cookie, "cookie must be derived, never the raw secret")
+        return set_cookie.split(";", 1)[0]
+
+    def test_unlock_cookie_403s_and_cookie_survives_server_restart(self):
+        port = self.server.server_address[1]
+        # Without cookie: page gets locked HTML, API gets 403 JSON.
+        status, headers, body = raw_request(port, "GET", "/")
+        self.assertEqual(status, 403)
+        self.assertIn("text/html", headers["Content-Type"])
+        text = body.decode("utf-8")
+        self.assertIn("not unlocked", text.lower())
+        self.assertIn("t3-workflow dashboard", text)
+        self.assertNotIn(self.secret, text)
+
+        status, headers, body = raw_request(port, "GET", "/api/state")
+        self.assertEqual(status, 403)
+        self.assertIn("application/json", headers["Content-Type"])
+        self.assertFalse(json.loads(body)["ok"])
+
+        # Wrong or missing key on /unlock returns 403 and sets no cookie.
+        for bad in ("/unlock", "/unlock?key=wrong"):
+            status, headers, _ = raw_request(port, "GET", bad)
+            self.assertEqual(status, 403, bad)
+            self.assertNotIn("Set-Cookie", headers)
+
+        # Unlock with right key sets derived cookie; works now and across a server restart.
+        cookie = self.unlock(port)
+        status, _, body = raw_request(port, "GET", "/", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertIn(b"Dashboard Home", body)
+
+        # Restart a fresh server on a new ephemeral port using the same state folder: same cookie stays valid.
+        restarted = self.start_server(port=0)
+        new_port = restarted.server_address[1]
+        status, _, body = raw_request(new_port, "GET", "/api/catalog", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+    def test_host_origin_and_json_body_checks(self):
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        # Host check (DNS rebinding): refuse wrong host or wrong port even with valid cookie or unlock key.
+        for bad_host in ("evil.example:" + str(port), "127.0.0.1:9999", "localhost", "127.0.0.1.nip.io:" + str(port)):
+            status, _, _ = raw_request(port, "GET", "/api/state", headers={"Host": bad_host, "Cookie": cookie})
+            self.assertEqual(status, 403, bad_host)
+            status, _, _ = raw_request(port, "GET", f"/unlock?key={self.secret}", headers={"Host": bad_host})
+            self.assertEqual(status, 403, bad_host)
+        # Both 127.0.0.1:<port> and localhost:<port> are accepted.
+        status, _, _ = raw_request(port, "GET", "/api/catalog", headers={"Host": f"localhost:{port}", "Cookie": cookie})
+        self.assertEqual(status, 200)
+
+        # POST requires Origin matching Host exactly.
+        payload = json.dumps({"requests": [], "dryRun": True})
+        for bad_origin in (None, "http://evil.example", f"http://localhost:{port}", f"https://127.0.0.1:{port}"):
+            hdrs = {"Host": f"127.0.0.1:{port}", "Cookie": cookie, "Content-Type": "application/json"}
+            if bad_origin is not None:
+                hdrs["Origin"] = bad_origin
+            status, _, _ = raw_request(port, "POST", "/api/apply", headers=hdrs, body=payload)
+            self.assertEqual(status, 403, bad_origin)
+
+        # Matching localhost Host + Origin works.
+        status, _, body = raw_request(
+            port, "POST", "/api/apply",
+            headers={"Host": f"localhost:{port}", "Origin": f"http://localhost:{port}",
+                     "Cookie": cookie, "Content-Type": "application/json"},
+            body=payload,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["results"], [])
+
+        # POST refuses non-JSON Content-Type and invalid JSON body.
+        good_origin = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "Cookie": cookie}
+        status, _, _ = raw_request(port, "POST", "/api/apply",
+                                   headers={**good_origin, "Content-Type": "text/plain"}, body=payload)
+        self.assertEqual(status, 415)
+        status, _, _ = raw_request(port, "POST", "/api/apply",
+                                   headers={**good_origin, "Content-Type": "application/json"}, body="{not json")
+        self.assertEqual(status, 400)
+        status, _, _ = raw_request(port, "POST", "/api/apply",
+                                   headers={**good_origin, "Content-Type": "application/json"}, body="[1, 2]")
+        self.assertEqual(status, 400)
+
+    def test_api_state_settings_and_catalog(self):
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        # GET /api/state when T3 is running.
+        status, _, body = raw_request(port, "GET", "/api/state", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["t3Running"])
+        by_id = {p["id"]: p for p in data["projects"]}
+        self.assertEqual(by_id["proj-a"], {"id": "proj-a", "name": "alpha-app", "answered": True, "control": "paused"})
+        self.assertEqual(by_id["mcp:beta-2"], {"id": "mcp:beta-2", "name": "beta-app", "answered": True, "control": "paused"})
+
+        # GET /api/state when T3 is not running and one copy fails to answer.
+        self.t3_up = False
+        (self.home_b / "scripts" / "harness.py").write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+        status, _, body = raw_request(port, "GET", "/api/state", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertFalse(data["t3Running"])
+        by_id = {p["id"]: p for p in data["projects"]}
+        self.assertTrue(by_id["proj-a"]["answered"])
+        self.assertFalse(by_id["mcp:beta-2"]["answered"])
+        self.assertIsNone(by_id["mcp:beta-2"]["control"])
+
+        # GET /api/projects/<id>/settings (valid, URL-encoded failing copy, unknown id).
+        status, _, body = raw_request(port, "GET", "/api/projects/proj-a/settings", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        snap = json.loads(body)
+        self.assertEqual((snap["projectId"], snap["control"]), ("proj-a", "paused"))
+        self.assertIn("switches", snap)
+
+        encoded_beta = parse.quote("mcp:beta-2", safe="")
+        status, _, _ = raw_request(port, "GET", f"/api/projects/{encoded_beta}/settings", headers={"Cookie": cookie})
+        self.assertEqual(status, 502)
+
+        status, _, _ = raw_request(port, "GET", "/api/projects/does-not-exist/settings", headers={"Cookie": cookie})
+        self.assertEqual(status, 404)
+
+        # GET /api/catalog.
+        status, _, body = raw_request(port, "GET", "/api/catalog", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        cat = json.loads(body)
+        self.assertTrue(cat["known"])
+        self.assertEqual(cat["models"][0]["model"], "claude-opus-4")
+
+    def test_apply_across_two_projects_with_one_failing_unknown_id_and_wakes(self):
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        hdrs = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+                "Cookie": cookie, "Content-Type": "application/json"}
+
+        # Dry run reports wake=True but sends no wake and leaves state unchanged.
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": True,
+            "requests": [
+                {"projectId": "proj-a", "changes": [{"op": "control", "action": "activate"}]},
+                {"projectId": "unknown-proj", "changes": [{"op": "quiet", "minutes": 20}]},
+            ],
+        }))
+        self.assertEqual(status, 200)
+        res = json.loads(body)
+        self.assertTrue(res["dryRun"])
+        self.assertEqual(self.wakes, [], "dryRun sends no wake")
+        self.assertTrue(res["results"][0]["ok"])
+        self.assertTrue(res["results"][0]["wake"])
+        self.assertFalse(res["results"][1]["ok"])
+        self.assertIn("Unknown project", res["results"][1]["error"])
+
+        # Real apply across two projects + unknown: one project has a failing change, the other succeeds and wakes.
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": False,
+            "requests": [
+                {"projectId": "proj-a", "changes": [{"op": "quiet", "minutes": 40},
+                                                    {"op": "control", "action": "activate"}]},
+                {"projectId": "mcp:beta-2", "changes": [{"op": "quiet", "minutes": 0}]},  # Invalid minutes.
+                {"projectId": "ghost", "changes": [{"op": "quiet", "minutes": 20}]},
+            ],
+        }))
+        self.assertEqual(status, 200)
+        entries = json.loads(body)["results"]
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(entries[0]["ok"])
+        self.assertTrue(entries[0]["wake"])
+        self.assertTrue(entries[0]["woken"])
+        self.assertFalse(entries[1]["ok"])
+        self.assertFalse(entries[1]["results"][0]["ok"])
+        self.assertFalse(entries[2]["ok"])
+        self.assertIn("Unknown project", entries[2]["error"])
+        # Wake was sent to proj-a's orchestrator worded like the watcher's wakes.
+        ((thread_id, text),) = self.wakes
+        self.assertEqual(thread_id, "orch-a")
+        self.assertIn("use t3 workflow", text)
+        self.assertIn('{"op":"next"}', text)
+
+        # A failing wake is reported in the project's entry and to health, and does NOT undo the change.
+        self.wake_error = OSError("T3 CLI unreachable")
+        for _ in range(3):
+            status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+                "dryRun": False,
+                "requests": [{"projectId": "mcp:beta-2", "changes": [{"op": "control", "action": "activate"}]}],
+            }))
+            self.assertEqual(status, 200)
+            entry = json.loads(body)["results"][0]
+            self.assertTrue(entry["ok"], "change itself succeeded")
+            self.assertTrue(entry["wake"])
+            self.assertFalse(entry["woken"])
+            self.assertIn("T3 CLI unreachable", entry["wakeError"])
+            # Reset to paused before next iteration so activate triggers wake again, after checking it stayed active.
+            snap = json.loads(raw_request(port, "GET", f"/api/projects/{parse.quote('mcp:beta-2', safe='')}/settings",
+                                          headers={"Cookie": cookie})[2])
+            self.assertEqual(snap["control"], "active", "a failed wake does not undo the change")
+            raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+                "dryRun": False,
+                "requests": [{"projectId": "mcp:beta-2", "changes": [{"op": "control", "action": "pause"}]}],
+            }))
+        (problem,) = health.problems(self.state)
+        self.assertEqual(problem["part"], "dashboard")
+        self.assertEqual(problem["failures"], 3)
+        self.assertIn("T3 CLI unreachable", problem["lastError"])
+        # Even if a wake error somehow embeds the secret, it is scrubbed from the response, log and health file.
+        self.wake_error = OSError(f"boom {self.secret}")
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": False,
+            "requests": [{"projectId": "mcp:beta-2", "changes": [{"op": "control", "action": "activate"}]}],
+        }))
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.secret, body.decode("utf-8"))
+        self.assertNotIn(self.secret, (self.state / "health" / "dashboard.json").read_text(encoding="utf-8"))
+        self.assertNotIn(self.secret, (self.state / dashboard.LOG_FILE).read_text(encoding="utf-8"))
+
+    def test_static_files_content_types_no_directory_listing_and_no_path_escaping(self):
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        for path, ctype, snippet in (
+            ("/", "text/html", b"Dashboard Home"),
+            ("/app.js", "application/javascript", b"console.log"),
+            ("/style.css", "text/css", b"color: #111"),
+            ("/sub/icon.svg", "image/svg+xml", b"<svg>"),
+        ):
+            status, headers, body = raw_request(port, "GET", path, headers={"Cookie": cookie})
+            self.assertEqual(status, 200, path)
+            self.assertIn(ctype, headers["Content-Type"], path)
+            self.assertIn(snippet, body, path)
+        # No directory listing.
+        status, _, _ = raw_request(port, "GET", "/sub", headers={"Cookie": cookie})
+        self.assertEqual(status, 404)
+        status, _, _ = raw_request(port, "GET", "/sub/", headers={"Cookie": cookie})
+        self.assertEqual(status, 404)
+        # Path escaping attempts are refused.
+        for escape in ("/../outside.txt", "/%2e%2e/outside.txt", "/sub/../../outside.txt", "/..\\outside.txt"):
+            status, _, body = raw_request(port, "GET", escape, headers={"Cookie": cookie})
+            self.assertEqual(status, 403, escape)
+            self.assertNotIn(b"top secret", body, escape)
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "state"
+        self.homes = self.state / "homes"
+        self.static = Path(self.tmp.name) / "dashboard"
+        self.static.mkdir()
+        (self.static / "index.html").write_text("ok", encoding="utf-8")
+
+    def test_port_fallback_picks_a_free_port_and_reuses_it_on_restart(self):
+        # Occupy an ephemeral port and configure it as the saved/default port.
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+        taken_port = blocker.getsockname()[1]
+        secret = dashboard.ensure_state(self.state, default_port=taken_port)["key"]
+
+        srv = dashboard.create_server(state_dir=self.state, homes_root=self.homes, static_dir=self.static,
+                                      default_port=taken_port)
+        chosen = srv.server_address[1]
+        self.assertNotEqual(chosen, taken_port)
+        self.assertEqual(dashboard.read_state(self.state), {"key": secret, "port": chosen})
+        srv.server_close()
+
+        # On restart, the server reuses the saved port.
+        srv2 = dashboard.create_server(state_dir=self.state, homes_root=self.homes, static_dir=self.static,
+                                       default_port=taken_port)
+        try:
+            self.assertEqual(srv2.server_address[1], chosen)
+        finally:
+            srv2.server_close()
+
+    def test_a_second_server_exits_immediately_when_lock_is_held(self):
+        lock = watcher.hold(self.state, dashboard.LOCK)
+        self.addCleanup(lock.close)
+        self.assertTrue(dashboard.running(self.state))
+        with patch.object(dashboard, "create_server") as create:
+            self.assertEqual(dashboard.serve(state_dir=self.state, homes_root=self.homes, static_dir=self.static), 0)
+        create.assert_not_called()
+
+    def test_the_server_ends_by_itself_when_its_code_changes(self):
+        versions = iter(["v1", "v1", "v2"])
+
+        def next_version():
+            return next(versions, "v2")
+
+        rc = dashboard.serve(state_dir=self.state, homes_root=self.homes, static_dir=self.static,
+                             port=0, check_interval=0.05, version_fn=next_version)
+        self.assertEqual(rc, 0)
+        self.assertFalse(dashboard.running(self.state), "lock released on exit")
+        self.assertFalse((self.state / dashboard.PID_FILE).exists(), "pid file cleaned up")
+        self.assertIn("code changed", (self.state / dashboard.LOG_FILE).read_text(encoding="utf-8"))
+
+    def test_stop_terminates_a_running_server_process_and_releases_its_lock(self):
+        # Run a real short-lived child dashboard server bound to an ephemeral port in the temp state folder.
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import dashboard; "
+            "sys.exit(dashboard.serve(state_dir=sys.argv[2], homes_root=sys.argv[3], static_dir=sys.argv[4], port=0, check_interval=5))"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", code, str(CODE / "scripts"), str(self.state), str(self.homes), str(self.static)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (dashboard.running(self.state) and (self.state / dashboard.PID_FILE).exists()):
+            time.sleep(0.05)
+        self.assertTrue(dashboard.running(self.state))
+        self.assertTrue(dashboard.stop(self.state, timeout=5.0))
+        proc.wait(timeout=5)
+        self.assertFalse(dashboard.running(self.state))
+
+
+if __name__ == "__main__":
+    unittest.main()
