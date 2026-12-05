@@ -260,10 +260,14 @@ class Installer:
 
     # ---- commands --------------------------------------------------------------
     def remove_dashboard(self):
-        """Stop the dashboard server and remove its files under state/."""
+        """Stop the dashboard server and remove its files under state/. A marker tells the watcher, which runs on
+        until logoff, to start no server again; the next install removes the marker."""
         note = None
-        if not self.dry_run and not dashboard.stop(STATE):
-            note = "The dashboard server did not stop; stop it and remove its files in state/."
+        if not self.dry_run:
+            STATE.mkdir(parents=True, exist_ok=True)
+            (STATE / dashboard.OFF_FILE).write_text("", encoding="utf-8")
+            if not dashboard.stop(STATE):
+                note = "The dashboard server did not stop; stop it and remove its files in state/."
         for path in dashboard.state_files(STATE):
             try:
                 self.delete(path)
@@ -278,7 +282,7 @@ class Installer:
         self.set_pointer(self.home / ".codex" / "AGENTS.md", remove)
         note = self.set_goose_models(remove)
         watcher_note = self.set_watcher(remove)
-        dashboard_note = self.remove_dashboard() if remove else None
+        dashboard_note = self.remove_dashboard() if remove else self.delete(STATE / dashboard.OFF_FILE)
         note = "\n".join(n for n in (note, watcher_note, dashboard_note) if n) or None
         if not remove and not self.dry_run:
             STATE.mkdir(parents=True, exist_ok=True)

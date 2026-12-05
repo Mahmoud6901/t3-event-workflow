@@ -357,7 +357,8 @@ def main():
                 finally:
                     engine.close()
                 health.ok(DEFAULT_DB.parent, "scan", beat=True)
-            if HOMES and Path(DEFAULT_DB).resolve().parent == Path(HOMES).resolve().parent:
+            if (HOMES and Path(DEFAULT_DB).resolve().parent == Path(HOMES).resolve().parent
+                    and dashboard.wanted(DEFAULT_DB.parent)):  # Not after an uninstall: this watcher runs on until logoff.
                 if watcher.ensure(DEFAULT_DB.parent, DASHBOARD_SCRIPT, dashboard.LOCK):
                     log("started the dashboard server")
             if HOMES and t3_running():

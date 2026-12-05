@@ -16,7 +16,6 @@ worker whose brief names this file is passed on to the copy that holds its id an
 import argparse
 import base64
 import binascii
-import hmac
 import json
 import os
 from pathlib import Path
@@ -117,7 +116,7 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
                 raise flow.Refused("The operation must be one JSON object")
             expected = dashboard.read_secret()
             provided = request.get("key")
-            if not isinstance(provided, str) or not expected or not hmac.compare_digest(provided, expected):
+            if not expected or not dashboard.same(provided, expected):
                 raise flow.Refused("Invalid dashboard key")
             action = request.get("do")
             if action == "catalog":

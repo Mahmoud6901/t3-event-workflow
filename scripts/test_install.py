@@ -248,7 +248,9 @@ class InstallTests(unittest.TestCase):
                 patch.object(install.webbrowser, "open", side_effect=opened.append), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(install.main(["dashboard", "--home", str(self.home)]), 0)
-        self.assertEqual(opened, [f"http://127.0.0.1:52345/unlock?key={secret}"])
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].startswith("http://127.0.0.1:52345/unlock?ticket="), "a ticket for one opening")
+        self.assertNotIn(secret, opened[0])
         printed = out.getvalue()
         self.assertIn("http://127.0.0.1:52345/", printed)
         self.assertNotIn(secret, printed)
@@ -284,6 +286,10 @@ class InstallTests(unittest.TestCase):
         stop.assert_called_once_with(install.STATE)
         for path in dashboard.state_files(install.STATE):
             self.assertFalse(path.exists(), path)
+        # The watcher runs on until logoff: a marker keeps it from starting the server again, until the next install.
+        self.assertFalse(dashboard.wanted(install.STATE))
+        self.run_installer("install")
+        self.assertTrue(dashboard.wanted(install.STATE))
 
 
 if __name__ == "__main__":

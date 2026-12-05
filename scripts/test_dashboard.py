@@ -72,6 +72,24 @@ class SecretTests(unittest.TestCase):
         self.assertNotIn(first["key"], logged)
         self.assertIn("[redacted]", logged)
 
+    def test_an_opening_address_carries_a_ticket_that_only_the_secret_makes_and_that_lasts_two_minutes(self):
+        secret = dashboard.ensure_state(self.state)["key"]
+        url = dashboard.unlock_url(51234, secret)
+        self.assertTrue(url.startswith("http://127.0.0.1:51234/unlock?ticket="), "an address, with a ticket")
+        self.assertNotIn(secret, url)
+        ticket = dashboard.ticket(secret, now=1000)
+        self.assertEqual(dashboard.ticket_stamp(secret, ticket, now=1000 + dashboard.TICKET_SECONDS), ticket.rsplit(".", 1)[0])
+        self.assertIsNone(dashboard.ticket_stamp(secret, ticket, now=1001 + dashboard.TICKET_SECONDS), "too old")
+        self.assertIsNone(dashboard.ticket_stamp("0" * 64, ticket, now=1000), "another secret's ticket")
+        stamp, mac = ticket.rsplit(".", 1)
+        for bad in (None, "", secret, f"{stamp}.{'0' * 64}", f"2000.{stamp.split('.')[1]}.{mac}", f"{stamp}.caf\u00e9", "\u00b2.a.b"):
+            self.assertIsNone(dashboard.ticket_stamp(secret, bad, now=1000), bad)
+
+    def test_the_hooks_and_the_harness_never_load_the_http_server(self):
+        code = "import sys, t3_hooks, harness, dashboard; sys.exit(1 if 'http.server' in sys.modules else 0)"
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parent, capture_output=True)
+        self.assertEqual(done.returncode, 0, "the hooks run on every tool call, and http.server is slow to import")
+
 
 class HarnessDashboardTests(unittest.TestCase):
     def setUp(self):
@@ -110,6 +128,8 @@ class HarnessDashboardTests(unittest.TestCase):
         wrong = self.call({"key": "0" * 64, "do": "catalog"})
         self.assertFalse(missing["ok"])
         self.assertEqual(missing, wrong)
+        self.assertEqual(self.call({"key": "caf\u00e9", "do": "catalog"}), wrong, "a key that is not ASCII")
+        self.assertEqual(self.call({"key": 7, "do": "catalog"}), wrong)
         self.assertNotIn(self.secret, json.dumps(missing))
         # Key must travel on stdin, never in argv flags.
         flag_refused = harness.run(["--db", str(self.db), "--op-base64", "e30=", "dashboard"],
@@ -237,9 +257,12 @@ class ServerTests(unittest.TestCase):
         srv.server_close()
         thread.join(timeout=5)
 
+    def unlock_path(self, now=None):
+        return f"/unlock?ticket={dashboard.ticket(self.secret, now)}"
+
     def unlock(self, port=None):
         port = port or self.server.server_address[1]
-        status, headers, _ = raw_request(port, "GET", f"/unlock?key={self.secret}")
+        status, headers, _ = raw_request(port, "GET", self.unlock_path())
         self.assertEqual(status, 303)
         self.assertEqual(headers.get("Location"), "/")
         set_cookie = headers.get("Set-Cookie", "")
@@ -265,13 +288,26 @@ class ServerTests(unittest.TestCase):
         self.assertIn("application/json", headers["Content-Type"])
         self.assertFalse(json.loads(body)["ok"])
 
-        # Wrong or missing key on /unlock returns 403 and sets no cookie.
-        for bad in ("/unlock", "/unlock?key=wrong"):
+        # A missing, wrong or old ticket, or the secret itself, on /unlock returns 403 and sets no cookie.
+        old = self.unlock_path(time.time() - dashboard.TICKET_SECONDS - 5)
+        for bad in ("/unlock", "/unlock?ticket=wrong", f"/unlock?key={self.secret}", f"/unlock?ticket={self.secret}", old,
+                    "/unlock?ticket=1.2.caf%C3%A9"):
             status, headers, _ = raw_request(port, "GET", bad)
             self.assertEqual(status, 403, bad)
             self.assertNotIn("Set-Cookie", headers)
+        status, _, _ = raw_request(port, "GET", "/", headers={"Cookie": f"{dashboard.COOKIE_NAME}=caf\u00e9".encode("utf-8").decode("latin-1")})
+        self.assertEqual(status, 403, "a cookie that is not ASCII")
 
-        # Unlock with right key sets derived cookie; works now and across a server restart.
+        # A ticket sets the derived cookie, and works once: the address a browser keeps opens nothing later.
+        path = self.unlock_path()
+        status, headers, _ = raw_request(port, "GET", path)
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("X-Frame-Options"), "DENY")
+        status, headers, _ = raw_request(port, "GET", path)
+        self.assertEqual(status, 403, "the same ticket again")
+        self.assertNotIn("Set-Cookie", headers)
+
+        # The cookie works now and across a server restart.
         cookie = self.unlock(port)
         status, _, body = raw_request(port, "GET", "/", headers={"Cookie": cookie})
         self.assertEqual(status, 200)
@@ -291,7 +327,7 @@ class ServerTests(unittest.TestCase):
         for bad_host in ("evil.example:" + str(port), "127.0.0.1:9999", "localhost", "127.0.0.1.nip.io:" + str(port)):
             status, _, _ = raw_request(port, "GET", "/api/state", headers={"Host": bad_host, "Cookie": cookie})
             self.assertEqual(status, 403, bad_host)
-            status, _, _ = raw_request(port, "GET", f"/unlock?key={self.secret}", headers={"Host": bad_host})
+            status, _, _ = raw_request(port, "GET", self.unlock_path(), headers={"Host": bad_host})
             self.assertEqual(status, 403, bad_host)
         # Both 127.0.0.1:<port> and localhost:<port> are accepted.
         status, _, _ = raw_request(port, "GET", "/api/catalog", headers={"Host": f"localhost:{port}", "Cookie": cookie})

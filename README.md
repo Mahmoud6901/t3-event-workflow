@@ -229,15 +229,17 @@ lock (`state/dashboard.lock`) keeps a second copy from starting, and it ends by 
 changes so the next start runs the new code. It never opens a project's database itself: every read and
 every change for a bound project goes through that project's own copy. Run `t3-workflow dashboard` to
 start it and open it in your default browser, `t3-workflow status` to see its address and state, and
-`t3-workflow uninstall` to stop it and remove its files.
+`t3-workflow uninstall` to stop it and remove its files; it stays stopped until the next install.
 
 The server is locked so agent sessions cannot change their own settings. One secret per computer is
 created on first need and kept beside the port in `state/dashboard.json`, inside the fenced `state/`
-folder, and nothing ever prints or logs it. `t3-workflow dashboard` opens the unlock address once to
-set a long-lived `HttpOnly`, `SameSite=Strict` cookie derived from that secret with HMAC; every other
-route needs that cookie, every request checks `Host`, and every `POST` checks `Origin` and a JSON body.
-The hooks deny fenced T3 sessions from reading `state/dashboard.json`, running the dashboard commands
-or contacting the server's address.
+folder, and nothing ever prints or logs it or puts it in an address. `t3-workflow dashboard` opens an
+unlock address that carries a ticket made from that secret; the ticket works once, for two minutes, so
+the address your browser keeps in its history opens nothing later. It sets a long-lived `HttpOnly`,
+`SameSite=Strict` cookie derived from the secret with HMAC; every other route needs that cookie, every
+request checks `Host`, and every `POST` checks `Origin` and a JSON body. The hooks deny fenced T3
+sessions from reading `state/dashboard.json`, running the dashboard commands or contacting the
+server's address.
 
 ## Alerts on your phone
 

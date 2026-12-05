@@ -451,6 +451,16 @@ class WatchTests(unittest.TestCase):
         self.assertEqual([c.args for c in ensure.call_args_list],
                          [(self.db.parent, watch.DASHBOARD_SCRIPT, dashboard.LOCK)])
 
+    def test_after_an_uninstall_the_watcher_starts_no_dashboard_server(self):
+        import dashboard
+        root = Path(self.tmp.name) / "state" / "homes"
+        root.mkdir(parents=True)
+        (self.db.parent / dashboard.OFF_FILE).write_text("", encoding="utf-8")
+        ensure = MagicMock(return_value=False)
+        with patch.object(watch, "HOMES", root), patch.object(watch.watcher, "ensure", ensure):
+            self.watch_once()
+        self.assertEqual(ensure.call_args_list, [])
+
     def test_a_watcher_whose_code_changed_ends_so_the_new_code_starts(self):
         with patch.object(watch, "code_version", side_effect=["before", "after"]), patch.object(watch.time, "sleep") as sleep, \
                 patch.object(watch, "DEFAULT_DB", self.db), patch.object(watch, "NATIVE_DB", self.native_path), \
