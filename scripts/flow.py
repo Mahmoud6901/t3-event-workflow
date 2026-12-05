@@ -691,7 +691,9 @@ def tally(state, task):
     reviews = task.get("reviews") or []
     first = int(bool(reviews) and reviews[0]["verdict"] == "approve")
     author = state["workers"].get(task.get("implementer")) or {}
-    if not author.get("stopCancelled"):
+    # A worker a stop cancelled in the middle of its work counts nothing; one that had already reported it (its PR
+    # is up) counts the task as any other holder does.
+    if not author.get("stopCancelled") or (author.get("job") or {}).get("reported"):
         count(author.get("model"), author.get("role"), tasks=1, **end, first_approved=first,
               rounds=sum(r["verdict"] == "changes" for r in reviews),
               blocked=int(any(h["to"] == "blocked" for h in task["history"])))
@@ -3574,7 +3576,7 @@ class Flow:
         which no `next` has acted on yet. Once per set of such ends."""
         config, state = self.load(project)
         due = sorted(f"{w['id']}@{w['ended']['taskId']}" for w in state["workers"].values()
-                     if w["state"] != "cancelled" and (w.get("ended") or {}).get("late") and not w["ended"].get("seen"))
+                     if not w.get("stopCancelled") and (w.get("ended") or {}).get("late") and not w["ended"].get("seen"))
         key = ",".join(due)
         if state["control"] != "active" or not due or state.get("lateWoken") == key:
             return {"send": False}
@@ -3586,7 +3588,7 @@ class Flow:
         """The watcher's check: the orchestrator's own turn `run` stopped at its usage limit, which has reset, and work
         waits for its `next` (a worker's end no `next` acted on, or calls from next not yet made). Once per such turn."""
         config, state = self.load(project)
-        owed = state["calls"] or any(w["state"] != "cancelled" and w.get("ended") and not w["ended"].get("seen")
+        owed = state["calls"] or any(not w.get("stopCancelled") and w.get("ended") and not w["ended"].get("seen")
                                      for w in state["workers"].values())
         if state["control"] != "active" or not run or not owed or state.get("stallWoken") == run:
             return {"send": False}

@@ -3965,6 +3965,19 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.orchestrator("queue_edit", drop="Fix login")["ok"])
         self.assertEqual(record.lines(self.db.parent / "record.sqlite3", "implementer"), {})
 
+    def test_a_worker_that_reported_its_pr_before_a_stop_still_counts_its_task_in_the_record(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        # Its turn has not ended when the stop cancels it, but its work is reported: the PR is up.
+        self.assertEqual(self.orchestrator("control", action="stop", authorization="Stop.")["cancelled"], 1)
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix the login typo")["ok"])
+        self.assertEqual(record.lines(self.db.parent / "record.sqlite3", "implementer"),
+                         {"claude-opus-5-5": "small: 1 task, 0 approved first time, 0.0 review rounds on average, 1 dropped"})
+
     def test_stop_on_paused_binding_cancels_workers_while_pause_keeps_them_working(self):
         self.bind()
         self.queue("Task A", "Task B")
