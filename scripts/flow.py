@@ -539,6 +539,39 @@ def described(task):
     return {"request": task["task"], "brief": task["brief"], "plan": task["plan"]}
 
 
+def lead_on(state):
+    """Whether the lead is on for this project."""
+    return state.get("leadOn", True)
+
+
+def reviewer_on(state):
+    """Whether the reviewer is on for this project."""
+    return state.get("reviewerOn", True)
+
+
+def unreviewed_reason(state, task=None, files=None, kind=None):
+    """Why a PR goes on without a reviewer, or None when a reviewer reads it: 'agents' for a docs PR that changes
+    only AGENTS.md, 'off' when the reviewer is off for the project, or 'skip' when the user skipped it for this task."""
+    kind = kind if kind is not None else (task.get("kind") if task else None)
+    files = files if files is not None else (task.get("files") if task else None)
+    if kind == "docs" and files == [AGENTS]:
+        return "agents"
+    if not reviewer_on(state):
+        return "off"
+    if task and "reviewer" in (task.get("skips") or []):
+        return "skip"
+    return None
+
+
+def unreviewed_status(reason):
+    """The GitHub status text posted on a PR head approved without a reviewer."""
+    return {
+        "agents": f"No review needed: the pull request changes only {AGENTS}",
+        "off": "No review: the reviewer is off for this project",
+        "skip": "No review: the user skipped the reviewer for this task",
+    }[reason]
+
+
 def devops_on(state, name):
     """A plan keeps the DevOps mode it started with; one not started yet follows the binding's current mode."""
     plan = state["plans"][name]
@@ -838,6 +871,7 @@ class Flow:
         handler = {"control": self.control, "queue_set": self.queue_set, "next": self.next, "done": self.done,
                    "status": self.status, "answer": self.answer, "ended": self.ended, "restart": self.restart,
                    "queue_edit": self.queue_edit, "setup_github": self.setup_github, "pick": self.pick,
+                   "lead": self.lead, "reviewer": self.reviewer,
                    "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs}.get(op)
         require(handler, f"Unknown operation {op}")
         return handler(project, req)
@@ -932,6 +966,28 @@ class Flow:
                 picks.pop(role, None)
             return {"role": role, **role_model(config, state, role)}
         return self.transact(project, change, "pick")
+
+    def lead(self, project, req):
+        """The user turns the lead on or off for this project; an open spec carries on."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        text(req.get("authorization"), "authorization (the user's own words)")
+
+        def change(config, state):
+            state["leadOn"] = on
+            return {"lead": on}
+        return self.transact(project, change, "lead")
+
+    def reviewer(self, project, req):
+        """The user turns the reviewer on or off for this project; a reviewer already reading finishes."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        text(req.get("authorization"), "authorization (the user's own words)")
+
+        def change(config, state):
+            state["reviewerOn"] = on
+            return {"reviewer": on}
+        return self.transact(project, change, "reviewer")
 
     def devops(self, project, req):
         """The user turns DevOps on or off for plans that start from now on; running plans keep the mode they started with."""
@@ -1032,6 +1088,7 @@ class Flow:
                 require(spec and spec["state"] in SPEC_OPEN, f"Plan {name} has no open spec")
                 self.drop_spec(state, spec, "you dropped it")
                 return {"spec": name, "state": spec["state"]}
+            require(lead_on(state), "The lead is off for this project: queue the tasks yourself with queue_set or queue_edit.")
             request = text(req.get("request"), "request (what the user asked for, in their words, and what you settled)")
             require(state["control"] == "active", "Starting work needs an active binding: activate or resume it on the "
                                                   "user's own words first")
@@ -1109,9 +1166,10 @@ class Flow:
     def queue_set(self, project, req):
         plans = req.get("plans")
         require(isinstance(plans, list) and plans, "plans lists at least one plan")
-        self.one_task(req)
 
         def change(config, state):
+            if lead_on(state):
+                self.one_task(req)
             # The task that writes the first AGENTS.md is the workflow's own, not a queue the user set.
             require(not any(t["state"] in OPEN and t["id"] != state.get("guide") for t in state["tasks"].values()),
                     "A queue is running; add to it with queue_edit")
@@ -1148,9 +1206,9 @@ class Flow:
     def queue_edit(self, project, req):
         """Change a running queue: new plans, new tasks for a plan (a done plan opens again), drop a task, or relink:
         replace a waiting task's `after` or a plan's `dependsOn`, unless that makes a loop."""
-        self.one_task(req)
-
         def change(config, state):
+            if lead_on(state):
+                self.one_task(req)
             result = {}
             for plan in req.get("plans") or []:
                 self.add_plan(state, plan)
@@ -1240,7 +1298,7 @@ class Flow:
         config, state = self.load(project)
         ready = {t["id"] for t in state["tasks"].values()
                  if t["state"] == "waiting" and self.unblocked(state, t) and not self.parked(state, t)}
-        back, choices, facts, waits = set(), {}, {}, {}
+        back, choices, facts, waits, auto_approved = set(), {}, {}, {}, {}
         # Workers due to be moved on past an approval, unless T3 shows the user answered it meanwhile. A restart the
         # orchestrator has not made yet is checked against the same answers (restart_over).
         due = {w["id"]: w["wait"]["request"] for w in state["workers"].values()
@@ -1271,11 +1329,23 @@ class Flow:
                         health.ok(self.path.parent, "github")
                     except github.Failed as error:  # The rule waits for the next wake.
                         health.failed(self.path.parent, "github", error)
-            reviews = sorted({t["id"] for t in state["tasks"].values() if t["state"] == "review_needed"}
-                             | {task_id for role, task_id in back if role == "reviewer"})
+            review_tasks = sorted({t["id"] for t in state["tasks"].values() if t["state"] == "review_needed"}
+                                  | {task_id for role, task_id in back if role == "reviewer"})
+            auto_approve = {t_id: reason for t_id in review_tasks if (reason := unreviewed_reason(state, state["tasks"][t_id]))}
+            for t_id, reason in auto_approve.items():
+                task = state["tasks"][t_id]
+                try:
+                    pr = gh.pull(task["pr"])
+                    if pr["head"] == task["head"]:
+                        gh.approve(task["head"], unreviewed_status(reason))
+                    auto_approved[t_id] = (task["head"], reason, pr, gh.checks(pr["head"], ci_checks(config, state)))
+                    health.ok(self.path.parent, "github")
+                except github.Failed as error:  # Waits for the next wake.
+                    health.failed(self.path.parent, "github", error)
+            reviews = [t_id for t_id in review_tasks if t_id not in auto_approve]
             merges = any(role == "devops" for role, _ in back) or any(
                 devops_on(state, name) and state["devops"].get(name, {}).get("state", "none") == "none"
-                and any(t["plan"] == name and t["state"] in {"approved", "confirmed", "ci_failed"}
+                and any(t["plan"] == name and (t["state"] in {"approved", "confirmed", "ci_failed"} or t["id"] in auto_approved)
                         for t in state["tasks"].values()) for name in state["plans"])
             if ready or reviews or merges or leads:
                 lists, spent = t3_lists()[0], limits_now(state)
@@ -1334,7 +1404,14 @@ class Flow:
                         if not held(task, maker(task), label):
                             self.start_implementer(config, state, task, choices.get((maker(task), task["id"])))
                     elif task["state"] == "review_needed":
-                        if not held(task, "reviewer", label):
+                        if unreviewed_reason(state, task):
+                            if task["id"] in auto_approved and auto_approved[task["id"]][0] == task["head"]:
+                                _, reason, pr, checks = auto_approved[task["id"]]
+                                self.approve_unreviewed(state, task, task["pr"], task["head"], reason)
+                                self.confirm(state, task, pr, checks)
+                                if task["state"] == "implementing" and task.get("fix"):
+                                    self.send_fix(config, state, task)
+                        elif not held(task, "reviewer", label):
                             self.start_reviewer(config, state, task, choices.get(("reviewer", task["id"])))
                     elif task["state"] == "approved" and task["id"] in facts and facts[task["id"]][0] == task["rev"]:
                         self.confirm(state, task, *facts[task["id"]][1:])
@@ -1478,7 +1555,10 @@ class Flow:
             elif role in AUTHORS:
                 self.start_implementer(config, state, task, advice or kept)
             elif role == "reviewer":
-                self.start_reviewer(config, state, task, advice)
+                if unreviewed_reason(state, task):
+                    self.move(task, "review_needed", "restarted on the user's word, while the reviewer is off or skipped")
+                else:
+                    self.start_reviewer(config, state, task, advice)
             else:
                 self.devops_back(state, task["plan"], task, "DevOps restarted")
             return {"task": task["id"], "state": task["state"]}
@@ -1982,7 +2062,8 @@ class Flow:
                            "goal": (s.get("draft") or {}).get("goal"), **({"held": s["held"]} if s.get("held") else {})}
                           for s in (state.get("specs") or {}).values()],
                 "working": sorted(w["id"] for w in state["workers"].values() if w["state"] == "working"),
-                "models": {role: role_model(config, state, role) for role in ROLES}, "devops": state.get("devopsOn", True),
+                "models": {role: role_model(config, state, role) for role in ROLES},
+                "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
                 "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [], "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
                 "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent)),
@@ -2340,6 +2421,21 @@ class Flow:
         return {"head": head, "passed": all(r["passed"] for r in results), "results": results,
                 "noChecksReason": None if results else config.get("noChecksReason")}
 
+    def approve_unreviewed(self, state, task, pr_number, head, reason):
+        """Approve a PR head without a reviewer: t3/review is already on GitHub, no review is recorded, and the user
+        is told why in one line."""
+        task["approvedSha"] = head
+        label = f"{task['task']} ({task['plan']})"
+        if reason == "agents":
+            self.move(task, "approved", f"PR #{pr_number} at {head[:12]} changes only {AGENTS}")
+            state["tell"].append(f"PR #{pr_number} changes only {AGENTS}, so it goes on without a review.")
+        elif reason == "off":
+            self.move(task, "approved", f"PR #{pr_number} at {head[:12]} approved without review: reviewer is off")
+            state["tell"].append(f"{label}: PR #{pr_number} was not reviewed because the reviewer is off.")
+        else:
+            self.move(task, "approved", f"PR #{pr_number} at {head[:12]} approved without review: skipped for this task")
+            state["tell"].append(f"{label}: PR #{pr_number} was not reviewed, as you chose to skip the reviewer for this task.")
+
     def pr(self, project, worker, args):
         require(args.get("pr"), "--pr names your pull request's number")
         config, state = self.load(project)
@@ -2350,11 +2446,9 @@ class Flow:
         rev = task["rev"]
         decisions = task.get("kind") != "pipeline"  # A pipeline fix's later rounds come here too, and need none.
         pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions)
-        # AGENTS.md is not reviewed: a docs PR that changes only it is approved as a reviewer would approve it.
-        unreviewed = task.get("kind") == "docs" and pr["files"] == [AGENTS]
-        if unreviewed:
-            self.hub_for(config["github"]["repo"]).approve(
-                pr["head"], f"No review needed: the pull request changes only {AGENTS}")
+        reason = unreviewed_reason(state, task, files=pr["files"])
+        if reason:
+            self.hub_for(config["github"]["repo"]).approve(pr["head"], unreviewed_status(reason))
 
         def change(config, state):
             task = state["tasks"][worker["task"]]
@@ -2363,10 +2457,8 @@ class Flow:
                         worktree=tree, evidence=evidence, size=pr_size(pr, task.get("size")))
             state["workers"][worker["id"]].update(path=tree)
             self.reported(state, worker, task)
-            if unreviewed:  # Nobody reviewed it, so it adds no review: the record counts no review round for it.
-                task["approvedSha"] = pr["head"]
-                self.move(task, "approved", f"PR #{pr['number']} at {pr['head'][:12]} changes only {AGENTS}")
-                state["tell"].append(f"PR #{pr['number']} changes only {AGENTS}, so it goes on without a review.")
+            if reason:  # Nobody reviewed it, so it adds no review: the record counts no review round for it.
+                self.approve_unreviewed(state, task, pr["number"], pr["head"], reason)
                 return {"state": "approved", "pr": pr["number"], "head": pr["head"],
                         "next": "Your PR goes on to merge. End your turn."}
             self.move(task, "review_needed", f"PR #{pr['number']} at {pr['head'][:12]}")
@@ -2913,6 +3005,9 @@ class Flow:
         require(any(t["state"] == "pipeline_wait" and not t.get("waitingOn") and t["plan"] == worker["plan"]
                     for t in state["tasks"].values()), "No task of your plan waits for a pipeline fix")
         pr, tree, evidence = self.submitted(config, project, f"pipeline-{args['pr']}", args)
+        reason = unreviewed_reason(state, None, files=pr["files"], kind="pipeline")
+        if reason:
+            self.hub_for(config["github"]["repo"]).approve(pr["head"], unreviewed_status(reason))
 
         def change(config, state):
             require(not any(t.get("pr") == pr["number"] for t in state["tasks"].values()),
@@ -2931,6 +3026,10 @@ class Flow:
             for waiting in held:
                 waiting["waitingOn"] = task_id
             state["workers"][worker["id"]]["path"] = tree
+            if reason:
+                self.approve_unreviewed(state, task, pr["number"], pr["head"], reason)
+                return {"task": task_id, "state": "approved",
+                        "next": "Your PR goes on to merge. End your turn."}
             self.move(task, "review_needed", f"PR #{pr['number']} at {pr['head'][:12]}")
             return {"task": task_id, "state": "review_needed",
                     "next": "A reviewer reads it; then it merges like any other task. End your turn."}

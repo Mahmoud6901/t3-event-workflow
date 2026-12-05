@@ -2293,6 +2293,7 @@ class FlowTests(unittest.TestCase):
         tree = Path(self.tmp.name) / f"wt-{worker}"
         git(self.workspace, "worktree", "add", "-b", f"t3/{worker}", str(tree), "origin/main")
         for name, content in (files or {}).items():
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_text(content)
             git(tree, "add", name)
         if files:
@@ -3181,6 +3182,128 @@ class FlowTests(unittest.TestCase):
                     self.assertTrue(engine.unblocked(state, state["tasks"]["t2"]))
         finally:
             engine.close()
+
+    # Worker switches per project: lead and reviewer.
+
+    def test_with_the_lead_off_queue_takes_several_tasks_and_new_specs_are_refused(self):
+        self.bind()
+        self.assertTrue(self.status()["lead"])
+        self.assertNotIn("leadOn", self.stored(), "old bindings have no leadOn key and default to on")
+        self.assertFalse(self.orchestrator("lead", on=False)["ok"], "it needs your own words")
+        self.assertFalse(self.orchestrator("lead", on="no", authorization="Turn lead off.")["ok"])
+        off = self.orchestrator("lead", on=False, authorization="Turn the lead off.")
+        self.assertEqual((off["ok"], off["lead"]), (True, False))
+        self.assertFalse(self.status()["lead"])
+        refused = self.orchestrator("spec", plan="M31", request="Add billing.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("queue the tasks yourself", refused["error"])
+        queued = self.orchestrator("queue_set", plans=[{"plan": "M30", "owns": ["src/"], "tasks": [
+            {"task": "Task A", "brief": "Do A."}, {"task": "Task B", "brief": "Do B."}]}])
+        self.assertTrue(queued["ok"], queued)
+        edited = self.orchestrator("queue_edit", plan="M30", tasks=[
+            {"task": "Task C", "brief": "Do C."}, {"task": "Task D", "brief": "Do D."}])
+        self.assertTrue(edited["ok"], edited)
+        on = self.orchestrator("lead", on=True, authorization="Turn the lead back on.")
+        self.assertEqual((on["ok"], on["lead"]), (True, True))
+        self.assertFalse(self.orchestrator("queue_edit", plan="M30", tasks=[
+            {"task": "Task E", "brief": "Do E."}, {"task": "Task F", "brief": "Do F."}])["ok"], "one-task rule is back")
+
+    def test_an_open_spec_carries_on_after_the_lead_turns_off(self):
+        lead, ask = self.submitted_spec()
+        self.assertTrue(self.orchestrator("lead", on=False, authorization="Turn the lead off.")["ok"])
+        self.assertFalse(self.orchestrator("spec", plan="M32", request="Another plan.")["ok"])
+        approved = self.orchestrator("answer", ask=ask["id"], answer="approve")
+        self.assertEqual((approved["ok"], approved["state"]), (True, "approved"))
+        self.assertIn("M31", self.status()["plans"])
+        # Another open spec can still be dropped after the lead turns off.
+        self.assertTrue(self.orchestrator("lead", on=True, authorization="Lead on.")["ok"])
+        self.assertTrue(self.orchestrator("spec", plan="M32", request="Drop me.")["ok"])
+        self.assertTrue(self.orchestrator("lead", on=False, authorization="Lead off.")["ok"])
+        dropped = self.orchestrator("spec", plan="M32", drop=True)
+        self.assertEqual((dropped["ok"], dropped["state"]), (True, "dropped"))
+
+    def test_with_the_reviewer_off_prs_go_to_approved_without_review_and_confirmation_and_merge_stay(self):
+        self.bind(devops=False, guarded=["db/"])
+        self.assertTrue(self.status()["reviewer"])
+        self.assertNotIn("reviewerOn", self.stored(), "old bindings have no reviewerOn key and default to on")
+        self.assertFalse(self.orchestrator("reviewer", on=False)["ok"], "it needs your own words")
+        off = self.orchestrator("reviewer", on=False, authorization="Turn the reviewer off.")
+        self.assertEqual((off["ok"], off["reviewer"]), (True, False))
+        self.assertFalse(self.status()["reviewer"])
+        self.queue("Fix login", "Touch guarded", owns=("src/", "db/"))
+        first, second = self.start()
+        worker, token, tree = self.work(first, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{worker}", ["src/login.ts"])
+        sent = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"), sent)
+        head = git(tree, "rev-parse", "HEAD")
+        self.assertEqual(self.hub.posted, [(head, "t3/review", "success")])
+        self.green(head)
+        # Guarded PR also skips review, then still stops at the confirmation rule.
+        w2, tok2, tree2 = self.work(second, {"db/m.sql": "CREATE TABLE x(id INT);\n"})
+        self.hub.open(8, f"t3/{w2}", ["db/m.sql"])
+        sent2 = self.worker("pr", w2, tok2, "--pr", "8", path=tree2)
+        self.assertEqual((sent2["ok"], sent2["state"]), (True, "approved"))
+        self.assertEqual(self.start(), [], "no reviewer starts; PR 7 confirms and PR 8 asks about guarded")
+        self.assertTrue(any("Fix login (M30)" in line and "reviewer is off" in line for line in self.last_step["tell"]),
+                        self.last_step["tell"])
+        self.assertEqual(len(self.last_step["ask"]), 1)
+        self.assertIn("guarded files", self.last_step["ask"][0]["question"])
+        self.start()  # Harness merges PR 7.
+        self.assertEqual(self.hub.merged, [7])
+        stored = self.stored()["tasks"]["t1"]
+        self.assertEqual(stored.get("reviews") or [], [], "no review recorded")
+        rec = self.db.parent / "record.sqlite3"
+        self.assertEqual(record.counts(rec, "reviewer"), {})
+        impl_counts = record.counts(rec, "implementer")["claude-opus-5-5"]["small"]
+        self.assertEqual((impl_counts["merged"], impl_counts["rounds"], impl_counts["first_approved"]), (1, 0, 0))
+
+    def test_reviewer_off_covers_review_needed_on_next_a_pipeline_fix_and_lets_a_reading_reviewer_finish(self):
+        # 1. A reviewer already reading finishes and its verdict counts; the next round goes without review.
+        call, review, tree = self.to_review()
+        self.assertTrue(self.orchestrator("reviewer", on=False, authorization="Turn the reviewer off.")["ok"])
+        head = git(tree, "rev-parse", "HEAD")
+        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head)
+        self.assertEqual((verdict["ok"], verdict["state"]), (True, "implementing"))
+        (fix,) = self.start()
+        self.assertEqual(fix["tool"], "t3_thread_send")
+        (tree / "src" / "login.ts").write_text("export const name = 2;\n")
+        git(tree, "commit", "-am", "fix")
+        git(tree, "push")
+        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts"])
+        sent = self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"))
+        # 2. Pipeline-fix PR when reviewer is off goes straight to approved.
+        head2 = git(tree, "rev-parse", "HEAD")
+        self.hub.checks_on[head2] = {"acceptance": "failure"}
+        (devops,) = self.start()
+        dw, dtok = worker_command(devops)
+        self.assertEqual(self.worker("take", dw, dtok)["job"], "triage")
+        self.assertTrue(self.worker("failed", dw, dtok, "--cause", "pipeline", "--detail", "CI broken")["ok"])
+        dtree = self.work(devops, {".github/workflows/ci.yml": "name: ci\n"})[2]
+        self.hub.open(9, f"t3/{dw}", [".github/workflows/ci.yml"])
+        pipe = self.worker("pipeline", dw, dtok, "--pr", "9", path=dtree)
+        self.assertEqual((pipe["ok"], pipe["state"]), (True, "approved"), pipe)
+        self.assertEqual(self.hub.posted[-1], (git(dtree, "rev-parse", "HEAD"), "t3/review", "success"))
+
+    def test_a_task_already_in_review_needed_skips_review_at_the_next_next_when_reviewer_is_off(self):
+        self.bind(devops=False)
+        self.queue("Fix login")
+        (call,) = self.start()
+        worker, token, tree = self.work(call, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{worker}", ["src/login.ts"])
+        sent = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "review_needed"))
+        self.assertTrue(self.orchestrator("reviewer", on=False, authorization="Turn reviewer off.")["ok"])
+        head = git(tree, "rev-parse", "HEAD")
+        self.green(head)
+        self.assertEqual(self.start(), [], "no reviewer starts; task approves and confirms")
+        self.assertEqual(self.hub.posted, [(head, "t3/review", "success")])
+        self.assertTrue(any("Fix login (M30)" in line and "reviewer is off" in line for line in self.last_step["tell"]),
+                        self.last_step["tell"])
+        self.assertEqual(self.status()["tasks"][0]["state"], "confirmed")
+        self.start()
+        self.assertEqual(self.hub.merged, [7])
 
 
 class QuotaTests(unittest.TestCase):
