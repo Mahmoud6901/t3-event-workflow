@@ -2835,6 +2835,7 @@ class FlowTests(unittest.TestCase):
                          "only an implementer waits")
         self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
         (review,) = self.start()
+        self.assertNotIn("AGENTS.md needs no review", review["arguments"]["task"], "the PR does not change it")
         self.assertFalse(self.worker("unchanged", worker, token, "--why", "Nothing.")["ok"], "its PR is in review")
         self.approve(review, tree)
         self.start()
@@ -2854,6 +2855,64 @@ class FlowTests(unittest.TestCase):
         self.assertIn("Task: Update the docs of M30 (2).", again["arguments"]["task"])
         self.assertIn("#9 Add a footer", again["arguments"]["task"])
         self.assertNotIn("#7", again["arguments"]["task"], "only the work no docs task covered")
+
+    def test_a_docs_pr_that_changes_only_agents_md_goes_on_without_a_review(self):
+        (docs,) = self.to_docs()
+        worker, token, tree = self.work(docs, {"AGENTS.md": "# Agents\nRun npm test.\n"})
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
+        sent = self.worker("pr", worker, token, "--pr", "8", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"), sent)
+        self.assertNotIn("review", sent["next"])
+        head = git(tree, "rev-parse", "HEAD")
+        self.assertEqual(self.hub.posted[-1], (head, "t3/review", "success"))
+        self.assertEqual(self.start(), [], "no reviewer starts")
+        self.assertIn("PR #8 changes only AGENTS.md, so it goes on without a review.", self.last_step["tell"])
+        self.start()
+        self.assertEqual(self.hub.merged, [7, 8])
+        self.assertIn("Plan M30 done: 2 merged.", self.last_step["tell"])
+        task = next(t for t in self.stored()["tasks"].values() if t.get("kind") == "docs")
+        self.assertEqual((task["approvedSha"], task.get("reviews")), (head, None), "nobody reviewed it")
+        # Not a review, so neither a first-time approval nor a review round; the one reviewer counts only task 7.
+        path = self.db.parent / "record.sqlite3"
+        self.assertEqual(record.lines(path, "docs"),
+                         {"moonshotai/kimi-k3.1-pro": "small: 1 task, 0 approved first time, 0.0 review rounds on average"})
+        self.assertEqual(sum(n["tasks"] for sizes in record.counts(path, "reviewer").values() for n in sizes.values()), 1)
+
+    def test_a_docs_pr_that_changes_only_agents_md_again_after_a_round_is_approved_at_its_new_head(self):
+        (docs,) = self.to_docs()
+        worker, token, tree = self.work(docs, {"AGENTS.md": "# Agents\nRun npm test.\n"})
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
+        self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "approved")
+        (tree / "AGENTS.md").write_text("# Agents\nRun npm test, then npm run lint.\n")
+        git(tree, "commit", "-am", "round 2")
+        git(tree, "push")
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
+        self.start()
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["merged", "implementing"], "it moved after approval")
+        (fix,) = self.start()
+        self.assertEqual(fix["tool"], "t3_thread_send")
+        sent = self.worker("pr", worker, token, "--pr", "8", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"), sent)
+        head = git(tree, "rev-parse", "HEAD")
+        self.assertEqual(self.hub.posted[-1], (head, "t3/review", "success"))
+        self.assertEqual(self.start(), [])
+        self.start()
+        self.assertEqual(self.hub.merged, [7, 8])
+
+    def test_a_docs_pr_that_changes_agents_md_and_more_is_reviewed_without_agents_md(self):
+        (docs,) = self.to_docs()
+        worker, token, tree = self.work(docs, {"README.md": "# App\n", "AGENTS.md": "# Agents\nRun npm test.\n"})
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md", "README.md"])
+        sent = self.worker("pr", worker, token, "--pr", "8", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "review_needed"), sent)
+        (review,) = self.start()
+        self.assertIn("AGENTS.md needs no review: leave it out of your findings.", review["arguments"]["task"])
+
+    def test_an_implementers_pr_that_changes_only_agents_md_is_reviewed(self):
+        _, review, _ = self.to_review(files=("AGENTS.md",), owns=("AGENTS.md",))
+        self.assertIn("worker review", review["arguments"]["task"])
+        self.assertNotIn("AGENTS.md needs no review", review["arguments"]["task"])
+        self.assertEqual(self.hub.posted, [])
 
     def test_a_docs_task_that_comes_back_three_times_is_blocked_at_once(self):
         self.t3_caches(goose=GOOSE_LIST + PAID_LIST)
@@ -3030,10 +3089,10 @@ class FlowTests(unittest.TestCase):
         refused = self.worker("unchanged", worker, token, "--why", "Nothing to write.")
         self.assertFalse(refused["ok"], "the file is missing and the task owns it")
         self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
-        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
-        (review,) = self.start()
-        self.approve(review, tree)
-        self.assertEqual(self.start(), [], "confirmed, not merged yet")
+        sent = self.worker("pr", worker, token, "--pr", "8", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"), "AGENTS.md alone needs no review")
+        self.assertEqual(self.hub.posted, [(git(tree, "rev-parse", "HEAD"), "t3/review", "success")])
+        self.assertEqual(self.start(), [], "confirmed, not merged yet: no reviewer")
         (implementer,) = self.start()
         self.assertIn("Fix the login typo", implementer["arguments"]["task"], "the queued plan starts once it merged")
         self.assertEqual(self.hub.merged, [8])
@@ -3048,9 +3107,7 @@ class FlowTests(unittest.TestCase):
         worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\n"})
         self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
         self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
-        (review,) = self.start()
-        self.approve(review, tree)
-        (devops,) = self.start()
+        (devops,) = self.start()  # No reviewer: AGENTS.md alone needs no review.
         self.assertIn("worker take", devops["arguments"]["task"])
         self.assertIn("plan AGENTS.md", devops["arguments"]["task"])
 

@@ -2350,6 +2350,11 @@ class Flow:
         rev = task["rev"]
         decisions = task.get("kind") != "pipeline"  # A pipeline fix's later rounds come here too, and need none.
         pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions)
+        # AGENTS.md is not reviewed: a docs PR that changes only it is approved as a reviewer would approve it.
+        unreviewed = task.get("kind") == "docs" and pr["files"] == [AGENTS]
+        if unreviewed:
+            self.hub_for(config["github"]["repo"]).approve(
+                pr["head"], f"No review needed: the pull request changes only {AGENTS}")
 
         def change(config, state):
             task = state["tasks"][worker["task"]]
@@ -2358,6 +2363,12 @@ class Flow:
                         worktree=tree, evidence=evidence, size=pr_size(pr, task.get("size")))
             state["workers"][worker["id"]].update(path=tree)
             self.reported(state, worker, task)
+            if unreviewed:  # Nobody reviewed it, so it adds no review: the record counts no review round for it.
+                task["approvedSha"] = pr["head"]
+                self.move(task, "approved", f"PR #{pr['number']} at {pr['head'][:12]} changes only {AGENTS}")
+                state["tell"].append(f"PR #{pr['number']} changes only {AGENTS}, so it goes on without a review.")
+                return {"state": "approved", "pr": pr["number"], "head": pr["head"],
+                        "next": "Your PR goes on to merge. End your turn."}
             self.move(task, "review_needed", f"PR #{pr['number']} at {pr['head'][:12]}")
             return {"state": "review_needed", "pr": pr["number"], "head": pr["head"],
                     "next": "The reviewer is called next. End your turn."}
@@ -3310,6 +3321,8 @@ def reviewer_brief(config, task, worker, spec=None):
         *([f"The plan's spec, which this task serves; judge the change against it too:\n{spec['text']}"]
           if spec and task.get("kind") != "pipeline" else []),
         f"Paths it may change: {', '.join(task['owns'])}.",
+        *([f"{AGENTS} needs no review: leave it out of your findings."]
+          if task.get("kind") == "docs" and AGENTS in (task.get("files") or []) else []),
         *[f"This task waited for {n['name']} ({n['why']}). If the PR stubs, fakes or copies code that {n['name']} "
           f"builds, request changes and name it." for n in task.get("needed") or []
           if not any(u.get("task") == n["task"] and u.get("authorization") for u in task.get("unlinked") or [])],

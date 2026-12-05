@@ -17,8 +17,8 @@ worker id and a token: keep them out of commits, PRs and comments.
    exists.
 5. **Commit, push and open the PR** as your brief says, with a body that says what changed and why, and
    a `## Decisions` section: each call you made, what you chose and why, or "None".
-6. **Run `worker pr`** with the PR's number, and end your turn when it succeeds. A reviewer reads it,
-   and it merges like any task.
+6. **Run `worker pr`** with the PR's number, and end your turn when it succeeds. It is reviewed
+   unless it changes only `AGENTS.md`, and merges like any task.
 
 When no doc needs a change and `AGENTS.md` exists, open no PR: run `worker unchanged` with why, and end
 your turn.

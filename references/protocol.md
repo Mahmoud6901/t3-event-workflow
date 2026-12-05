@@ -78,7 +78,7 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 | `implementing` | Its implementer works, or fixes what a follow-up names | `worker pr`, `worker stuck`, `worker waits` |
 | `review_needed` | A PR commit waits for review | `next` starts a reviewer |
 | `reviewing` | A reviewer reads it | `worker review` |
-| `approved` | `t3/review` is on the reviewed commit | `next` applies the rule below |
+| `approved` | `t3/review` is on the approved commit | `next` applies the rule below |
 | `asking` | The PR changes files outside its paths or under a guarded path | Your `answer` |
 | `ci_failed` | CI failed on the approved commit | DevOps triages it |
 | `confirmed` | Ready to merge | `worker take` |
@@ -88,7 +88,7 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 | `merged`, `dropped`, `unchanged` | Finished | |
 
 **The confirmation rule**, which `next` applies to each approved task:
-- If the PR's head is not the reviewed commit, the task goes back to its implementer.
+- If the PR's head is not the approved commit, the task goes back to its implementer.
 - If the PR changes files outside the task's paths or under a guarded path, the task waits for your
   answer.
 - If a required check failed, the task goes to `ci_failed`.
@@ -119,7 +119,7 @@ exactly as given, `mode` included.
 
 | Worker | Command | What it does |
 |---|---|---|
-| Implementer | `worker pr --pr N` | Checks PR N, its Decisions section and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success the task goes to review. |
+| Implementer | `worker pr --pr N` | Checks PR N, its Decisions section and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success it goes to review, unless a docs PR changes only `AGENTS.md`. |
 | Implementer | `worker stuck --why "…"` | Blocks the task with a question for the user |
 | Implementer | `worker waits --on "<task>" --why "…"` | Waits for that task's code; the same implementer carries on once it merges |
 | Reviewer | `worker review --verdict approve\|changes --sha S` | `approve` posts `t3/review` on S, which must still be the PR's head. `changes` sends the task back to its implementer. |

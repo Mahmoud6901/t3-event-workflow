@@ -7,10 +7,10 @@ reads the project and writes a spec and a task split, and nothing starts until y
 task becomes a branch and a pull request. A reviewer approves the exact commit it read, the
 orchestrator confirms it, and DevOps merges it through GitHub, where CI and branch protection have the
 last word. When a plan's tasks are finished, the docs worker updates the README, the other docs and
-`AGENTS.md`, creating it when the project has none, in one more pull request. A project with no
-`AGENTS.md` gets it first: plans that have not started wait for it. You can turn the docs worker
-off. You can turn DevOps off at setup or later; then the workflow merges confirmed PRs itself, with
-no model. When GitHub cannot run CI, as when its billing
+`AGENTS.md`, creating it when the project has none, in one more pull request, reviewed unless it
+changes only `AGENTS.md`. A project with no `AGENTS.md` gets it first: plans that have not started
+wait for it. You can turn the docs worker off. You can turn DevOps off at setup or later; then the
+workflow merges confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing
 stops Actions, you can turn CI off: PRs then merge on their local checks and review, until you turn it
 back on.
 
