@@ -3305,6 +3305,182 @@ class FlowTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.hub.merged, [7])
 
+    # Skips: per-task reviewer and DevOps, per-plan docs.
+
+    def test_skipping_the_reviewer_for_one_task_skips_it_alone_and_can_be_taken_back(self):
+        self.bind(devops=False)
+        self.queue("Fix login", "Add footer")
+        first, second = self.start()
+        self.assertFalse(self.orchestrator("skip", task="Fix login", role="reviewer", on=True)["ok"], "needs authorization")
+        skipped = self.orchestrator("skip", task="Fix login", role="reviewer", on=True, authorization="Skip review for Fix login.")
+        self.assertEqual((skipped["ok"], skipped["skips"]), (True, ["reviewer"]))
+        self.assertEqual(self.status()["skips"], {"plans": {}, "tasks": {"t1": ["reviewer"]}})
+        # Take it back and set it again.
+        unskipped = self.orchestrator("skip", task="Fix login", role="reviewer", on=False, authorization="Review it after all.")
+        self.assertEqual((unskipped["ok"], unskipped["skips"]), (True, []))
+        self.assertEqual(self.status()["skips"], {"plans": {}, "tasks": {}})
+        self.assertTrue(self.orchestrator("skip", task="Fix login", role="reviewer", on=True, authorization="Skip review.")["ok"])
+        w1, tok1, tree1 = self.work(first, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        sent1 = self.worker("pr", w1, tok1, "--pr", "7", path=tree1)
+        self.assertEqual((sent1["ok"], sent1["state"]), (True, "approved"))
+        w2, tok2, tree2 = self.work(second, {"src/footer.ts": "export const f = 1;\n"})
+        self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
+        sent2 = self.worker("pr", w2, tok2, "--pr", "8", path=tree2)
+        self.assertEqual((sent2["ok"], sent2["state"]), (True, "review_needed"), "the other task is still reviewed")
+        (review,) = self.start()
+        self.assertIn("Add footer", review["arguments"]["task"])
+        self.assertTrue(any("Fix login (M30)" in line and "you chose to skip the reviewer for this task" in line
+                            for line in self.last_step["tell"]), self.last_step["tell"])
+
+    def test_skipping_the_reviewer_while_one_reads_counts_from_the_next_round(self):
+        call, review, tree = self.to_review(devops=False)
+        self.assertTrue(self.orchestrator("skip", task="Fix the login typo", role="reviewer", on=True,
+                                          authorization="Skip reviewer from next round.")["ok"])
+        head = git(tree, "rev-parse", "HEAD")
+        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head)
+        self.assertEqual((verdict["ok"], verdict["state"]), (True, "implementing"))
+        (fix,) = self.start()
+        self.assertEqual(fix["tool"], "t3_thread_send")
+        (tree / "src" / "login.ts").write_text("export const name = 2;\n")
+        git(tree, "commit", "-am", "fix")
+        git(tree, "push")
+        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts"])
+        sent = self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"))
+
+    def test_skipping_devops_for_one_task_lets_the_harness_merge_it_and_keeps_one_merge_at_a_time(self):
+        self.bind()  # DevOps is ON for the plan.
+        self.queue("Fix login", "Add footer")
+        first, second = self.start()
+        self.assertTrue(self.orchestrator("skip", task="Fix login", role="devops", on=True,
+                                          authorization="Merge Fix login without DevOps.")["ok"])
+        # Task 1 goes through review, CI fails -> goes to implementer (not DevOps!).
+        w1, tok1, tree1 = self.work(first, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+        (rev1,) = self.start()
+        head1 = git(tree1, "rev-parse", "HEAD")
+        self.hub.checks_on[head1] = {"acceptance": "failure"}
+        self.approve(rev1, tree1)
+        self.assertEqual(self.start(), [], "confirm sends CI failure back to implementer, not DevOps")
+        (ci_fix,) = self.start()
+        self.assertIn("CI failed on PR #7", ci_fix["arguments"]["message"])
+        self.assertIn("If CI itself is broken", ci_fix["arguments"]["message"])
+        # Fix CI, approve again -> harness waits for CI, watcher merge_wake covers it, and merges it.
+        (tree1 / "src" / "login.ts").write_text("export const name = 2;\n")
+        git(tree1, "commit", "-am", "fix ci")
+        git(tree1, "push")
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+        (rev2,) = self.start()
+        head2 = git(tree1, "rev-parse", "HEAD")
+        self.hub.checks_on[head2] = {"acceptance": "pending"}
+        self.approve(rev2, tree1)
+        self.assertEqual(self.start(), [], "confirmed, no DevOps called for skipped task")
+        # Watcher's merge_wake wakes for confirmed skipped task.
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            self.assertTrue(engine.merge_wake(PROJECT)["send"], "merge_wake covers confirmed task with DevOps skipped")
+        finally:
+            engine.close()
+        # Next puts task 1 into merging held by harness (waiting for CI).
+        self.assertEqual(self.start(), [])
+        self.assertEqual(self.status()["tasks"][0]["state"], "merging")
+        # Refused to unskip DevOps once harness holds it in merging.
+        self.assertFalse(self.orchestrator("skip", task="Fix login", role="devops", on=False,
+                                           authorization="Use DevOps after all.")["ok"])
+        # Meanwhile task 2 gets approved and confirmed, but DevOps does NOT start while harness is merging task 1.
+        w2, tok2, tree2 = self.work(second, {"src/footer.ts": "export const f = 1;\n"})
+        self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
+        self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
+        (rev3,) = self.start()
+        head3 = git(tree2, "rev-parse", "HEAD")
+        self.green(head3)
+        self.approve(rev3, tree2)
+        self.assertEqual(self.start(), [], "DevOps waits while harness holds task 1 in merging")
+        # Watcher does not wake while CI is pending on task 1, then wakes when CI turns green.
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            self.assertFalse(engine.merge_wake(PROJECT)["send"])
+            self.green(head2)
+            self.assertTrue(engine.merge_wake(PROJECT)["send"])
+        finally:
+            engine.close()
+        # Next merges task 1 via harness AND immediately starts DevOps for task 2!
+        (devops,) = self.start()
+        self.assertEqual(self.hub.merged, [7])
+        self.assertIn("worker take", devops["arguments"]["task"])
+        dw, dtok = worker_command(devops)
+        taken = self.worker("take", dw, dtok)
+        self.assertEqual((taken["ok"], taken["task"]), (True, "t2"))
+        # Refused to skip DevOps once DevOps holds task 2 in merging.
+        refused = self.orchestrator("skip", task="Add footer", role="devops", on=True, authorization="Skip DevOps.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("merging", refused["error"])
+
+    def test_devops_worker_take_never_gets_a_task_with_devops_skipped(self):
+        self.bind()
+        self.queue("Fix login", "Add footer")
+        first, second = self.start()
+        # Task 2 goes through DevOps so a DevOps worker exists for M30.
+        w2, tok2, tree2 = self.work(second, {"src/footer.ts": "export const f = 1;\n"})
+        self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
+        self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
+        (rev2,) = self.start()
+        head2 = git(tree2, "rev-parse", "HEAD")
+        self.green(head2)
+        self.approve(rev2, tree2)
+        (devops,) = self.start()
+        dw, dtok = worker_command(devops)
+        self.assertEqual(self.worker("take", dw, dtok)["task"], "t2")
+        self.assertTrue(self.worker("update", dw, dtok)["ok"])
+        self.assertTrue(self.worker("merge", dw, dtok)["ok"])
+        self.end(devops)
+        # Task 1 skips DevOps and becomes confirmed; worker take must NOT return it.
+        self.assertTrue(self.orchestrator("skip", task="Fix login", role="devops", on=True,
+                                          authorization="Skip DevOps for Fix login.")["ok"])
+        w1, tok1, tree1 = self.work(first, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
+        (rev1,) = self.start()
+        head1 = git(tree1, "rev-parse", "HEAD")
+        self.hub.checks_on[head1] = {"acceptance": "pending"}
+        self.approve(rev1, tree1)
+        self.assertEqual(self.start(), [], "t1 is confirmed; DevOps is not woken for it")
+        self.assertIsNone(self.worker("take", dw, dtok)["job"], "DevOps worker take never receives a DevOps-skipped task")
+
+    def test_skipping_docs_for_a_plan_prevents_its_docs_task_and_refuses_once_started(self):
+        self.bind(devops=False, docs=True)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="CI off.")["ok"])
+        self.queue("Fix login")
+        (call,) = self.start()
+        skipped = self.orchestrator("skip", plan="M30", role="docs", on=True, authorization="Skip docs for M30.")
+        self.assertEqual((skipped["ok"], skipped["skipDocs"]), (True, True))
+        self.assertEqual(self.status()["skips"], {"plans": {"M30": ["docs"]}, "tasks": {}})
+        # Take it back, then skip again.
+        self.assertTrue(self.orchestrator("skip", plan="M30", role="docs", on=False, authorization="Keep docs.")["ok"])
+        self.assertEqual(self.status()["skips"], {"plans": {}, "tasks": {}})
+        self.assertTrue(self.orchestrator("skip", plan="M30", role="docs", on=True, authorization="Skip docs.")["ok"])
+        w, tok, tree = self.work(call, {"src/login.ts": "export const name = 1;\n"})
+        self.hub.open(7, f"t3/{w}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        self.start()
+        self.start()
+        self.assertEqual(self.hub.merged, [7])
+        self.assertEqual(self.status()["plans"]["M30"], "done")
+        self.assertEqual(len(self.status()["tasks"]), 1, "no docs task was queued")
+        # Refused once plan is done.
+        self.assertFalse(self.orchestrator("skip", plan="M30", role="docs", on=False, authorization="Undo.")["ok"])
+
+    def test_skipping_docs_for_a_plan_is_refused_once_its_docs_task_has_started(self):
+        (docs,) = self.to_docs()
+        refused = self.orchestrator("skip", plan="M30", role="docs", on=True, authorization="Skip docs.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("started", refused["error"])
+
 
 class QuotaTests(unittest.TestCase):
     """How the end of a failed run, as T3's wake notice gives it, tells a quota from any other failure, and its reset."""

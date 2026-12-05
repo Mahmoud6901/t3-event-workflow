@@ -578,11 +578,37 @@ def devops_on(state, name):
     return plan.get("devops", True) if plan["started"] else state.get("devopsOn", True)
 
 
+def task_devops(state, task):
+    """Whether DevOps handles this task: DevOps is on for its plan and the user did not skip DevOps for it."""
+    return devops_on(state, task["plan"]) and "devops" not in (task.get("skips") or [])
+
+
 def docs_on(state, name):
     """Whether a plan gets a docs task when its tasks finish. A plan keeps the mode it started with, and one an earlier
-    version started gets none; one not started yet follows the binding's current mode."""
+    version started gets none; one not started yet follows the binding's current mode. A plan skipped by the user gets none."""
     plan = state["plans"][name]
+    if plan.get("skipDocs"):
+        return False
     return plan.get("docs", False) if plan["started"] else state.get("docsOn", True)
+
+
+def can_change_plan_docs(state, name):
+    """Whether a plan's docs skip can still be changed: only while the plan is not done and its docs task has not started."""
+    plan = state["plans"].get(name)
+    if not plan or plan["status"] == "done":
+        return False
+    return not any(t["plan"] == name and t.get("kind") == "docs"
+                   and (t["state"] != "waiting" or t.get("implementer"))
+                   for t in state["tasks"].values())
+
+
+def can_change_task_skip(state, task, role):
+    """Whether a task's skip for role can still be changed."""
+    if task["state"] in FINISHED:
+        return False
+    if role == "devops":
+        return task["state"] != "merging"
+    return role == "reviewer"
 
 
 def docs_owns(state):
@@ -871,7 +897,7 @@ class Flow:
         handler = {"control": self.control, "queue_set": self.queue_set, "next": self.next, "done": self.done,
                    "status": self.status, "answer": self.answer, "ended": self.ended, "restart": self.restart,
                    "queue_edit": self.queue_edit, "setup_github": self.setup_github, "pick": self.pick,
-                   "lead": self.lead, "reviewer": self.reviewer,
+                   "lead": self.lead, "reviewer": self.reviewer, "skip": self.skip,
                    "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs}.get(op)
         require(handler, f"Unknown operation {op}")
         return handler(project, req)
@@ -989,6 +1015,57 @@ class Flow:
             return {"reviewer": on}
         return self.transact(project, change, "reviewer")
 
+    def apply_skip(self, state, role, on, req):
+        """Apply a validated skip change to state (for a task's reviewer/devops, or a plan's docs)."""
+        if role == "docs":
+            name = text(req.get("plan"), "plan")
+            require(name in state["plans"], f"No plan {name} is queued")
+            plan = state["plans"][name]
+            require(plan["status"] != "done", f"Plan {name} is already done")
+            require(can_change_plan_docs(state, name), f"Plan {name}'s docs task has already started")
+            if on:
+                plan["skipDocs"] = True
+                waiting_docs = [t["id"] for t in state["tasks"].values()
+                                if t["plan"] == name and t.get("kind") == "docs"
+                                and t["state"] == "waiting" and not t.get("implementer")]
+                for tid in waiting_docs:
+                    del state["tasks"][tid]
+                    if state.get("guide") == tid:
+                        state["guide"] = None
+                if waiting_docs:
+                    self.finish_plan(state, name)
+            else:
+                plan.pop("skipDocs", None)
+            return {"plan": name, "role": "docs", "on": on, "skipDocs": bool(plan.get("skipDocs"))}
+        task = state["tasks"][self.task_id(state, text(req.get("task"), "task"))]
+        require(task["state"] not in FINISHED, f"{task['id']} is already {task['state']}")
+        if role == "devops":
+            require(task["state"] != "merging", f"{task['id']} is already merging; DevOps skip cannot change now")
+        skips = list(task.get("skips") or [])
+        if on and role not in skips:
+            skips.append(role)
+        elif not on:
+            skips = [r for r in skips if r != role]
+        if skips:
+            task["skips"] = skips
+        else:
+            task.pop("skips", None)
+        if role == "devops" and on and task["state"] == "ci_failed":
+            failed = task.pop("ciFailed", None) or []
+            task["fix"] = {"kind": "ci", "detail": f"CI failed on PR #{task['pr']}: {', '.join(failed)}."}
+            self.move(task, "implementing", "DevOps skipped for this task: CI failure goes to the implementer")
+        return {"task": task["id"], "name": task["task"], "plan": task["plan"], "role": role, "on": on,
+                "skips": list(task.get("skips") or [])}
+
+    def skip(self, project, req):
+        """Skip or unskip reviewer or devops for one task, or docs for one plan, before that step starts."""
+        role = req.get("role")
+        require(role in {"reviewer", "devops", "docs"}, "role is reviewer, devops or docs")
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_skip(state, role, on, req), "skip")
+
     def devops(self, project, req):
         """The user turns DevOps on or off for plans that start from now on; running plans keep the mode they started with."""
         on = req.get("on")
@@ -1018,7 +1095,7 @@ class Flow:
                 state["docsPaths"] = paths
             now_on = state.get("docsOn", True)
             keep = sorted(name for name, plan in state["plans"].items()
-                          if plan["started"] and plan["status"] != "done" and plan.get("docs", False) != now_on)
+                          if plan["started"] and plan["status"] != "done" and docs_on(state, name) != now_on)
             return {"docs": now_on, "paths": docs_owns(state), "keep": keep}
         return self.transact(project, change, "docs")
 
@@ -1345,7 +1422,8 @@ class Flow:
             reviews = [t_id for t_id in review_tasks if t_id not in auto_approve]
             merges = any(role == "devops" for role, _ in back) or any(
                 devops_on(state, name) and state["devops"].get(name, {}).get("state", "none") == "none"
-                and any(t["plan"] == name and (t["state"] in {"approved", "confirmed", "ci_failed"} or t["id"] in auto_approved)
+                and any(t["plan"] == name and task_devops(state, t)
+                        and (t["state"] in {"approved", "confirmed", "ci_failed"} or t["id"] in auto_approved)
                         for t in state["tasks"].values()) for name in state["plans"])
             if ready or reviews or merges or leads:
                 lists, spent = t3_lists()[0], limits_now(state)
@@ -2056,7 +2134,7 @@ class Flow:
         return {"control": state["control"], "repo": config["github"]["repo"],
                 "plans": {name: p["status"] for name, p in state["plans"].items()},
                 "dependsOn": {name: p["dependsOn"] for name, p in state["plans"].items() if p["dependsOn"]},
-                "tasks": [{k: t.get(k) for k in ("id", "plan", "task", "state", "after", "unlinked", "needed", "pr", "head", "held")}
+                "tasks": [{k: t.get(k) for k in ("id", "plan", "task", "state", "after", "unlinked", "needed", "pr", "head", "held", "skips")}
                           for t in state["tasks"].values()],
                 "specs": [{"plan": s["plan"], "state": s["state"], "lead": s.get("lead"),
                            "goal": (s.get("draft") or {}).get("goal"), **({"held": s["held"]} if s.get("held") else {})}
@@ -2065,7 +2143,10 @@ class Flow:
                 "models": {role: role_model(config, state, role) for role in ROLES},
                 "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
-                "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [], "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
+                "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [],
+                "skips": {"plans": {name: ["docs"] for name, p in state["plans"].items() if p.get("skipDocs")},
+                          "tasks": {t["id"]: list(t["skips"]) for t in state["tasks"].values() if t.get("skips")}},
+                "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
                 "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent)),
                 **({"worktrees": {"removed": swept.get("removed", 0), "kept": len(swept.get("kept") or [])}}
                    if swept.get("removed") or swept.get("kept") else {})}
@@ -2272,7 +2353,7 @@ class Flow:
                 [*(["files outside the task's paths"] if outside else []), *(["guarded files"] if guarded else [])]))
             return
         failed = [name for name, result in checks.items() if result == "failure"]
-        if failed and not devops_on(state, task["plan"]):  # Without DevOps every CI failure is the implementer's.
+        if failed and not task_devops(state, task):  # Without DevOps every CI failure is the implementer's.
             task["fix"] = {"kind": "ci", "detail": f"CI failed on PR #{task['pr']}: {', '.join(failed)}."}
             self.move(task, "implementing", f"CI failed: {', '.join(failed)}")
             return
@@ -2308,7 +2389,7 @@ class Flow:
                  "resume": (f"Run git fetch origin && git merge origin/{config['branch']} in this checkout, then finish the "
                             "task." + (f" If this checkout lost your work, first run git fetch origin && git reset --hard "
                                        f"origin/{kept}." if kept else ""))}.get(fix["kind"], "")
-        if fix["kind"] == "ci" and not devops_on(state, task["plan"]):
+        if fix["kind"] == "ci" and not task_devops(state, task):
             guide += (" If CI itself is broken, not this task's code, run "
                       + command("worker", "stuck", me, "--why", '"<what is broken>"') + " so the user decides, and end your turn.")
         number = str(task["pr"]) if task.get("pr") else "<number>"
@@ -2323,7 +2404,8 @@ class Flow:
             return
         for name, plan in state["plans"].items():
             if not devops_on(state, name) or not any(
-                    t["plan"] == name and t["state"] in {"confirmed", "ci_failed"} for t in state["tasks"].values()):
+                    t["plan"] == name and task_devops(state, t) and t["state"] in {"confirmed", "ci_failed"}
+                    for t in state["tasks"].values()):
                 continue
             entry = state["devops"].setdefault(name, {"worker": None, "state": "none"})
             if entry["state"] == "none" and not held(entry, name):
@@ -2692,7 +2774,7 @@ class Flow:
             merging = [t for t in state["tasks"].values() if t["state"] == "merging"]
             mine = [t for t in merging if t.get("devops") == me["id"]]
             ready = sorted((t for t in state["tasks"].values()
-                            if t["plan"] == me["plan"] and t["state"] in {"confirmed", "ci_failed"}),
+                            if t["plan"] == me["plan"] and t["state"] in {"confirmed", "ci_failed"} and task_devops(state, t)),
                            key=lambda t: int(t["id"][1:]))
             if mine:
                 task = mine[0]
@@ -2798,7 +2880,7 @@ class Flow:
         merging = [t for t in state["tasks"].values() if t["state"] == "merging"]
         if merging:
             return next((t for t in merging if t.get("merger") == "harness"), None)
-        ready = [t for t in state["tasks"].values() if t["state"] == "confirmed" and not devops_on(state, t["plan"])]
+        ready = [t for t in state["tasks"].values() if t["state"] == "confirmed" and not task_devops(state, t)]
         return min(ready, key=lambda t: int(t["id"][1:]), default=None)
 
     def harness_merges(self, project):
