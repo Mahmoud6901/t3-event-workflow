@@ -71,8 +71,8 @@ asks the user when CI itself is broken. DevOps also fixes the pipeline; the harn
 
 Then ask whether a docs worker updates the docs when a plan's tasks finish (the default), and which
 paths it may change: by default `README.md`, `CHANGELOG.md` and `docs/`. It always keeps `AGENTS.md` too,
-creating it when missing. It changes no code, and edits a changelog only if one exists. For other paths,
-add `"docs":["README.md","site/"]` to `init`; for none, `"docs":false`.
+writing it first, before any plan, when missing. It changes no code, and edits a changelog only if one
+exists. For other paths, add `"docs":["README.md","site/"]` to `init`; for none, `"docs":false`.
 
 Then ask which paths, if any, are guarded: paths no PR changes without the user's word, such as
 database migrations or deploy configuration. Write them the way a plan's `owns` does, for example

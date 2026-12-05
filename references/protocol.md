@@ -63,7 +63,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   they are. Off, `next` merges each confirmed PR itself, one at a time, with DevOps's update and merge
   checks; the watcher wakes you when CI finishes. Every CI failure goes to the implementer.
 - **docs** sets the docs worker `on` and its `paths` for plans that start later. A finished plan with
-  merged work gets a docs task, and is done after it.
+  merged work gets a docs task, and is done after it. A missing `AGENTS.md` is written first.
 - **ci** off, as when GitHub billing stops Actions: PRs merge on local checks and review, the branch
   requires only `t3/review`, and `freed` tasks go on. On puts back what it removed.
 - **guarded** replaces the guarded paths, written as in `owns`; `[]` for none.

@@ -558,6 +558,13 @@ def docs_owns(state):
     return paths if owned(AGENTS, paths) else [*paths, AGENTS]
 
 
+def guiding(state):
+    """Whether the task that writes the project's first AGENTS.md holds plans not started yet: only while it can still
+    finish without the user, so not once it is finished, blocked, asking, or waiting for a model with capacity."""
+    task = state["tasks"].get(state.get("guide"))
+    return bool(task) and task["state"] not in (*FINISHED, "blocked", "asking") and not task.get("held")
+
+
 def maker(task):
     """The role of the worker that writes a task's PR: a docs task's docs worker, else an implementer. Both hold the
     task under its "implementer" key."""
@@ -1105,7 +1112,9 @@ class Flow:
         self.one_task(req)
 
         def change(config, state):
-            require(not any(t["state"] in OPEN for t in state["tasks"].values()), "A queue is running; add to it with queue_edit")
+            # The task that writes the first AGENTS.md is the workflow's own, not a queue the user set.
+            require(not any(t["state"] in OPEN and t["id"] != state.get("guide") for t in state["tasks"].values()),
+                    "A queue is running; add to it with queue_edit")
             for plan in plans:
                 self.add_plan(state, plan)
             return {"plans": [p["plan"] for p in plans]}
@@ -1227,6 +1236,7 @@ class Flow:
 
     def next(self, project, req):
         self.harness_merges(project)
+        self.guide(project)
         config, state = self.load(project)
         ready = {t["id"] for t in state["tasks"].values()
                  if t["state"] == "waiting" and self.unblocked(state, t) and not self.parked(state, t)}
@@ -1981,6 +1991,8 @@ class Flow:
 
     def unblocked(self, state, task):
         plan = state["plans"][task["plan"]]
+        if not plan["started"] and task["id"] != state.get("guide") and guiding(state):
+            return False
         return (all(state["plans"][p]["status"] == "done" for p in plan["dependsOn"])
                 and all(state["tasks"][a]["state"] in FINISHED for a in task["after"]))
 
@@ -2971,6 +2983,41 @@ class Flow:
             "owns": docs_owns(state), "after": [], "kind": "docs",
             "covers": [t["id"] for t in fresh], "state": "waiting", "rev": 0, "history": []}
         return True
+
+    def guide(self, project):
+        """Once per binding, while it is active with the docs worker on: when the branch has no AGENTS.md, a plan whose
+        one docs task writes it, which plans not started yet wait for. state["guide"] keeps that task's id, or
+        None when the file was there; nothing is kept while git cannot tell, so the next wake asks again. In its own
+        transaction before next reads the tasks, so the task starts on this wake like any other."""
+        config, state = self.load(project)
+        if state["control"] != "active" or not state.get("docsOn", True) or "guide" in state:
+            return
+        found = self.has_agents(config)
+        if found is None:
+            return
+
+        def change(config, state):
+            if state["control"] != "active" or not state.get("docsOn", True) or "guide" in state:
+                return {}
+            state["guide"] = None
+            if found:
+                return {}
+            name, count = AGENTS, 1
+            while name in state["plans"]:
+                count += 1
+                name = f"{AGENTS} ({count})"
+            state["plans"][name] = {"plan": name, "owns": [AGENTS], "dependsOn": [], "status": "open", "started": False}
+            task_id = next_id(state, "t")
+            state["tasks"][task_id] = {
+                "id": task_id, "plan": name, "task": f"Write {AGENTS}",
+                "brief": f"The project has no {AGENTS} and no pull request merged yet: write it as docs.md says, from the "
+                         "project itself (its README, package files and CI workflow).",
+                "owns": [AGENTS], "after": [], "kind": "docs", "covers": [], "state": "waiting", "rev": 0, "history": []}
+            state["guide"] = task_id
+            state["tell"].append(f"The project has no {AGENTS}: the docs worker writes it first, and plans that have not "
+                                 "started wait for it.")
+            return {"guide": task_id}
+        self.transact(project, change, "guide")
 
     def stop_summary(self, state):
         """Once per stop of an active binding: when nothing can move without the user (no worker working or about to

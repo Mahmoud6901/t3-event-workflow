@@ -33,7 +33,8 @@ show at a glance. Create it when it is missing, and keep it true after what merg
   README for the rest
 - where secrets live, never their values
 
-Keep it under 40 lines. Where the repo has a CLAUDE.md, link to it and repeat nothing from it.
+Keep it under 40 lines. Where the repo has a CLAUDE.md, link to it and repeat nothing from it. A first
+task with no merged PRs asks only for this file, read from the project.
 
 ## Fix rounds
 

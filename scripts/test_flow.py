@@ -187,6 +187,7 @@ class FlowTests(unittest.TestCase):
         git(self.workspace, "config", "user.name", "Test")
         (self.workspace / "src").mkdir()
         (self.workspace / "src" / "login.ts").write_text("export const a = 1;\n")
+        (self.workspace / "AGENTS.md").write_text("# Agents\n")  # So no binding gets a task that writes it first.
         git(self.workspace, "add", ".")
         git(self.workspace, "commit", "-m", "start")
         git(self.workspace, "push", "origin", "main")
@@ -2736,14 +2737,23 @@ class FlowTests(unittest.TestCase):
         self.start()
         return self.start()
 
-    def agents_md(self):
-        """AGENTS.md lands at the root of GitHub's main, as a merged docs PR would put it there."""
+    def agents_md(self, present=True):
+        """AGENTS.md lands at the root of GitHub's main, as a merged docs PR would put it there, or leaves it."""
         clone = self.hub.helper()
         git(clone, "checkout", "-B", "main", "origin/main")
-        (clone / "AGENTS.md").write_text("# Agents\n")
-        git(clone, "add", "AGENTS.md")
-        git(clone, "commit", "-m", "Add AGENTS.md")
+        if present:
+            (clone / "AGENTS.md").write_text("# Agents\nRun the tests.\n")
+            git(clone, "add", "AGENTS.md")
+        else:
+            git(clone, "rm", "AGENTS.md")
+        git(clone, "commit", "-m", "Add AGENTS.md" if present else "Remove AGENTS.md")
         git(clone, "push", "origin", "main")
+
+    def stored(self):
+        """The binding's state as saved."""
+        found = {}
+        self.edited_state(found.update)
+        return found
 
     def edited_state(self, change):
         """The binding's state, changed as an earlier version would have left it."""
@@ -2773,7 +2783,6 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn("worker waits", brief)
         worker, token = worker_command(docs)
         self.assertFalse(self.worker("unchanged", worker, token)["ok"], "it says why")
-        self.agents_md()
         ended = self.worker("unchanged", worker, token, "--why", "The README does not describe the login form.")
         self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"))
         self.end(docs)
@@ -2966,6 +2975,7 @@ class FlowTests(unittest.TestCase):
 
     def test_worker_unchanged_is_refused_while_the_branch_has_no_agents_md(self):
         (docs,) = self.to_docs()
+        self.agents_md(False)
         worker, token = worker_command(docs)
         refused = self.worker("unchanged", worker, token, "--why", "The README already matches.")
         self.assertFalse(refused["ok"])
@@ -2976,6 +2986,7 @@ class FlowTests(unittest.TestCase):
 
     def test_a_docs_task_an_earlier_version_queued_ends_unchanged_without_agents_md(self):
         (docs,) = self.to_docs()
+        self.agents_md(False)
         self.edited_state(lambda state: [t.update(owns=["README.md", "CHANGELOG.md", "docs/"])
                                          for t in state["tasks"].values() if t.get("kind") == "docs"])
         worker, token = worker_command(docs)
@@ -2984,6 +2995,7 @@ class FlowTests(unittest.TestCase):
 
     def test_worker_unchanged_goes_on_when_git_cannot_tell_whether_agents_md_is_there(self):
         (docs,) = self.to_docs()
+        self.agents_md(False)
         worker, token = worker_command(docs)
         real = flow.git
 
@@ -2994,6 +3006,124 @@ class FlowTests(unittest.TestCase):
         with patch.object(flow, "git", broken):
             ended = self.worker("unchanged", worker, token, "--why", "The README already matches.")
         self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"))
+
+    # The first AGENTS.md: a project without one gets a docs task that writes it before any plan starts.
+
+    GUIDE_TELL = "The project has no AGENTS.md: the docs worker writes it first, and plans that have not started wait for it."
+
+    def test_a_project_with_no_agents_md_gets_it_written_first_while_queued_plans_wait(self):
+        self.agents_md(False)
+        self.bind(devops=False, docs=True)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        (guide,) = self.start()
+        self.assertIn(self.GUIDE_TELL, self.last_step["tell"])
+        self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]], [("Write AGENTS.md", "implementing")])
+        self.assertIn("AGENTS.md", self.stored()["plans"])
+        brief = guide["arguments"]["task"]
+        for words in ("docs.md", "Task: Write AGENTS.md.", "no pull request merged yet", "Paths you may change: AGENTS.md."):
+            self.assertIn(words, brief)
+        self.queue("Fix the login typo")  # The user's first queue goes in while the guide task is open.
+        self.assertEqual(self.start(), [], "the queued plan waits for AGENTS.md")
+        self.assertEqual(self.start(), [], "and it is added once only")
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing", "waiting"])
+        worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\nRun the tests.\n"})
+        refused = self.worker("unchanged", worker, token, "--why", "Nothing to write.")
+        self.assertFalse(refused["ok"], "the file is missing and the task owns it")
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        self.assertEqual(self.start(), [], "confirmed, not merged yet")
+        (implementer,) = self.start()
+        self.assertIn("Fix the login typo", implementer["arguments"]["task"], "the queued plan starts once it merged")
+        self.assertEqual(self.hub.merged, [8])
+        self.assertIn("Plan AGENTS.md done: 1 merged.", self.last_step["tell"])
+        self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]],
+                         [("Write AGENTS.md", "merged"), ("Fix the login typo", "implementing")], "no second docs task")
+
+    def test_the_task_that_writes_agents_md_merges_through_devops_like_any_other(self):
+        self.agents_md(False)
+        self.bind(docs=True)
+        (guide,) = self.start()
+        worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\n"})
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        (devops,) = self.start()
+        self.assertIn("worker take", devops["arguments"]["task"])
+        self.assertIn("plan AGENTS.md", devops["arguments"]["task"])
+
+    def test_no_task_writes_agents_md_when_the_branch_has_it(self):
+        self.bind(docs=True)
+        self.assertEqual(self.start(), [])
+        self.assertEqual((self.status()["tasks"], self.stored()["guide"]), ([], None), "the file is there")
+        self.agents_md(False)
+        self.assertEqual(self.start(), [], "checked once per binding")
+        self.assertEqual(self.status()["tasks"], [])
+
+    def test_with_docs_off_or_paused_nothing_is_checked_until_docs_are_on_and_it_is_active(self):
+        self.agents_md(False)
+        self.bind()
+        self.assertEqual(self.start(), [])
+        self.assertNotIn("guide", self.stored(), "docs are off")
+        self.assertTrue(self.orchestrator("control", action="pause")["ok"])
+        self.assertTrue(self.orchestrator("docs", on=True, authorization="Turn the docs worker on.")["ok"])
+        self.assertEqual(self.start(), [])
+        self.assertNotIn("guide", self.stored(), "paused")
+        self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
+        self.start()
+        self.assertIn(self.GUIDE_TELL, self.last_step["tell"])
+        self.assertEqual([t["task"] for t in self.status()["tasks"]], ["Write AGENTS.md"])
+
+    def test_when_git_cannot_tell_nothing_is_added_and_the_next_wake_asks_again(self):
+        self.agents_md(False)
+        self.bind(docs=True)
+        real = flow.git
+
+        def broken(cwd, *args, check=True):
+            if args[0] == "ls-tree":
+                return 128, "", "fatal: not a valid object name"
+            return real(cwd, *args, check=check)
+        with patch.object(flow, "git", broken):
+            self.assertEqual(self.start(), [])
+        self.assertNotIn("guide", self.stored())
+        self.assertEqual(len(self.start()), 1)
+        self.assertEqual([t["task"] for t in self.status()["tasks"]], ["Write AGENTS.md"])
+
+    def test_queued_plans_go_on_once_the_task_that_writes_agents_md_is_blocked(self):
+        self.agents_md(False)
+        self.bind(docs=True)
+        (guide,) = self.start()
+        self.queue("Fix the login typo")
+        self.assertEqual(self.start(), [])
+        self.assertTrue(self.worker("stuck", *worker_command(guide), "--why", "Which commands are real?")["ok"])
+        (implementer,) = self.start()
+        self.assertIn("Fix the login typo", implementer["arguments"]["task"])
+
+    def test_only_plans_not_started_wait_and_only_while_the_task_can_finish_without_the_user(self):
+        self.bind()
+        state = flow.new_state()
+        state["plans"] = {"AGENTS.md": {"plan": "AGENTS.md", "owns": ["AGENTS.md"], "dependsOn": [], "status": "open",
+                                        "started": True},
+                          "M30": {"plan": "M30", "owns": ["src/"], "dependsOn": [], "status": "open", "started": False},
+                          "M31": {"plan": "M31", "owns": ["lib/"], "dependsOn": [], "status": "open", "started": True}}
+        guide = {"id": "t1", "plan": "AGENTS.md", "state": "implementing", "after": []}
+        state["tasks"] = {"t1": guide, "t2": {"id": "t2", "plan": "M30", "state": "waiting", "after": []},
+                          "t3": {"id": "t3", "plan": "M31", "state": "waiting", "after": []}}
+        state["guide"] = "t1"
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            self.assertEqual([engine.unblocked(state, state["tasks"][t]) for t in ("t1", "t2", "t3")], [True, False, True])
+            for change in ({"state": "blocked"}, {"state": "asking"}, {"state": "merged"}, {"state": "dropped"},
+                           {"state": "waiting", "held": "2026-12-05T20:00:00+00:00"}):
+                with self.subTest(change):
+                    guide.update(state="implementing")
+                    guide.pop("held", None)
+                    guide.update(change)
+                    self.assertTrue(engine.unblocked(state, state["tasks"]["t2"]))
+        finally:
+            engine.close()
 
 
 class QuotaTests(unittest.TestCase):
