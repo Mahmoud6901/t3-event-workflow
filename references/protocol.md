@@ -17,12 +17,16 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | answer | `{"op":"answer","ask":"a7","answer":"merge"}` | `task` or `spec`, `state` |
 | restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` | `task` or `spec`, `state` |
 | control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` |
-| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), guarded paths, working workers, open asks, problems |
+| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
-| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` | `model`, `effort`, each with its source |
+| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn` |
+| lead | `{"op":"lead","on":false,"authorization":"<the user's words>"}` | `lead` |
+| reviewer | `{"op":"reviewer","on":false,"authorization":"<the user's words>"}` | `reviewer` |
 | devops | `{"op":"devops","on":false,"authorization":"<the user's words>"}` | `devops`, `keep` |
 | docs | `{"op":"docs","on":false,"authorization":"<the user's words>"}` | `docs`, `paths`, `keep` |
+| skip | `{"op":"skip","task":"Fix the login typo","role":"reviewer","on":true,"authorization":"<the user's words>"}` (or `plan` for `docs`) | `skips` or `skipDocs` |
+| quiet | `{"op":"quiet","minutes":45,"authorization":"<the user's words>"}` | `quietMinutes` |
 | ci | `{"op":"ci","on":false,"authorization":"<the user's words>"}` | `ci`, `changed`, `freed` |
 | guarded | `{"op":"guarded","paths":["db/migrations/"],"authorization":"<the user's words>"}` | `guarded` |
 
@@ -32,8 +36,8 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
     A call stays in `calls` until `done` records it.
   - `tell`: lines for the user.
   - `ask`: questions for the user, each with an `id`, a `question` and, if it has them, `options`.
-- **queue_set** and **queue_edit** refuse a call that adds more than one task, across its plans, unless
-  it carries the user's own words to skip the spec as `noSpec`.
+- **queue_set** and **queue_edit** refuse a call that adds more than one task, across its plans, while
+  the lead is on, unless it carries the user's own words to skip the spec as `noSpec`.
 - **queue_set** starts a queue when none is running. Rules for its tasks:
   - `owns` lists the paths a plan's tasks may change; a task can narrow it with its own `owns`.
   - A task waits for its `after` tasks to merge and its plan's `dependsOn` plans to finish. The rest
@@ -57,13 +61,22 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 - **setup_github** applies the repo settings and protection in [setup](setup.md#4-protect-the-branch),
   and needs the user's own words.
 - **pick** sets a role's model (from `models`), its effort, or both; the other stays. An effort is one of
-  the model's `efforts`, or low to max alone. `"default"` puts one back.
-  Running workers keep theirs.
+  the model's `efforts`, or low to max alone. `"default"` puts one back. With `task`, it sets one task's
+  `implementer` or `reviewer` (task, then project, then default; no `implementer` on a docs task). With
+  `efforts` on `implementer`, it sets each pair model's effort. `warn` names a reviewer of another family
+  that will run instead of a same-family pick. Running workers keep theirs.
+- **lead** off lets `queue_set` and `queue_edit` add several tasks without `noSpec` and refuses new
+  `spec` calls; an open spec carries on.
+- **reviewer** off approves accepted PRs (pipeline fixes included) with `t3/review` and no review
+  recorded; a reading reviewer finishes.
 - **devops** turns DevOps on or off for plans that start later; `keep` lists running plans that stay as
   they are. Off, `next` merges each confirmed PR itself, one at a time, with DevOps's update and merge
   checks; the watcher wakes you when CI finishes. Every CI failure goes to the implementer.
 - **docs** sets the docs worker `on` and its `paths` for plans that start later. A finished plan with
   merged work gets a docs task, and is done after it. A missing `AGENTS.md` is written first.
+- **skip** skips (`on:true`) or restores (`on:false`) `reviewer` or `devops` for one `task`, or `docs`
+  for one `plan`, before that step starts.
+- **quiet** sets `quietMinutes` (a whole number of minutes, at least 1) from the watcher's next pass.
 - **ci** off, as when GitHub billing stops Actions: PRs merge on local checks and review, the branch
   requires only `t3/review`, and `freed` tasks go on. On puts back what it removed.
 - **guarded** replaces the guarded paths, written as in `owns`; `[]` for none.
@@ -96,9 +109,9 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 
 A review asking for changes, a conflict, a failed CI check in the task's code, or your `back` sends
 the task back to its implementer, with a follow-up naming the fix. The third gives it once to the other
-of the implementer pair, same PR (once its limit resets). 3 more block it; so do the first 3
-for a docs task, a pipeline fix, your own implementer model, or no other T3 runs. `restart` starts it
-afresh.
+of the implementer pair, same PR (once its limit resets), including when the task's own chosen model is
+one of the pair. 3 more block it; so do the first 3 for a docs task, a pipeline fix, any other chosen
+implementer model, or no other T3 runs. `restart` starts it afresh.
 
 **A worker that ends without its closing command** gets one follow-up asking it to finish. If it ends
 that way again, its task is `blocked`, and `tell` says so. One stopped at its quota is replaced at

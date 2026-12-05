@@ -9,8 +9,9 @@ orchestrator confirms it, and DevOps merges it through GitHub, where CI and bran
 last word. When a plan's tasks are finished, the docs worker updates the README, the other docs and
 `AGENTS.md`, creating it when the project has none, in one more pull request, reviewed unless it
 changes only `AGENTS.md`. A project with no `AGENTS.md` gets it first: plans that have not started
-wait for it. You can turn the docs worker off. You can turn DevOps off at setup or later; then the
-workflow merges confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing
+wait for it. You can turn the lead, reviewer, DevOps or docs worker off for the project, or skip the
+reviewer or DevOps for one task or docs for one plan; with DevOps off or skipped, the workflow merges
+confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing
 stops Actions, you can turn CI off: PRs then merge on their local checks and review, until you turn it
 back on.
 
@@ -36,7 +37,8 @@ the first reset. Nothing stands in for them and nothing is paid, unless T3 runs 
 The other defaults are GPT-6.2 Astra for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
-A model you choose for the implementer replaces the pair. Setup checks which models your T3 can run,
+You can also set an effort for each model of the implementer pair, or choose a model or effort for one
+task's implementer or reviewer. A project model you choose for the implementer replaces the pair. Setup checks which models your T3 can run,
 and asks you to pick one for any role it cannot start.
 
 A model can have more than one route. Opus 5.5 runs through Claude, then Antigravity, then goose on
@@ -62,9 +64,9 @@ When the reviewer asks for changes on an implementer's task for the third time, 
 takes it over by itself, on the same PR: Neon from Opus, Opus from Neon. Its new implementer is told why
 and reads the PR's comments, and you get one line saying so. While the other is at its limit, the
 implementer carries on, and the takeover comes at the first return after that limit resets. A task
-takes over once: 3 more returns block it, and you say restart (it starts afresh) or drop. A docs task,
-a pipeline fix, an implementer on your own model, or a task T3 cannot hand to the other is blocked after
-its first 3.
+takes over once: 3 more returns block it, and you say restart (it starts afresh) or drop. A task whose
+own chosen implementer model is one of the pair keeps that takeover. A docs task, a pipeline fix, any
+other chosen implementer model, or a task T3 cannot hand to the other is blocked after its first 3.
 
 A reviewer is never of the same family as the model that wrote its PR. The family is the model's maker,
 whichever provider runs it: Anthropic for Claude, OpenAI for GPT, Google for Gemini. When the reviewer's
@@ -136,7 +138,8 @@ failing; it exits 1 if one does. `t3-workflow uninstall` removes it all again. E
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
 its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once.
 
-The watcher also wakes the orchestrator for a worker quiet for 30 minutes, which is replaced once, and
+The watcher also wakes the orchestrator for a worker quiet for `quietMinutes` (30 by default, changeable
+later), which is replaced once, and
 for a worker that has waited 15 minutes for your approval of a command (or a file change). That worker
 is told to go on without it, once per job: it keeps its thread and its work, says what it left undone,
 and you are told in one line. A paused binding only tells you.

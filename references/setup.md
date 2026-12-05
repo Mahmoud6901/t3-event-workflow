@@ -141,17 +141,10 @@ private on a plan without it: tell the user.
 Tell the user:
 - the binding: the repo, the branch, and both kinds of checks
 - what `setup_github` changed
-- the model and effort each role starts on, and that they can change either later with "use t3
-  workflow: use <model> for the reviewer" or "use t3 workflow: use max effort for the implementer",
-  or go back with "use t3 workflow: back to default for the reviewer"
-- whether DevOps merges, and that "use t3 workflow: turn DevOps off" (or on) changes it for plans that
-  start later
-- whether the docs worker runs and on which paths, and that "use t3 workflow: turn the docs worker off"
-  (or on, or new paths) changes it for plans that start later
-- the guarded paths, if any, and that "use t3 workflow: guard <path>" (or stop guarding it) changes
-  them
-- that when GitHub cannot run CI, as when its billing stops Actions, "use t3 workflow: turn CI off"
-  lets PRs merge on their local checks and review, and "turn CI on" brings CI back
+- the model and effort each role starts on, and that they can change either later (per role, per model of
+  the implementer pair, or for one task's implementer or reviewer) with `pick`
+- that they can turn the lead, reviewer, DevOps, docs worker or CI off or on later, skip the reviewer or
+  DevOps for one task or docs for one plan, change `quietMinutes`, and change guarded or docs paths
 - that the binding is paused, and work starts once they say to activate it
 - that they choose this thread's model and effort in T3, and can change them at any time. Any Claude
   or Codex model works: T3 keeps the thread's id when it moves between them, and the binding and its
@@ -201,6 +194,7 @@ jobs:
 - Archive the old coordinator, implementer, reviewer and decision-maker threads in T3.
 - The old `<project>-tracks` folders can go once their work is merged or dropped.
 
-A binding's settings are fixed at `init`, except the models and efforts the user chooses, which `pick`
-changes, the guarded paths, which `guarded` changes, and DevOps, the docs worker and CI, which `devops`,
-`docs` and `ci` turn on or off.
+A binding's fixed facts (repo, branch, required checks and local checks) are set at `init`. After setup,
+`pick` changes models and efforts (per role, per model of the implementer pair, or per task), `lead`,
+`reviewer`, `devops`, `docs` and `ci` turn those switches on or off, `skip` skips a step for one task or
+plan, `guarded` changes guarded paths, and `quiet` changes `quietMinutes`.
