@@ -20,7 +20,20 @@ worker id and a token: keep them out of commits, PRs and comments.
 6. **Run `worker pr`** with the PR's number, and end your turn when it succeeds. A reviewer reads it,
    and it merges like any task.
 
-When no doc needs a change, open no PR: run `worker unchanged` with why, and end your turn.
+When no doc needs a change and `AGENTS.md` exists, open no PR: run `worker unchanged` with why, and end
+your turn.
+
+## AGENTS.md
+
+`AGENTS.md` at the repo's root is yours whatever your paths: it tells every worker what the repo does not
+show at a glance. Create it when it is missing, and keep it true after what merged. It holds only:
+- the stack's limits: pinned versions, and what changes only when a task names it (dependencies, the
+  database schema, deploy files)
+- the real commands to install, run, test one file and lint, each checked against the repo; link to the
+  README for the rest
+- where secrets live, never their values
+
+Keep it under 40 lines. Where the repo has a CLAUDE.md, link to it and repeat nothing from it.
 
 ## Fix rounds
 

@@ -70,9 +70,9 @@ date with the branch, waits for CI and merges it. Every CI failure goes back to 
 asks the user when CI itself is broken. DevOps also fixes the pipeline; the harness does not.
 
 Then ask whether a docs worker updates the docs when a plan's tasks finish (the default), and which
-paths it may change: by default `README.md`, `CHANGELOG.md` and `docs/`. It changes no code, and edits a
-changelog only if one exists. For other paths, add `"docs":["README.md","site/"]` to `init`; for none,
-`"docs":false`.
+paths it may change: by default `README.md`, `CHANGELOG.md` and `docs/`. It always keeps `AGENTS.md` too,
+creating it when missing. It changes no code, and edits a changelog only if one exists. For other paths,
+add `"docs":["README.md","site/"]` to `init`; for none, `"docs":false`.
 
 Then ask which paths, if any, are guarded: paths no PR changes without the user's word, such as
 database migrations or deploy configuration. Write them the way a plan's `owns` does, for example
@@ -114,7 +114,7 @@ In Codex's PowerShell, pipe a here-string instead, and keep the JSON ASCII (writ
 | `quietMinutes` | Minutes before a quiet worker is replaced (default 30). One that waited 15 minutes for the user's approval is told to go on without it instead. |
 | `picks` | The user's model and effort per role, from step 2 |
 | `devops` | `false` merges without a DevOps worker (default `true`), from step 2 |
-| `docs` | `false` for no docs worker, or the paths it may change (default on, with `README.md`, `CHANGELOG.md`, `docs/`), from step 2 |
+| `docs` | `false` for no docs worker, or the paths it may change (default on, with `README.md`, `CHANGELOG.md`, `docs/`; `AGENTS.md` always), from step 2 |
 | `guarded` | Paths whose changes wait for the user's answer before a merge (default none), from step 2 |
 
 The binding starts paused. If it says the project is already bound, point the user to its orchestrator

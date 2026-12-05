@@ -2736,6 +2736,15 @@ class FlowTests(unittest.TestCase):
         self.start()
         return self.start()
 
+    def agents_md(self):
+        """AGENTS.md lands at the root of GitHub's main, as a merged docs PR would put it there."""
+        clone = self.hub.helper()
+        git(clone, "checkout", "-B", "main", "origin/main")
+        (clone / "AGENTS.md").write_text("# Agents\n")
+        git(clone, "add", "AGENTS.md")
+        git(clone, "commit", "-m", "Add AGENTS.md")
+        git(clone, "push", "origin", "main")
+
     def edited_state(self, change):
         """The binding's state, changed as an earlier version would have left it."""
         db = store.connect(self.db)
@@ -2758,12 +2767,13 @@ class FlowTests(unittest.TestCase):
         self.assertEqual((arguments["role"], arguments["isolation"]), ("implementation", "worktree"))
         brief = arguments["task"]
         for words in ("docs.md", "Task: Update the docs of M30.", "#7 Fix the login typo",
-                      "Paths you may change: README.md, CHANGELOG.md, docs/.", "create no changelog",
-                      "worker unchanged --worker", "worker pr --worker"):
+                      "Paths you may change: README.md, CHANGELOG.md, docs/, AGENTS.md.", "create no changelog",
+                      "AGENTS.md at the repo's root is yours too", "worker unchanged --worker", "worker pr --worker"):
             self.assertIn(words, brief)
         self.assertNotIn("worker waits", brief)
         worker, token = worker_command(docs)
         self.assertFalse(self.worker("unchanged", worker, token)["ok"], "it says why")
+        self.agents_md()
         ended = self.worker("unchanged", worker, token, "--why", "The README does not describe the login form.")
         self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"))
         self.end(docs)
@@ -2913,25 +2923,77 @@ class FlowTests(unittest.TestCase):
                                     checks=[], noChecksReason="Test project", docs="yes")
         self.assertFalse(refused["ok"])
         self.bind(docs=["README.md", "site/"])
-        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "site/"]})
+        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "site/", "AGENTS.md"]})
         self.queue("Fix the login typo")
         self.start()
         self.assertFalse(self.orchestrator("docs", on=False)["ok"], "it needs your own words")
         self.assertFalse(self.orchestrator("docs", paths=[], authorization="No paths.")["ok"])
         off = self.orchestrator("docs", on=False, paths=["README.md"], authorization="Turn the docs worker off.")
         self.assertTrue(off["ok"], off)
-        self.assertEqual((off["docs"], off["paths"], off["keep"]), (False, ["README.md"], ["M30"]))
-        self.assertEqual(self.status()["docs"], {"on": False, "paths": ["README.md"]})
+        self.assertEqual((off["docs"], off["paths"], off["keep"]), (False, ["README.md", "AGENTS.md"], ["M30"]))
+        self.assertEqual(self.status()["docs"], {"on": False, "paths": ["README.md", "AGENTS.md"]})
 
     def test_a_binding_an_earlier_version_made_has_docs_on_but_its_running_plans_get_no_docs_task(self):
         _, review, tree = self.to_review(devops=False, docs=True)
         self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
         self.edited_state(lambda state: [state.pop("docsOn"), state.pop("docsPaths"), state["plans"]["M30"].pop("docs")])
-        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "CHANGELOG.md", "docs/"]})
+        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "CHANGELOG.md", "docs/", "AGENTS.md"]})
         self.approve(review, tree)
         self.start()
         self.assertEqual(self.start(), [])
         self.assertIn("Plan M30 done: 1 merged.", self.last_step["tell"])
+
+    def test_a_docs_task_always_owns_agents_md_whatever_the_paths(self):
+        self.assertEqual(flow.docs_owns({}), ["README.md", "CHANGELOG.md", "docs/", "AGENTS.md"])
+        self.assertEqual(flow.docs_owns({"docsPaths": ["README.md", "site/"]}), ["README.md", "site/", "AGENTS.md"])
+        self.assertEqual(flow.docs_owns({"docsPaths": ["AGENTS.md", "docs/"]}), ["AGENTS.md", "docs/"], "not doubled")
+        self.assertEqual(flow.docs_owns({"docsPaths": ["."]}), ["."], "a path that covers it already")
+        self.bind(docs=["README.md", "site/"])
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            state = flow.new_state()
+            state["docsPaths"] = ["README.md", "site/"]
+            state["plans"]["M30"] = {"plan": "M30", "owns": ["src/"], "dependsOn": [], "status": "open", "started": True,
+                                     "docs": True}
+            state["tasks"]["t1"] = {"id": "t1", "plan": "M30", "task": "A", "kind": "task", "state": "merged", "pr": 7}
+            engine.finish_plan(state, "M30")
+            docs = next(t for t in state["tasks"].values() if t.get("kind") == "docs")
+            self.assertEqual(docs["owns"], ["README.md", "site/", "AGENTS.md"])
+            self.assertEqual(state["docsPaths"], ["README.md", "site/"], "the stored paths stay the user's")
+            self.assertIn("create it if the project has none", docs["brief"])
+        finally:
+            engine.close()
+
+    def test_worker_unchanged_is_refused_while_the_branch_has_no_agents_md(self):
+        (docs,) = self.to_docs()
+        worker, token = worker_command(docs)
+        refused = self.worker("unchanged", worker, token, "--why", "The README already matches.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("main has no AGENTS.md at its root: create it as docs.md says and open the PR", refused["error"])
+        self.agents_md()
+        ended = self.worker("unchanged", worker, token, "--why", "The README already matches.")
+        self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"))
+
+    def test_a_docs_task_an_earlier_version_queued_ends_unchanged_without_agents_md(self):
+        (docs,) = self.to_docs()
+        self.edited_state(lambda state: [t.update(owns=["README.md", "CHANGELOG.md", "docs/"])
+                                         for t in state["tasks"].values() if t.get("kind") == "docs"])
+        worker, token = worker_command(docs)
+        ended = self.worker("unchanged", worker, token, "--why", "The README already matches.")
+        self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"), "it could not create a file outside its paths")
+
+    def test_worker_unchanged_goes_on_when_git_cannot_tell_whether_agents_md_is_there(self):
+        (docs,) = self.to_docs()
+        worker, token = worker_command(docs)
+        real = flow.git
+
+        def broken(cwd, *args, check=True):
+            if args[0] == "ls-tree":
+                return 128, "", "fatal: not a valid object name"
+            return real(cwd, *args, check=check)
+        with patch.object(flow, "git", broken):
+            ended = self.worker("unchanged", worker, token, "--why", "The README already matches.")
+        self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"))
 
 
 class QuotaTests(unittest.TestCase):

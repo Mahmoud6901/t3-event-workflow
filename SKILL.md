@@ -15,7 +15,7 @@ back. Everything else runs in the background, as T3 delegated tasks the orchestr
 | Implementer | One task in its own T3 checkout, ending in one PR | The user's choice, else Opus 5.5 and Gemini 4 Neon taking turns (the one with fewer unfinished tasks), `xhigh` |
 | Reviewer | Reads the PR at one commit, tries the change, and approves it or asks for changes | The user's choice, else GPT-6.2 Astra, `xhigh` |
 | DevOps | One per plan: updates and squash-merges confirmed PRs, triages CI, owns the pipeline. The user can turn it off; then the harness merges | The user's choice, else Sonnet 5.5, `high` |
-| Docs worker | One per finished plan with merged work: updates the README, an existing changelog and the binding's docs paths in one PR, or ends with no PR when nothing needs it. The user can turn it off | The user's choice, else Kimi K3.1 Pro (paid through OpenRouter), `high` |
+| Docs worker | One per finished plan with merged work: updates the README, an existing changelog and the binding's docs paths in one PR, and always keeps `AGENTS.md`, creating it when the project has none, or ends with no PR when nothing needs it. The user can turn it off | The user's choice, else Kimi K3.1 Pro (paid through OpenRouter), `high` |
 
 A reviewer whose model is of the same family (maker) as the model that wrote its PR runs instead on the
 best-scored approved reviewer of another family that can run, over the user's choice too.

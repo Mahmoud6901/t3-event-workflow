@@ -89,6 +89,7 @@ OPEN = ("waiting", "ready", "implementing", "review_needed", "reviewing", "appro
         "merging", "ci_failed", "pipeline_wait", "blocked")
 FINISHED = ("merged", "dropped", "unchanged")  # A docs task whose worker found nothing to update ends unchanged.
 DOCS_PATHS = ["README.md", "CHANGELOG.md", "docs/"]  # What a docs task may change, unless the user names other paths.
+AGENTS = "AGENTS.md"  # The docs worker keeps this file at the repo's root whatever its paths, and creates it when missing.
 # A spec waits for its lead to start, is being written, asks the user, or is blocked; then it is approved or dropped.
 SPEC_OPEN = ("waiting", "writing", "asking", "blocked")
 SPEC_OPTIONS = ["approve", "drop"]
@@ -551,6 +552,12 @@ def docs_on(state, name):
     return plan.get("docs", False) if plan["started"] else state.get("docsOn", True)
 
 
+def docs_owns(state):
+    """The paths a docs task may change: the user's or the default ones, plus AGENTS.md when none of them covers it."""
+    paths = list(state.get("docsPaths") or DOCS_PATHS)
+    return paths if owned(AGENTS, paths) else [*paths, AGENTS]
+
+
 def maker(task):
     """The role of the worker that writes a task's PR: a docs task's docs worker, else an implementer. Both hold the
     task under its "implementer" key."""
@@ -949,7 +956,7 @@ class Flow:
             now_on = state.get("docsOn", True)
             keep = sorted(name for name, plan in state["plans"].items()
                           if plan["started"] and plan["status"] != "done" and plan.get("docs", False) != now_on)
-            return {"docs": now_on, "paths": state.get("docsPaths") or list(DOCS_PATHS), "keep": keep}
+            return {"docs": now_on, "paths": docs_owns(state), "keep": keep}
         return self.transact(project, change, "docs")
 
     def guarded(self, project, req):
@@ -1966,7 +1973,7 @@ class Flow:
                           for s in (state.get("specs") or {}).values()],
                 "working": sorted(w["id"] for w in state["workers"].values() if w["state"] == "working"),
                 "models": {role: role_model(config, state, role) for role in ROLES}, "devops": state.get("devopsOn", True),
-                "docs": {"on": state.get("docsOn", True), "paths": state.get("docsPaths") or list(DOCS_PATHS)},
+                "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
                 "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [], "pendingCalls": len(state["calls"]), "openAsks": [a for a in state["asks"].values() if not a.get("answered")],
                 "problems": health.problems(self.path.parent, scanning=watcher.running(self.path.parent)),
                 **({"worktrees": {"removed": swept.get("removed", 0), "kept": len(swept.get("kept") or [])}}
@@ -2364,6 +2371,11 @@ class Flow:
     def unchanged(self, project, worker, args):
         """The docs worker found nothing to update: its task ends with no PR, and its plan may finish."""
         why = text(args.get("why"), "--why (why nothing needs updating)")
+        config, state = self.load(project)
+        owns = (state["tasks"].get(worker["task"]) or {}).get("owns") or []
+        # A docs task an earlier version queued does not own AGENTS.md, so it could not create it: it ends as before.
+        require(not owned(AGENTS, owns) or self.has_agents(config) is not False,
+                f"{config['branch']} has no {AGENTS} at its root: create it as docs.md says and open the PR instead")
 
         def change(config, state):
             task = state["tasks"].get(worker["task"])
@@ -2376,6 +2388,17 @@ class Flow:
             self.finish_plan(state, task["plan"])
             return {"state": "unchanged", "next": "End your turn."}
         return self.transact(project, change, "unchanged")
+
+    def has_agents(self, config):
+        """Whether GitHub's copy of the project's branch has AGENTS.md at its root, as the project folder last fetched it
+        (it fetches first, best effort). None when git cannot tell."""
+        tree, branch = config["workspace"], config["branch"]
+        try:
+            git(tree, "fetch", "origin", branch, check=False)
+            code, found, _ = git(tree, "ls-tree", "--name-only", f"origin/{branch}", "--", AGENTS, check=False)
+        except OSError:  # No git, or no project folder.
+            return None
+        return None if code else found == AGENTS
 
     def waits(self, project, worker, args):
         """The implementer needs code another open task is still building. Its task waits for that task again, and the
@@ -2943,8 +2966,9 @@ class Flow:
         prs = "; ".join(f"#{t.get('pr')} {t['task']}" for t in fresh)
         state["tasks"][task_id] = {
             "id": task_id, "plan": name, "task": f"Update the docs of {name}" + (f" ({count})" if count > 1 else ""),
-            "brief": f"Bring the docs up to date with the merged PRs of plan {name}: {prs}.",
-            "owns": list(state.get("docsPaths") or DOCS_PATHS), "after": [], "kind": "docs",
+            "brief": f"Bring the docs up to date with the merged PRs of plan {name}: {prs}. "
+                     f"Keep {AGENTS} true too, and create it if the project has none.",
+            "owns": docs_owns(state), "after": [], "kind": "docs",
             "covers": [t["id"] for t in fresh], "state": "waiting", "rev": 0, "history": []}
         return True
 
@@ -3082,6 +3106,7 @@ def implementer_brief(config, state, task, worker):
                  f"Task: {task['task']}.", f"Brief: {task['brief']}",
                  *([f"The plan's spec:\n{spec['text']}"] if spec else []),
                  "Change no code, and create no changelog: update one only if it already exists.",
+                 f"{AGENTS} at the repo's root is yours too: create it when the project has none.",
                  f"If nothing needs updating, run {command('worker', 'unchanged', me, '--why', WHY_UNCHANGED)} instead "
                  "of opening a PR, and end your turn."]
     else:

@@ -6,8 +6,9 @@ docs worker run in the background as T3 delegated tasks. For work of more than o
 reads the project and writes a spec and a task split, and nothing starts until you approve it. Each
 task becomes a branch and a pull request. A reviewer approves the exact commit it read, the
 orchestrator confirms it, and DevOps merges it through GitHub, where CI and branch protection have the
-last word. When a plan's tasks are finished, the docs worker updates the README and the other docs in
-one more pull request. You can turn the docs worker off. You can turn DevOps off at setup or later; then the
+last word. When a plan's tasks are finished, the docs worker updates the README, the other docs and
+`AGENTS.md`, creating it when the project has none, in one more pull request. You can turn the docs
+worker off. You can turn DevOps off at setup or later; then the
 workflow merges confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing
 stops Actions, you can turn CI off: PRs then merge on their local checks and review, until you turn it
 back on.
