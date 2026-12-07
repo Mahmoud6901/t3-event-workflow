@@ -7,9 +7,11 @@
   const SWITCHES = ["lead", "reviewer", "devops", "docs", "ci"];
   const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
   const FINISHED_STATES = new Set(["merged", "dropped", "unchanged"]);
+  const WORKING_STATES = new Set(["implementing", "reviewing", "merging"]);
+  const ATTENTION_STATES = new Set(["asking", "blocked", "ci_failed"]);
   const THEME_KEY = "t3wf-dashboard-theme";
   const LANG_KEY = "t3wf-dashboard-lang";
-  const SHORTCUT_NAME = "T3 Workflow dashboard";
+  const SHORTCUT_NAME = "T3 Lineup";
   const DASHBOARD_CMD = "t3-workflow dashboard";
 
   const app = {
@@ -19,6 +21,7 @@
     pluralRules: {},
     route: { view: "home", ids: [] },
     currentHash: window.location.hash || "#/",
+    lastProjectId: null,
     locked: false,
     networkError: null,
     state: null, // { t3Running, projects: [{ id, name, answered, control, error? }] }
@@ -33,7 +36,10 @@
     pendingLeaveAction: null,
     pickerContext: null,
     multiMenuOpen: false,
-    showFinished: {}, // { [pid]: true } where finished plans and tasks are shown
+    taskFilter: {}, // { [pid]: "active"|"queued"|"open"|"finished" }
+    expandedTasks: {}, // { [`${pid}:${taskId}`]: true }
+    showFinishedPlans: {}, // { [pid]: true }
+    openDetails: { modelsSwitches: false, otherDetails: false },
     suppressHashPrompt: false,
   };
 
@@ -245,9 +251,14 @@
     document.title = t("app.title");
     $("skip-link").textContent = t("app.skipToContent");
     $("brand-sub").textContent = t("app.subtitle");
-    $("reload-btn").textContent = t("nav.reload");
+    $("reload-btn-text").textContent = t("nav.reload");
     $("lang-btn").textContent = t("nav.langSwitch");
     $("lang-btn").setAttribute("aria-label", t("nav.langSwitchLabel"));
+
+    $("nav-pills").setAttribute("aria-label", t("nav.viewsLabel"));
+    $("nav-board-btn").textContent = t("nav.board");
+    $("nav-projects-btn").textContent = t("nav.home");
+    $("nav-multi-btn").textContent = t("nav.multiShort");
 
     const themeLabel = app.theme === "dark" ? t("nav.themeToLight") : t("nav.themeToDark");
     $("theme-btn").setAttribute("aria-label", themeLabel);
@@ -270,6 +281,36 @@
     });
 
     updateLoadedAt();
+    syncNavPills();
+  }
+
+  function preferredBoardProjectId() {
+    const projects = (app.state && app.state.projects) || [];
+    if (!projects.length) return null;
+    if (app.lastProjectId && projects.some((p) => p.id === app.lastProjectId)) {
+      return app.lastProjectId;
+    }
+    const answering = projects.find((p) => p.answered);
+    return answering ? answering.id : projects[0].id;
+  }
+
+  function syncNavPills() {
+    const nav = $("nav-pills");
+    const ready = Boolean(!app.locked && app.state && app.state.t3Running && app.state.projects && app.state.projects.length);
+    nav.hidden = !ready;
+    if (!ready) return;
+
+    const boardBtn = $("nav-board-btn");
+    const projectsBtn = $("nav-projects-btn");
+    const multiBtn = $("nav-multi-btn");
+
+    boardBtn.disabled = !preferredBoardProjectId();
+    if (app.route.view === "single") boardBtn.setAttribute("aria-current", "page");
+    else boardBtn.removeAttribute("aria-current");
+    if (app.route.view === "home") projectsBtn.setAttribute("aria-current", "page");
+    else projectsBtn.removeAttribute("aria-current");
+    if (app.route.view === "multi") multiBtn.setAttribute("aria-current", "page");
+    else multiBtn.removeAttribute("aria-current");
   }
 
   function updateLoadedAt() {
@@ -1335,6 +1376,10 @@
     );
   }
 
+  function svgChevron() {
+    return el("span", { class: "settings-chevron", "aria-hidden": "true" });
+  }
+
   // ---------- rendering: Home page ----------
   function renderHome() {
     $("save-bar").hidden = true;
@@ -1358,41 +1403,44 @@
     ]);
     main.appendChild(head);
 
-    const list = el("ul", { class: "project-list" });
+    const grid = el("ul", { class: "projects-grid" });
     for (const p of projects) {
       let badge;
       if (!p.answered) {
         badge = el("span", { class: "badge badge-error" }, [
-          el("span", { class: "badge-dot" }),
+          el("span", { class: "dot dot-red", "aria-hidden": "true" }),
           t("home.noAnswer"),
         ]);
       } else {
-        const cls = p.control === "active" ? "badge-active" : p.control === "paused" ? "badge-paused" : "badge-stopped";
+        const cls = p.control === "active" ? "badge-green" : p.control === "paused" ? "badge-amber" : "badge-neutral";
+        const dotCls = p.control === "active" ? "dot-green" : p.control === "paused" ? "dot-amber" : "dot-muted";
         badge = el("span", { class: "badge " + cls }, [
-          el("span", { class: "badge-dot" }),
+          el("span", { class: "dot " + dotCls, "aria-hidden": "true" }),
           stateLabel(p.control),
         ]);
       }
 
-      const rowMain = el("div", { class: "project-row-main" }, [
-        el("div", { class: "project-row-head" }, [
-          el("span", { class: "project-row-name" }, bdiAuto(p.name)),
+      const top = el("div", null, [
+        el("div", { class: "project-card-top" }, [
+          el("span", { class: "project-card-name" }, bdiAuto(p.name)),
           badge,
         ]),
         !p.answered && p.error
-          ? el("p", { class: "project-row-error", dir: "ltr" }, bdiLtr(p.error))
+          ? el("p", { class: "project-card-error", dir: "ltr" }, bdiLtr(p.error))
           : null,
       ]);
 
-      const openLink = el("a", {
-        class: "btn",
-        href: projectHashFor(p.id),
-        text: t("home.openProject"),
-      });
+      const foot = el("div", { class: "project-card-foot" }, [
+        el("a", {
+          class: "btn btn-sm",
+          href: projectHashFor(p.id),
+          text: t("home.openProject"),
+        }),
+      ]);
 
-      list.appendChild(el("li", { class: "project-row" }, [rowMain, openLink]));
+      grid.appendChild(el("li", { class: "project-card" }, [top, foot]));
     }
-    main.appendChild(list);
+    main.appendChild(grid);
   }
 
   // ---------- rendering: unified project / several-projects editor ----------
@@ -1401,6 +1449,10 @@
     main.textContent = "";
     const isMulti = app.route.view === "multi";
     const pids = activeProjectIds();
+
+    if (!isMulti && pids.length) {
+      app.lastProjectId = pids[0];
+    }
 
     // Header
     const headLeft = el("div", { class: "page-head-left" }, [
@@ -1486,18 +1538,205 @@
     }
     main.appendChild(resultsRegion);
 
-    // Main settings sections (shared by single & multi!)
-    const sections = el("div", { class: "sections" });
-    sections.appendChild(renderControlsSection(pids));
-    sections.appendChild(renderModelsSection(pids));
-    sections.appendChild(renderSwitchesSection(pids));
-    sections.appendChild(renderOtherSection(pids));
-    sections.appendChild(renderTasksSection(pids, isMulti));
-    sections.appendChild(renderFixedSection(pids, isMulti));
-    main.appendChild(sections);
+    if (!isMulti) {
+      const pid = pids[0];
+      main.appendChild(renderSummaryGrid(pid));
+      main.appendChild(renderSinglePlansAndTasks(pid));
+      main.appendChild(renderSettingsAccordions(pids));
+    } else {
+      const sections = el("div", { class: "sections" });
+      sections.appendChild(renderControlsSection(pids));
+      sections.appendChild(renderModelsSection(pids));
+      sections.appendChild(renderSwitchesSection(pids));
+      sections.appendChild(renderOtherSection(pids));
+      sections.appendChild(renderTasksSection(pids, true));
+      sections.appendChild(renderFixedSection(pids, true));
+      main.appendChild(sections);
+    }
 
-    $("save-bar").hidden = false;
     updateSaveBar();
+  }
+
+  function renderSummaryGrid(pid) {
+    const snap = app.settingsById[pid];
+    const currentState = snap.control;
+    const totalWorking = snap.workingWorkers || 0;
+    const stopStaged = isFieldModified([pid], "stop");
+    const startAction = currentState === "paused" ? "resume" : "activate";
+    const repo = (snap.fixed && snap.fixed.repo) || projectName(pid);
+
+    const stateDotCls =
+      currentState === "active" ? "dot-green" : currentState === "paused" ? "dot-amber" : "dot-muted";
+
+    const t3Card = el("div", { class: "summary-card" }, [
+      el("div", { class: "summary-meta" }, [
+        el("div", { class: "summary-label", text: t("summary.t3Code") }),
+        el("div", { class: "summary-value", text: t("summary.running") }),
+      ]),
+      el("span", { class: "badge badge-green" }, [
+        el("span", { class: "dot dot-green", "aria-hidden": "true" }),
+        el("span", { text: t("summary.connected") }),
+      ]),
+    ]);
+
+    const stateCard = el("div", { class: "summary-card" }, [
+      el("div", { class: "summary-meta" }, [
+        el("div", { class: "summary-label", text: t("summary.currentState") }),
+        el("div", { class: "summary-value" }, [
+          el("span", { class: "dot " + stateDotCls, "aria-hidden": "true" }),
+          el("span", { text: stateLabel(currentState) }),
+        ]),
+        el("div", { class: "summary-sub", text: stopStaged ? t("controls.stopNote") : t("controls.immediateNote") }),
+      ]),
+      el("div", { class: "summary-actions" }, [
+        currentState !== "active"
+          ? el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: app.busy,
+              text: app.busy ? t("controls.acting") : startAction === "resume" ? t("controls.resume") : t("controls.activate"),
+              "data-focus-id": "ctrl:start",
+              onclick: () => runImmediateControl(startAction),
+            })
+          : null,
+        currentState !== "paused"
+          ? el("button", {
+              type: "button",
+              class: "btn btn-sm",
+              disabled: app.busy,
+              text: t("controls.pause"),
+              "data-focus-id": "ctrl:pause",
+              onclick: () => runImmediateControl("pause"),
+            })
+          : null,
+        el("button", {
+          type: "button",
+          class: "btn btn-sm " + (stopStaged ? "btn-danger-active" : "btn-danger"),
+          disabled: app.busy || currentState === "stopped",
+          "aria-pressed": stopStaged ? "true" : "false",
+          text: stopStaged ? t("controls.stopStaged") : t("controls.stop"),
+          "data-focus-id": "ctrl:stop",
+          onclick: () => {
+            if (stopStaged) clearSharedField([pid], "stop");
+            else setSharedField([pid], "stop", true);
+            render("ctrl:stop");
+          },
+        }),
+      ]),
+    ]);
+
+    const workersCard = el("div", { class: "summary-card" }, [
+      el("div", { class: "summary-meta" }, [
+        el("div", { class: "summary-label", text: t("summary.activeWorkers") }),
+        el("div", { class: "summary-value" }, [
+          totalWorking > 0 ? el("span", { class: "dot dot-working dot-pulse", "aria-hidden": "true" }) : null,
+          el("span", { text: String(totalWorking) }),
+        ]),
+      ]),
+      el("span", { class: "badge badge-neutral badge-mono" }, bdiLtr(repo)),
+    ]);
+
+    return el("section", { class: "summary-grid", "aria-label": t("section.controls") }, [t3Card, stateCard, workersCard]);
+  }
+
+  function hasModifiedModelsOrSwitches(pids) {
+    for (const sw of SWITCHES) {
+      if (isFieldModified(pids, "switch:" + sw)) return true;
+    }
+    for (const role of ROLES) {
+      if (isFieldModified(pids, "roleModel:" + role) || isFieldModified(pids, "roleEffort:" + role)) return true;
+    }
+    for (const pm of allPairModels(pids)) {
+      if (isFieldModified(pids, "pairEffort:" + pm)) return true;
+    }
+    return false;
+  }
+
+  function hasModifiedOther(pids) {
+    return (
+      isFieldModified(pids, "docsPaths") ||
+      isFieldModified(pids, "guarded") ||
+      isFieldModified(pids, "quietMinutes")
+    );
+  }
+
+  function renderSettingsAccordions(pids) {
+    const stack = el("div", { class: "settings-stack" });
+
+    const modMS = hasModifiedModelsOrSwitches(pids);
+    const msDetails = el("details", {
+      class: "settings-details",
+      open: Boolean(app.openDetails.modelsSwitches),
+      ontoggle: (e) => {
+        app.openDetails.modelsSwitches = e.currentTarget.open;
+      },
+    });
+    msDetails.appendChild(
+      el("summary", { class: "settings-summary", "data-focus-id": "acc:modelsSwitches" }, [
+        el("span", { class: "settings-summary-left" }, [
+          el("span", { text: t("section.modelsAndSwitches") }),
+          modMS ? el("span", { class: "badge badge-pending", text: t("field.modified") }) : null,
+        ]),
+        svgChevron(),
+      ])
+    );
+    msDetails.appendChild(
+      el("div", { class: "settings-body" }, [
+        el("div", null, [
+          el("div", { class: "settings-subhead" }, [
+            el("h3", { class: "settings-subtitle", text: t("section.models") }),
+            el("p", { class: "card-note", text: t("models.orchestratorNote") }),
+          ]),
+          renderModelsBody(pids),
+        ]),
+        el("hr", { class: "settings-divider" }),
+        el("div", null, [
+          el("div", { class: "settings-subhead" }, [
+            el("h3", { class: "settings-subtitle", text: t("section.switches") }),
+          ]),
+          renderSwitchesBody(pids),
+        ]),
+      ])
+    );
+    stack.appendChild(msDetails);
+
+    const modOther = hasModifiedOther(pids);
+    const otherDetails = el("details", {
+      class: "settings-details",
+      open: Boolean(app.openDetails.otherDetails),
+      ontoggle: (e) => {
+        app.openDetails.otherDetails = e.currentTarget.open;
+      },
+    });
+    otherDetails.appendChild(
+      el("summary", { class: "settings-summary", "data-focus-id": "acc:otherDetails" }, [
+        el("span", { class: "settings-summary-left" }, [
+          el("span", { text: t("section.otherAndDetails") }),
+          modOther ? el("span", { class: "badge badge-pending", text: t("field.modified") }) : null,
+        ]),
+        svgChevron(),
+      ])
+    );
+    otherDetails.appendChild(
+      el("div", { class: "settings-body" }, [
+        el("div", null, [
+          el("div", { class: "settings-subhead" }, [
+            el("h3", { class: "settings-subtitle", text: t("section.other") }),
+          ]),
+          renderOtherBody(pids),
+        ]),
+        el("hr", { class: "settings-divider" }),
+        el("div", null, [
+          el("div", { class: "settings-subhead" }, [
+            el("h3", { class: "settings-subtitle", text: t("section.fixed") }),
+          ]),
+          renderFixedBody(pids, false),
+        ]),
+      ])
+    );
+    stack.appendChild(otherDetails);
+
+    return stack;
   }
 
   function renderMultiSelector() {
@@ -1715,12 +1954,21 @@
       ])
     );
 
+    const dotCls =
+      currentState === "active"
+        ? "dot-green"
+        : currentState === "paused"
+        ? "dot-amber"
+        : currentState === "stopped"
+        ? "dot-muted"
+        : "dot-amber";
+
     card.appendChild(
       el("div", { class: "controls-grid" }, [
         el("div", { class: "controls-meta" }, [
           el("span", { class: "field-label", text: t("controls.stateLabel") + ":" }),
           el("span", { class: "badge " + badgeCls }, [
-            el("span", { class: "badge-dot" }),
+            el("span", { class: "dot " + dotCls, "aria-hidden": "true" }),
             stateLabel(currentState),
           ]),
           el("span", { class: "badge badge-neutral", text: workersLabel }),
@@ -1771,17 +2019,10 @@
   }
 
   // ---------- Models section ----------
-  function renderModelsSection(pids) {
-    const card = el("section", { class: "card", "aria-labelledby": "sec-models" });
-    card.appendChild(
-      el("div", { class: "card-head" }, [
-        el("h2", { class: "card-title", id: "sec-models", text: t("section.models") }),
-        el("p", { class: "card-note", text: t("models.orchestratorNote") }),
-      ])
-    );
-
+  function renderModelsBody(pids) {
+    const frag = document.createDocumentFragment();
     if (app.catalog && !app.catalog.known) {
-      card.appendChild(
+      frag.appendChild(
         el("div", { class: "notice-box" }, [
           el("p", { text: t("models.catalogUnknown") }),
           app.catalog.reason ? el("p", { class: "notice-detail", dir: "ltr" }, bdiLtr(app.catalog.reason)) : null,
@@ -1793,7 +2034,19 @@
     for (const role of ROLES) {
       rows.appendChild(renderRoleModelRow(pids, role));
     }
-    card.appendChild(rows);
+    frag.appendChild(rows);
+    return frag;
+  }
+
+  function renderModelsSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-models" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-models", text: t("section.models") }),
+        el("p", { class: "card-note", text: t("models.orchestratorNote") }),
+      ])
+    );
+    card.appendChild(renderModelsBody(pids));
     return card;
   }
 
@@ -2045,14 +2298,7 @@
   }
 
   // ---------- Switches section ----------
-  function renderSwitchesSection(pids) {
-    const card = el("section", { class: "card", "aria-labelledby": "sec-switches" });
-    card.appendChild(
-      el("div", { class: "card-head" }, [
-        el("h2", { class: "card-title", id: "sec-switches", text: t("section.switches") }),
-      ])
-    );
-
+  function renderSwitchesBody(pids) {
     const list = el("div", { class: "switch-list" });
     for (const sw of SWITCHES) {
       const key = "switch:" + sw;
@@ -2104,8 +2350,17 @@
       ]);
       list.appendChild(row);
     }
+    return list;
+  }
 
-    card.appendChild(list);
+  function renderSwitchesSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-switches" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-switches", text: t("section.switches") }),
+      ])
+    );
+    card.appendChild(renderSwitchesBody(pids));
     return card;
   }
 
@@ -2117,14 +2372,7 @@
       .filter(Boolean);
   }
 
-  function renderOtherSection(pids) {
-    const card = el("section", { class: "card", "aria-labelledby": "sec-other" });
-    card.appendChild(
-      el("div", { class: "card-head" }, [
-        el("h2", { class: "card-title", id: "sec-other", text: t("section.other") }),
-      ])
-    );
-
+  function renderOtherBody(pids) {
     const grid = el("div", { class: "other-grid" });
 
     // Docs paths & guarded paths
@@ -2213,7 +2461,17 @@
     qGroup.appendChild(el("p", { class: "field-hint", text: t("other.quietMinutesHint") }));
     grid.appendChild(qGroup);
 
-    card.appendChild(grid);
+    return grid;
+  }
+
+  function renderOtherSection(pids) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-other" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-other", text: t("section.other") }),
+      ])
+    );
+    card.appendChild(renderOtherBody(pids));
     return card;
   }
 
@@ -2235,6 +2493,76 @@
   }
 
   // ---------- Tasks & Plans section ----------
+  function isTaskFinished(task) {
+    return FINISHED_STATES.has(task.state);
+  }
+
+  function isTaskQueued(task) {
+    return task.state === "waiting";
+  }
+
+  function isTaskWorking(task) {
+    return !isTaskFinished(task) && (Boolean(task.worker) || WORKING_STATES.has(task.state));
+  }
+
+  function isTaskAttention(task) {
+    return ATTENTION_STATES.has(task.state);
+  }
+
+  function isTaskActive(task) {
+    return !isTaskFinished(task) && !isTaskQueued(task);
+  }
+
+  function taskPriority(task) {
+    if (isTaskWorking(task)) return 0;
+    if (isTaskAttention(task)) return 1;
+    if (isTaskActive(task)) return 2;
+    if (isTaskQueued(task)) return 3;
+    return 4;
+  }
+
+  function planPriority(plan, allPlanTasks) {
+    if (allPlanTasks.some(isTaskWorking)) return 0;
+    if (allPlanTasks.some(isTaskAttention)) return 1;
+    if (allPlanTasks.some(isTaskActive)) return 2;
+    if (plan.status !== "done" && allPlanTasks.some(isTaskQueued)) return 3;
+    if (plan.status !== "done") return 4;
+    return 5;
+  }
+
+  function taskVisualTone(task) {
+    if (task.state === "implementing" || (task.worker && (task.worker.role === "implementer" || task.worker.role === "docs"))) {
+      return "implementing";
+    }
+    if (task.state === "reviewing" || (task.worker && task.worker.role === "reviewer")) {
+      return "reviewing";
+    }
+    if (task.state === "merging" || (task.worker && task.worker.role === "devops")) {
+      return "merging";
+    }
+    if (task.state === "asking") return "asking";
+    if (task.state === "blocked" || task.state === "ci_failed") return "error";
+    if (task.state === "merged") return "merged";
+    if (task.state === "waiting") return "waiting";
+    if (isTaskFinished(task)) return "finished";
+    return "in-flight";
+  }
+
+  function inferredWorkerRole(task) {
+    if (task.worker && task.worker.role) return task.worker.role;
+    if (task.state === "reviewing") return "reviewer";
+    if (task.state === "merging") return "devops";
+    if (task.kind === "docs") return "docs";
+    return "implementer";
+  }
+
+  function taskTabEmptyText(filter) {
+    if (filter === "active") return t("tasks.emptyActive");
+    if (filter === "queued") return t("tasks.emptyQueued");
+    if (filter === "finished") return t("tasks.emptyFinished");
+    return t("tasks.emptyOpen");
+  }
+
   function lockedReasonForPlanDocs(plan) {
     if (plan.status === "done") return t("tasks.locked.planDone");
     return t("tasks.locked.docsStarted");
@@ -2248,6 +2576,301 @@
       if (task.kind === "pipeline") return t("tasks.locked.pipelineKind");
     }
     return t("tasks.locked.finished");
+  }
+
+  function computeProjectBoardData(snap) {
+    const plans = snap.plans || [];
+    const tasks = snap.tasks || [];
+    const counts = {
+      working: 0,
+      attention: 0,
+      active: 0,
+      queued: 0,
+      open: 0,
+      finished: 0,
+      openPlans: plans.filter((p) => p.status !== "done").length,
+      donePlans: plans.filter((p) => p.status === "done").length,
+    };
+    const allTasksByPlan = new Map();
+    for (const task of tasks) {
+      if (isTaskWorking(task)) counts.working += 1;
+      if (isTaskAttention(task)) counts.attention += 1;
+      if (isTaskActive(task)) counts.active += 1;
+      if (isTaskQueued(task)) counts.queued += 1;
+      if (isTaskFinished(task)) counts.finished += 1;
+      if (!allTasksByPlan.has(task.plan)) allTasksByPlan.set(task.plan, []);
+      allTasksByPlan.get(task.plan).push(task);
+    }
+    counts.open = counts.active + counts.queued;
+
+    // Unified plan list (including any synthetic plan names referenced by tasks)
+    const planEntries = [];
+    const seenPlans = new Set();
+    for (let idx = 0; idx < plans.length; idx += 1) {
+      const plan = plans[idx];
+      seenPlans.add(plan.name);
+      const allPlanTasks = allTasksByPlan.get(plan.name) || [];
+      planEntries.push({
+        plan,
+        allPlanTasks,
+        priority: planPriority(plan, allPlanTasks),
+        order: idx,
+      });
+    }
+    let extraIdx = plans.length;
+    for (const [planName, allPlanTasks] of allTasksByPlan.entries()) {
+      if (seenPlans.has(planName)) continue;
+      const syntheticPlan = { name: planName, status: "open", skipDocs: false, canChangeDocs: false };
+      planEntries.push({
+        plan: syntheticPlan,
+        allPlanTasks,
+        priority: planPriority(syntheticPlan, allPlanTasks),
+        order: extraIdx,
+      });
+      extraIdx += 1;
+    }
+    planEntries.sort((a, b) => a.priority - b.priority || a.order - b.order);
+
+    const defaultFilter =
+      counts.active > 0
+        ? "active"
+        : counts.queued > 0
+        ? "queued"
+        : counts.openPlans > 0
+        ? "open"
+        : "finished";
+
+    return { plans, tasks, counts, planEntries, defaultFilter };
+  }
+
+  function planBadgeInfo(plan, allPlanTasks) {
+    if (plan.status === "done") {
+      return { cls: "badge-green", dot: "dot-green", label: planStatusLabel("done") };
+    }
+    if (allPlanTasks.some((x) => x.state === "blocked" || x.state === "ci_failed")) {
+      return { cls: "badge-red", dot: "dot-red", label: t("tasks.planAttention") };
+    }
+    if (allPlanTasks.some((x) => x.state === "asking")) {
+      return { cls: "badge-amber", dot: "dot-amber", label: t("tasks.planAttention") };
+    }
+    if (allPlanTasks.some((x) => x.state === "implementing" || (x.worker && (x.worker.role === "implementer" || x.worker.role === "docs")))) {
+      return { cls: "badge-green", dot: "dot-working", label: t("tasks.planRunning") };
+    }
+    if (allPlanTasks.some((x) => x.state === "merging" || (x.worker && x.worker.role === "devops"))) {
+      return { cls: "badge-cyan", dot: "dot-cyan", label: t("tasks.planMerging") };
+    }
+    if (allPlanTasks.some((x) => x.state === "reviewing" || (x.worker && x.worker.role === "reviewer"))) {
+      return { cls: "badge-pink", dot: "dot-pink", label: t("tasks.planReviewing") };
+    }
+    return { cls: "badge-neutral", dot: null, label: planStatusLabel(plan.status) };
+  }
+
+  function renderPlanCard(pid, plan, allPlanTasks) {
+    const skipKey = "planSkipDocs:" + plan.name;
+    const skipVal = effectiveFieldValue(pid, skipKey);
+    const skipMod = isFieldStagedFor(pid, skipKey);
+    const skipId = "plan-skip-" + pid + "-" + plan.name.replace(/[^a-zA-Z0-9_-]/g, "_");
+
+    const total = allPlanTasks.length;
+    const done = allPlanTasks.filter(isTaskFinished).length;
+    const working = allPlanTasks.filter(isTaskWorking).length;
+    const badgeInfo = planBadgeInfo(plan, allPlanTasks);
+
+    const top = el("div", { class: "plan-top" }, [
+      el("h3", { class: "plan-title" }, bdiAuto(plan.name)),
+      el("div", { class: "plan-badges" }, [
+        el("span", { class: "badge " + badgeInfo.cls }, [
+          badgeInfo.dot ? el("span", { class: "dot " + badgeInfo.dot, "aria-hidden": "true" }) : null,
+          el("span", { text: badgeInfo.label }),
+        ]),
+        skipMod ? el("span", { class: "badge badge-pending", text: t("field.modified") }) : null,
+      ]),
+    ]);
+
+    const progressRow =
+      total > 0
+        ? el("div", { class: "progress-row" }, [
+            el("progress", { class: "progress-native", max: String(total), value: String(done) }),
+            el("span", { class: "progress-count", text: t("tasks.planProgress", { done, total }) }),
+          ])
+        : null;
+
+    const skipControl = el("div", null, [
+      el("label", { class: "checkbox-row" + (!plan.canChangeDocs ? " is-disabled" : "") }, [
+        el("input", {
+          id: skipId,
+          type: "checkbox",
+          checked: Boolean(skipVal),
+          disabled: !plan.canChangeDocs,
+          "data-focus-id": pid + ":" + skipKey,
+          onchange: (e) => {
+            setProjectField(pid, skipKey, Boolean(e.target.checked));
+            render(pid + ":" + skipKey);
+          },
+        }),
+        el("span", { text: t("tasks.skipDocs") }),
+      ]),
+      !plan.canChangeDocs ? el("span", { class: "lock-reason", text: lockedReasonForPlanDocs(plan) }) : null,
+    ]);
+
+    return el(
+      "article",
+      { class: "plan-card" + (working > 0 ? " has-working" : "") + (skipMod ? " is-modified" : "") },
+      [top, el("div", null, [progressRow, skipControl])]
+    );
+  }
+
+  function renderSegmentedTabs(pid, counts, activeFilter, ariaLabel) {
+    const tabs = [
+      { id: "active", label: t("tasks.tabActive", { n: counts.active }), dot: counts.working > 0 || counts.active > 0 },
+      { id: "queued", label: t("tasks.tabQueued", { n: counts.queued }), dot: false },
+      { id: "open", label: t("tasks.tabOpen", { n: counts.open }), dot: false },
+      { id: "finished", label: t("tasks.tabFinished", { n: counts.finished }), dot: false },
+    ];
+    const bar = el("div", { class: "segmented", role: "tablist", "aria-label": ariaLabel });
+    for (const tab of tabs) {
+      const focusId = pid + ":tab:" + tab.id;
+      const selected = activeFilter === tab.id;
+      bar.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            class: "seg-btn",
+            "aria-selected": selected ? "true" : "false",
+            "data-focus-id": focusId,
+            onclick: () => {
+              app.taskFilter[pid] = tab.id;
+              render(focusId);
+            },
+          },
+          [
+            tab.dot ? el("span", { class: "dot dot-green", "aria-hidden": "true" }) : null,
+            el("span", { text: tab.label }),
+          ]
+        )
+      );
+    }
+    return bar;
+  }
+
+  function filterAndSortTasks(tasks, activeFilter) {
+    const matches = (task) => {
+      if (activeFilter === "active") return isTaskActive(task);
+      if (activeFilter === "queued") return isTaskQueued(task);
+      if (activeFilter === "open") return !isTaskFinished(task);
+      return isTaskFinished(task);
+    };
+    return tasks.filter(matches).sort((a, b) => taskPriority(a) - taskPriority(b));
+  }
+
+  function renderSinglePlansAndTasks(pid) {
+    const snap = app.settingsById[pid];
+    const frag = document.createDocumentFragment();
+    const { plans, tasks, counts, planEntries, defaultFilter } = computeProjectBoardData(snap);
+
+    if (!plans.length && !tasks.length) {
+      frag.appendChild(
+        el("section", { class: "section-block", "aria-labelledby": "sec-plans" }, [
+          el("div", { class: "section-header" }, [
+            el("h2", { class: "section-title", id: "sec-plans", text: t("section.plans") }),
+          ]),
+          el("p", { class: "task-empty-note", text: t("tasks.empty") }),
+        ])
+      );
+      return frag;
+    }
+
+    // ---- Plans Section ----
+    const showDonePlans = Boolean(app.showFinishedPlans[pid]) || counts.openPlans === 0;
+    const visiblePlanEntries = showDonePlans
+      ? planEntries
+      : planEntries.filter((e) => e.plan.status !== "done");
+
+    const plansSection = el("section", { class: "section-block", "aria-labelledby": "sec-plans" });
+    const plansHead = el("div", { class: "section-header" }, [
+      el("h2", { class: "section-title", id: "sec-plans", text: t("section.plans") }),
+      counts.donePlans > 0 && counts.openPlans > 0
+        ? el("button", {
+            type: "button",
+            class: "btn btn-sm btn-ghost",
+            "data-focus-id": pid + ":toggle-done-plans",
+            text: showDonePlans
+              ? t("tasks.hideFinishedPlans")
+              : t("tasks.showFinishedPlans", { n: counts.donePlans }),
+            onclick: () => {
+              app.showFinishedPlans[pid] = !showDonePlans;
+              render(pid + ":toggle-done-plans");
+            },
+          })
+        : null,
+    ]);
+    plansSection.appendChild(plansHead);
+
+    const overviewBar = el("div", { class: "overview-bar" }, [
+      el("div", { class: "overview-pills" }, [
+        el("span", { class: "badge badge-pill " + (counts.working > 0 ? "badge-green" : "badge-neutral") }, [
+          el("span", { class: "dot " + (counts.working > 0 ? "dot-green dot-pulse" : "dot-muted"), "aria-hidden": "true" }),
+          el("span", { text: tp("tasks.summaryWorking", counts.working) }),
+        ]),
+        counts.attention > 0
+          ? el("span", { class: "badge badge-pill badge-amber" }, [
+              el("span", { class: "dot dot-amber", "aria-hidden": "true" }),
+              el("span", { text: tp("tasks.summaryAttention", counts.attention) }),
+            ])
+          : null,
+        el("span", { class: "badge badge-pill badge-sky", text: tp("tasks.summaryQueued", counts.queued) }),
+        el("span", { class: "badge badge-pill badge-neutral", text: tp("tasks.summaryFinished", counts.finished) }),
+      ]),
+      el("p", { class: "overview-note", text: t("tasks.queuedExplain") }),
+    ]);
+    plansSection.appendChild(overviewBar);
+
+    if (visiblePlanEntries.length) {
+      const plansGrid = el("div", { class: "plans-grid" });
+      for (const entry of visiblePlanEntries) {
+        plansGrid.appendChild(renderPlanCard(pid, entry.plan, entry.allPlanTasks));
+      }
+      plansSection.appendChild(plansGrid);
+    }
+    frag.appendChild(plansSection);
+
+    // ---- Tasks Section ----
+    const activeFilter = app.taskFilter[pid] || defaultFilter;
+    const visibleTasks = filterAndSortTasks(tasks, activeFilter);
+
+    const tasksSection = el("section", { class: "section-block", "aria-labelledby": "sec-tasks-only" });
+    tasksSection.appendChild(
+      el("div", { class: "section-header" }, [
+        el("h2", { class: "section-title", id: "sec-tasks-only", text: t("section.tasksOnly") }),
+      ])
+    );
+
+    tasksSection.appendChild(
+      el("div", { class: "overview-bar" }, [
+        renderSegmentedTabs(pid, counts, activeFilter, t("section.tasksOnly")),
+        counts.attention > 0
+          ? el("span", { class: "attention-tag" }, [
+              el("span", { class: "dot dot-amber", "aria-hidden": "true" }),
+              el("span", { text: tp("tasks.summaryAttention", counts.attention) }),
+            ])
+          : null,
+      ])
+    );
+
+    if (!visibleTasks.length) {
+      tasksSection.appendChild(el("p", { class: "task-empty-note", text: taskTabEmptyText(activeFilter) }));
+    } else {
+      const tasksGrid = el("ul", { class: "tasks-grid" });
+      for (const task of visibleTasks) {
+        tasksGrid.appendChild(renderTaskCard(pid, snap, task));
+      }
+      tasksSection.appendChild(tasksGrid);
+    }
+    frag.appendChild(tasksSection);
+
+    return frag;
   }
 
   function renderTasksSection(pids, isMulti) {
@@ -2265,116 +2888,50 @@
         group.appendChild(el("h3", { class: "project-group-heading" }, bdiAuto(projectName(pid))));
       }
 
-      const plans = snap.plans || [];
-      const tasks = snap.tasks || [];
+      const { plans, tasks, counts, planEntries, defaultFilter } = computeProjectBoardData(snap);
       if (!plans.length && !tasks.length) {
         group.appendChild(el("p", { class: "card-note", text: t("tasks.empty") }));
         card.appendChild(group);
         continue;
       }
 
-      // A long-lived project has hundreds of finished tasks, and nothing on one can change: they stay behind a button.
-      const showFinished = Boolean(app.showFinished[pid]);
-      const finishedCount = tasks.filter((task) => FINISHED_STATES.has(task.state)).length;
-      const tasksByPlan = new Map();
-      for (const task of tasks) {
-        if (!showFinished && FINISHED_STATES.has(task.state)) continue;
-        if (!tasksByPlan.has(task.plan)) tasksByPlan.set(task.plan, []);
-        tasksByPlan.get(task.plan).push(task);
+      const activeFilter = app.taskFilter[pid] || defaultFilter;
+      const visibleTasks = filterAndSortTasks(tasks, activeFilter);
+
+      group.appendChild(
+        el("div", { class: "overview-bar" }, [
+          renderSegmentedTabs(pid, counts, activeFilter, t("section.tasks")),
+          counts.attention > 0
+            ? el("span", { class: "attention-tag" }, [
+                el("span", { class: "dot dot-amber", "aria-hidden": "true" }),
+                el("span", { text: tp("tasks.summaryAttention", counts.attention) }),
+              ])
+            : null,
+        ])
+      );
+
+      if (planEntries.length) {
+        const plansGrid = el("div", { class: "plans-grid" });
+        for (const entry of planEntries) {
+          plansGrid.appendChild(renderPlanCard(pid, entry.plan, entry.allPlanTasks));
+        }
+        group.appendChild(plansGrid);
       }
 
-      let shown = 0;
-      const renderedPlans = new Set();
-      for (const plan of plans) {
-        renderedPlans.add(plan.name);
-        const planTasks = tasksByPlan.get(plan.name) || [];
-        if (!showFinished && plan.status === "done" && !planTasks.length) continue;
-        shown += 1;
-        group.appendChild(renderPlanBlock(pid, snap, plan, planTasks));
+      if (!visibleTasks.length) {
+        group.appendChild(el("p", { class: "task-empty-note", text: taskTabEmptyText(activeFilter) }));
+      } else {
+        const tasksGrid = el("ul", { class: "tasks-grid" });
+        for (const task of visibleTasks) {
+          tasksGrid.appendChild(renderTaskCard(pid, snap, task));
+        }
+        group.appendChild(tasksGrid);
       }
-      for (const [planName, planTasks] of tasksByPlan.entries()) {
-        if (renderedPlans.has(planName)) continue;
-        shown += 1;
-        group.appendChild(
-          renderPlanBlock(
-            pid,
-            snap,
-            { name: planName, status: "open", skipDocs: false, canChangeDocs: false },
-            planTasks
-          )
-        );
-      }
-      if (!shown) {
-        group.appendChild(el("p", { class: "card-note", text: t("tasks.allFinished") }));
-      }
-      if (finishedCount || plans.some((plan) => plan.status === "done")) {
-        const focusId = pid + ":showFinished";
-        group.appendChild(
-          el("button", {
-            type: "button",
-            class: "btn btn-sm btn-ghost",
-            "aria-expanded": showFinished ? "true" : "false",
-            "data-focus-id": focusId,
-            text: showFinished ? t("tasks.hideFinished") : t("tasks.showFinished", { n: finishedCount }),
-            onclick: () => {
-              app.showFinished[pid] = !showFinished;
-              render(focusId);
-            },
-          })
-        );
-      }
+
       card.appendChild(group);
     }
 
     return card;
-  }
-
-  function renderPlanBlock(pid, snap, plan, planTasks) {
-    const skipKey = "planSkipDocs:" + plan.name;
-    const skipVal = effectiveFieldValue(pid, skipKey);
-    const skipMod = isFieldStagedFor(pid, skipKey);
-    const skipId = "plan-skip-" + pid + "-" + plan.name.replace(/[^a-zA-Z0-9_-]/g, "_");
-
-    const planCheck = el("label", { class: "check-label" + (!plan.canChangeDocs ? " is-disabled" : "") }, [
-      el("input", {
-        id: skipId,
-        type: "checkbox",
-        checked: Boolean(skipVal),
-        disabled: !plan.canChangeDocs,
-        "data-focus-id": pid + ":" + skipKey,
-        onchange: (e) => {
-          setProjectField(pid, skipKey, Boolean(e.target.checked));
-          render(pid + ":" + skipKey);
-        },
-      }),
-      el("span", { text: t("tasks.skipDocs") }),
-    ]);
-
-    const head = el("div", { class: "plan-head" }, [
-      el("div", { class: "plan-title-row" }, [
-        el("span", { class: "field-label", text: t("tasks.plan") }),
-        el("span", { class: "plan-name" }, bdiAuto(plan.name)),
-        el("span", {
-          class: "badge " + (plan.status === "done" ? "badge-active" : "badge-neutral"),
-          text: planStatusLabel(plan.status),
-        }),
-        skipMod ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
-      ]),
-      el("div", { class: "task-skip-item" }, [
-        planCheck,
-        !plan.canChangeDocs ? el("span", { class: "lock-reason", text: lockedReasonForPlanDocs(plan) }) : null,
-      ]),
-    ]);
-
-    const block = el("div", { class: "plan-block" }, [head]);
-    if (planTasks.length) {
-      const list = el("ul", { class: "task-list" });
-      for (const task of planTasks) {
-        list.appendChild(renderTaskCard(pid, snap, task));
-      }
-      block.appendChild(list);
-    }
-    return block;
   }
 
   function renderTaskCard(pid, snap, task) {
@@ -2389,15 +2946,37 @@
     const modified = [skipRevKey, skipDevKey, implModKey, implEffKey, revModKey, revEffKey].some((k) =>
       isFieldStagedFor(pid, k)
     );
+    const working = isTaskWorking(task);
+    const tone = taskVisualTone(task);
+    const expandKey = pid + ":" + task.id;
+    const expanded = modified || Boolean(app.expandedTasks[expandKey]);
 
     const stateBadgeCls =
-      task.state === "merged"
-        ? "badge-active"
-        : task.state === "blocked" || task.state === "ci_failed"
-        ? "badge-error"
-        : task.state === "asking"
-        ? "badge-paused"
+      tone === "implementing"
+        ? "badge-green"
+        : tone === "reviewing"
+        ? "badge-pink"
+        : tone === "merging"
+        ? "badge-cyan"
+        : tone === "merged"
+        ? "badge-green"
+        : tone === "error"
+        ? "badge-red"
+        : tone === "asking"
+        ? "badge-amber"
+        : tone === "waiting"
+        ? "badge-sky"
+        : tone === "in-flight"
+        ? "badge-accent"
         : "badge-neutral";
+
+    const liveDotCls =
+      tone === "reviewing" ? "dot-pink" : tone === "merging" ? "dot-cyan" : "dot-working";
+
+    const stateBadge = el("span", { class: "badge " + stateBadgeCls }, [
+      working ? el("span", { class: "dot " + liveDotCls + " dot-pulse", "aria-hidden": "true" }) : null,
+      el("span", { text: taskStateLabel(task.state) }),
+    ]);
 
     const kindBadge =
       task.kind === "docs"
@@ -2406,49 +2985,142 @@
         ? el("span", { class: "badge badge-accent", text: t("tasks.kindPipeline") })
         : null;
 
+    const prBadge =
+      task.pr !== null && task.pr !== undefined
+        ? el("span", { class: "task-pr-pill" }, bdiLtr("#" + task.pr))
+        : null;
+
+    const planChip = task.plan ? el("span", { class: "task-plan-chip", title: task.plan }, bdiAuto(task.plan)) : null;
+
+    const skipRevVal = Boolean(effectiveFieldValue(pid, skipRevKey));
+    const skipDevVal = Boolean(effectiveFieldValue(pid, skipDevKey));
+    const hasCustomModel =
+      effectiveFieldValue(pid, implModKey) !== "default" ||
+      effectiveFieldValue(pid, implEffKey) !== "default" ||
+      effectiveFieldValue(pid, revModKey) !== "default" ||
+      effectiveFieldValue(pid, revEffKey) !== "default";
+
+    const toggleFocusId = pid + ":toggle:" + task.id;
+    const toggleBtn = el("button", {
+      type: "button",
+      class: "btn btn-sm btn-ghost",
+      "aria-expanded": expanded ? "true" : "false",
+      "data-focus-id": toggleFocusId,
+      text: expanded ? t("tasks.hideSettings") : t("tasks.customize"),
+      onclick: () => {
+        app.expandedTasks[expandKey] = !expanded;
+        render(toggleFocusId);
+      },
+    });
+
     const head = el("div", { class: "task-head" }, [
-      el("div", { class: "task-title-row" }, [
-        el("span", { class: "task-name" }, bdiAuto(task.name)),
-        el("span", { class: "badge " + stateBadgeCls, text: taskStateLabel(task.state) }),
-        kindBadge,
-        modified ? el("span", { class: "badge badge-accent", text: t("field.modified") }) : null,
+      el("div", { class: "task-title-block" }, [
+        el("div", { class: "task-title-row" }, [
+          el("span", { class: "task-name" }, bdiAuto(task.name)),
+          stateBadge,
+          modified ? el("span", { class: "badge badge-pending", text: t("field.modified") }) : null,
+        ]),
+        el("div", { class: "task-meta-row" }, [
+          planChip,
+          prBadge,
+          kindBadge,
+          !expanded && hasCustomModel ? el("span", { class: "task-meta-pill", text: t("tasks.customModel") }) : null,
+          !expanded && skipRevVal ? el("span", { class: "task-meta-pill", text: t("tasks.skippedReviewer") }) : null,
+          !expanded && skipDevVal ? el("span", { class: "task-meta-pill", text: t("tasks.skippedDevops") }) : null,
+        ]),
       ]),
+      toggleBtn,
     ]);
 
-    // Task skips (reviewer, DevOps)
-    const skipsRow = el("div", { class: "task-skips" });
-    for (const s of [
-      { key: skipRevKey, label: t("tasks.skipReviewer"), allowed: Boolean(can.skipReviewer), reasonKey: "skipReviewer" },
-      { key: skipDevKey, label: t("tasks.skipDevops"), allowed: Boolean(can.skipDevops), reasonKey: "skipDevops" },
-    ]) {
-      const checked = Boolean(effectiveFieldValue(pid, s.key));
-      skipsRow.appendChild(
-        el("div", { class: "task-skip-item" }, [
-          el("label", { class: "check-label" + (!s.allowed ? " is-disabled" : "") }, [
-            el("input", {
-              type: "checkbox",
-              checked,
-              disabled: !s.allowed,
-              "data-focus-id": pid + ":" + s.key,
-              onchange: (e) => {
-                setProjectField(pid, s.key, Boolean(e.target.checked));
-                render(pid + ":" + s.key);
-              },
-            }),
-            el("span", { text: s.label }),
-          ]),
-          !s.allowed ? el("span", { class: "lock-reason", text: lockedReasonForTask(task, s.reasonKey) }) : null,
-        ])
+    // Live worker activity strip
+    let workerBanner = null;
+    if (working) {
+      if (task.worker) {
+        const modelText = task.worker.effort
+          ? task.worker.model + " (" + task.worker.effort + ")"
+          : task.worker.model;
+        workerBanner = el("div", { class: "working-strip is-" + tone }, [
+          el("span", { class: "dot " + liveDotCls + " dot-pulse", "aria-hidden": "true" }),
+          el("span", { class: "working-label", text: t("tasks.workerRunning") }),
+          el("span", { class: "working-sep", "aria-hidden": "true", text: "·" }),
+          el("span", { class: "working-role", text: roleLabel(task.worker.role) }),
+          el("span", { class: "working-sep", "aria-hidden": "true", text: "·" }),
+          el("span", { class: "working-model" }, bdiLtr(modelText)),
+        ]);
+      } else {
+        workerBanner = el("div", { class: "working-strip is-" + tone }, [
+          el("span", { class: "dot " + liveDotCls + " dot-pulse", "aria-hidden": "true" }),
+          el("span", { class: "working-label", text: t("tasks.workerRunningFallback") }),
+          el("span", { class: "working-sep", "aria-hidden": "true", text: "·" }),
+          el("span", { class: "working-role", text: roleLabel(inferredWorkerRole(task)) }),
+        ]);
+      }
+    }
+
+    // Waiting dependencies line
+    let waitingLine = null;
+    const deps = Array.isArray(task.waitingOn) ? task.waitingOn : [];
+    if (isTaskQueued(task) && deps.length > 0) {
+      const shownDeps = deps.slice(0, 2);
+      const extra = deps.length - shownDeps.length;
+      const depsFrag = document.createDocumentFragment();
+      shownDeps.forEach((name, idx) => {
+        if (idx > 0) depsFrag.appendChild(document.createTextNode(", "));
+        depsFrag.appendChild(bdiAuto(name));
+      });
+      if (extra > 0) {
+        depsFrag.appendChild(document.createTextNode(" "));
+        depsFrag.appendChild(el("span", { class: "task-deps-more", text: t("tasks.moreDeps", { n: extra }) }));
+      }
+      waitingLine = el(
+        "p",
+        { class: "dep-hint", title: deps.join(", ") },
+        tn("tasks.waitingOn", { deps: depsFrag })
       );
     }
 
-    // Per-task model & effort picks (implementer & reviewer)
-    const picksGrid = el("div", { class: "task-picks-grid" }, [
-      renderTaskRolePick(pid, snap, task, "implementer", Boolean(can.implementer)),
-      renderTaskRolePick(pid, snap, task, "reviewer", Boolean(can.reviewer)),
-    ]);
+    // Collapsible customization drawer
+    let drawer = null;
+    if (expanded) {
+      const skipsRow = el("div", { class: "task-skips" });
+      for (const s of [
+        { key: skipRevKey, label: t("tasks.skipReviewer"), allowed: Boolean(can.skipReviewer), reasonKey: "skipReviewer" },
+        { key: skipDevKey, label: t("tasks.skipDevops"), allowed: Boolean(can.skipDevops), reasonKey: "skipDevops" },
+      ]) {
+        const checked = Boolean(effectiveFieldValue(pid, s.key));
+        skipsRow.appendChild(
+          el("div", { class: "task-skip-item" }, [
+            el("label", { class: "checkbox-row" + (!s.allowed ? " is-disabled" : "") }, [
+              el("input", {
+                type: "checkbox",
+                checked,
+                disabled: !s.allowed,
+                "data-focus-id": pid + ":" + s.key,
+                onchange: (e) => {
+                  setProjectField(pid, s.key, Boolean(e.target.checked));
+                  render(pid + ":" + s.key);
+                },
+              }),
+              el("span", { text: s.label }),
+            ]),
+            !s.allowed ? el("span", { class: "lock-reason", text: lockedReasonForTask(task, s.reasonKey) }) : null,
+          ])
+        );
+      }
 
-    return el("li", { class: "task-card" + (modified ? " is-modified" : "") }, [head, skipsRow, picksGrid]);
+      const picksGrid = el("div", { class: "task-picks-grid" }, [
+        renderTaskRolePick(pid, snap, task, "implementer", Boolean(can.implementer)),
+        renderTaskRolePick(pid, snap, task, "reviewer", Boolean(can.reviewer)),
+      ]);
+
+      drawer = el("div", { class: "customize-drawer" }, [skipsRow, picksGrid]);
+    }
+
+    return el(
+      "li",
+      { class: "task-card tone-" + tone + (working ? " is-working" : "") + (modified ? " is-modified" : "") },
+      [head, workerBanner, waitingLine, drawer]
+    );
   }
 
   function renderTaskRolePick(pid, snap, task, role, allowed) {
@@ -2556,14 +3228,7 @@
   }
 
   // ---------- Read-only fixed details ----------
-  function renderFixedSection(pids, isMulti) {
-    const card = el("section", { class: "card", "aria-labelledby": "sec-fixed" });
-    card.appendChild(
-      el("div", { class: "card-head" }, [
-        el("h2", { class: "card-title", id: "sec-fixed", text: t("section.fixed") }),
-      ])
-    );
-
+  function renderFixedBody(pids, isMulti) {
     const container = el("div", { class: "fixed-project-list" });
     for (const pid of pids) {
       const fixed = app.settingsById[pid].fixed || {};
@@ -2620,19 +3285,30 @@
       );
       container.appendChild(block);
     }
+    return container;
+  }
 
-    card.appendChild(container);
+  function renderFixedSection(pids, isMulti) {
+    const card = el("section", { class: "card", "aria-labelledby": "sec-fixed" });
+    card.appendChild(
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", id: "sec-fixed", text: t("section.fixed") }),
+      ])
+    );
+    card.appendChild(renderFixedBody(pids, isMulti));
     return card;
   }
 
   // ---------- Save bar ----------
   function updateSaveBar() {
     const plan = buildApplyPlan();
+    const bar = $("save-bar");
     const status = $("save-bar-status");
     const saveBtn = $("save-btn");
     const discardBtn = $("discard-btn");
 
     if (plan.totalChanges > 0) {
+      bar.hidden = false;
       status.textContent = t("save.summary", {
         changes: tp("save.changesCount", plan.totalChanges),
         projects: tp("save.projectsCount", plan.projectCount),
@@ -2643,6 +3319,7 @@
       discardBtn.hidden = false;
       discardBtn.disabled = app.busy;
     } else {
+      bar.hidden = true;
       status.textContent = t("save.idle");
       status.classList.remove("has-changes");
       saveBtn.disabled = true;
@@ -2806,6 +3483,38 @@
         clearAllStaged();
         app.lastResults = null;
         navigateTo("#/");
+      });
+    });
+
+    $("nav-board-btn").addEventListener("click", () => {
+      const targetId = preferredBoardProjectId();
+      if (!targetId) return;
+      const hash = projectHashFor(targetId);
+      if (app.route.view === "single" && app.route.ids[0] === targetId) return;
+      confirmIfDirty(() => {
+        clearAllStaged();
+        app.lastResults = null;
+        navigateTo(hash);
+      });
+    });
+
+    $("nav-projects-btn").addEventListener("click", () => {
+      if (app.route.view === "home") return;
+      confirmIfDirty(() => {
+        clearAllStaged();
+        app.lastResults = null;
+        navigateTo("#/");
+      });
+    });
+
+    $("nav-multi-btn").addEventListener("click", () => {
+      if (app.route.view === "multi") return;
+      const projects = (app.state && app.state.projects) || [];
+      const answeringIds = projects.filter((p) => p.answered).map((p) => p.id);
+      confirmIfDirty(() => {
+        clearAllStaged();
+        app.lastResults = null;
+        navigateTo(multiHashFor(answeringIds));
       });
     });
 

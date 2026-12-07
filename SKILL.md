@@ -54,7 +54,7 @@ have been quiet too long. Each is replaced once without the user; if the new one
 waits for the user. A worker that has waited 15 minutes for the user's approval is told to go on without
 it, once per job, and keeps its work.
 
-A local settings dashboard (**T3 Workflow dashboard**) lets the user view and change a project's
+A local settings dashboard (**T3 Lineup**) lets the user view and change a project's
 controls, models, switches, paths and skips in a browser. Changes saved there wake the orchestrator
 and arrive in `next` as lines starting with `From the dashboard:`, which it reports in its next
 message.

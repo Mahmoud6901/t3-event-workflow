@@ -22,7 +22,7 @@ one up first, to state/backups in its data folder (a clone's own state/, else ~/
     ~/.t3/userdata/settings.json  OpenRouter models T3 does not list for goose (only while T3 is closed)
     Windows Startup folder    t3-workflow-watch.cmd: starts scripts/watch.py at logon, in place of t3-capacity-watch.cmd
     macOS / Linux             a LaunchAgent / a systemd user unit that does the same
-    Shortcut                  "T3 Workflow dashboard" on Desktop and Start menu (Windows), ~/Applications (macOS),
+    Shortcut                  "T3 Lineup" on Desktop and Start menu (Windows), ~/Applications (macOS),
                               or ~/.local/share/applications and Desktop (Linux), opening the dashboard with no console
 """
 import argparse
@@ -57,7 +57,8 @@ STARTUP = WIN_PROGRAMS / "Startup"  # Under the home folder.
 WATCH_ENTRY, OLD_WATCH_ENTRY = "t3-workflow-watch.cmd", "t3-capacity-watch.cmd"
 LAUNCH_AGENT, AGENT_LABEL = Path("Library/LaunchAgents/com.t3-workflow.watch.plist"), "com.t3-workflow.watch"  # macOS
 SYSTEMD_UNIT = Path(".config/systemd/user/t3-workflow-watch.service")  # Linux
-SHORTCUT_NAME = "T3 Workflow dashboard"
+SHORTCUT_NAME = "T3 Lineup"
+OLD_SHORTCUT_NAMES = ("T3 Workflow dashboard", "T3 Orbit")
 MAC_APP = Path("Applications") / f"{SHORTCUT_NAME}.app"  # Under the home folder.
 MAC_EXEC = "t3-workflow-dashboard"
 LINUX_APPLICATIONS = Path(".local/share/applications")
@@ -419,11 +420,12 @@ class Installer:
         return f"{manual} failed; run it yourself." if done.returncode else None
 
     # ---- dashboard shortcut ----------------------------------------------------
-    def windows_shortcut_paths(self):
-        """Desktop and Start Menu Programs .lnk paths. A test's --home folder always wins over Windows lookups."""
+    def _windows_shortcut_dirs(self):
         desktop = (None if self.custom_home else _windows_known_folder("Desktop")) or (self.home / WIN_DESKTOP)
         programs = (None if self.custom_home else _windows_known_folder("Programs")) or (self.home / WIN_PROGRAMS)
-        paths = [desktop / f"{SHORTCUT_NAME}.lnk", programs / f"{SHORTCUT_NAME}.lnk"]
+        return desktop, programs
+
+    def _unique_paths(self, paths):
         seen, unique = set(), []
         for path in paths:
             key = os.path.normcase(os.path.abspath(str(path)))
@@ -431,6 +433,16 @@ class Installer:
                 seen.add(key)
                 unique.append(path)
         return unique
+
+    def windows_shortcut_paths(self):
+        """Desktop and Start Menu Programs .lnk paths. A test's --home folder always wins over Windows lookups."""
+        desktop, programs = self._windows_shortcut_dirs()
+        return self._unique_paths([desktop / f"{SHORTCUT_NAME}.lnk", programs / f"{SHORTCUT_NAME}.lnk"])
+
+    def windows_legacy_shortcut_paths(self):
+        desktop, programs = self._windows_shortcut_dirs()
+        paths = [folder / f"{name}.lnk" for name in OLD_SHORTCUT_NAMES for folder in (desktop, programs)]
+        return self._unique_paths(paths)
 
     def windows_shortcut_spec(self):
         """(target, arguments, icon) for the Windows .lnk; holds no secret and no address."""
@@ -459,7 +471,7 @@ class Installer:
             "T3_SC_TARGET": target,
             "T3_SC_ARGS": args,
             "T3_SC_WORKDIR": str(ROOT),
-            "T3_SC_DESC": "Open the T3 event workflow settings dashboard",
+            "T3_SC_DESC": "Open T3 Lineup, the T3 event workflow dashboard",
             "T3_SC_ICON": f"{icon},0" if icon else "",
         }
         kwargs = {"capture_output": True, "text": True, "timeout": 30, "env": env}
@@ -478,7 +490,7 @@ class Installer:
         return None
 
     def mac_shortcut_files(self):
-        """Files inside ~/Applications/T3 Workflow dashboard.app: (path, bytes, executable)."""
+        """Files inside ~/Applications/T3 Lineup.app: (path, bytes, executable)."""
         app = self.home / MAC_APP
         plist = {
             "CFBundleName": SHORTCUT_NAME,
@@ -521,7 +533,7 @@ class Installer:
             "[Desktop Entry]",
             "Type=Application",
             f"Name={SHORTCUT_NAME}",
-            "Comment=Open the T3 event workflow settings dashboard",
+            "Comment=Open T3 Lineup, the T3 event workflow dashboard",
             f"Exec={desktop_quote(sys.executable)} {desktop_quote(INSTALL_SCRIPT)} dashboard --from-shortcut",
             "Terminal=false",
             "Categories=Development;Utility;",
@@ -531,18 +543,24 @@ class Installer:
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def set_shortcut(self, remove=False):
-        """Add or remove the 'T3 Workflow dashboard' shortcut. Best effort: failures return a note instead of aborting."""
+        """Add or remove the 'T3 Lineup' shortcut (and clean up older names). Best effort: failures return a note."""
         if WINDOWS:
             paths = self.windows_shortcut_paths()
+            legacy = self.windows_legacy_shortcut_paths()
             if remove:
                 errors = []
-                for path in paths:
+                for path in self._unique_paths([*paths, *legacy]):
                     try:
                         self.delete(path)
                     except OSError as error:
                         errors.append(str(error))
                 return f"Could not remove the {SHORTCUT_NAME} shortcut ({'; '.join(errors)})." if errors else None
             errors = []
+            for old_path in legacy:
+                try:
+                    self.delete(old_path)
+                except OSError:
+                    pass
             for path in paths:
                 if self._windows_lnk_matches(path):
                     continue
@@ -560,15 +578,25 @@ class Installer:
             return None
         if PLATFORM == "darwin":
             app, files = self.mac_shortcut_files()
+            legacy_apps = [self.home / "Applications" / f"{name}.app" for name in OLD_SHORTCUT_NAMES]
             if remove:
-                if app.exists():
-                    self.changed.append(str(app))
+                for target_app in [app, *legacy_apps]:
+                    if target_app.exists():
+                        self.changed.append(str(target_app))
+                        if not self.dry_run:
+                            try:
+                                shutil.rmtree(target_app)
+                            except OSError as error:
+                                return f"Could not remove {target_app}: {error}."
+                return None
+            for old_app in legacy_apps:
+                if old_app.exists():
+                    self.changed.append(str(old_app))
                     if not self.dry_run:
                         try:
-                            shutil.rmtree(app)
-                        except OSError as error:
-                            return f"Could not remove {app}: {error}."
-                return None
+                            shutil.rmtree(old_app)
+                        except OSError:
+                            pass
             try:
                 for path, data, executable in files:
                     self.write_raw(path, data, executable=executable)
@@ -626,7 +654,7 @@ class Installer:
                     return False
             except OSError:
                 return False
-            if quoted not in text or "dashboard" not in text:
+            if quoted not in text or "dashboard" not in text or f"Name={SHORTCUT_NAME}" not in text:
                 return False
         return True
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>T3 event workflow — Settings</title>
+  <title>T3 Lineup — Control</title>
   <meta name="theme-color" content="#000000">
   <meta name="color-scheme" content="dark light">
   <link rel="icon" type="image/svg+xml" href="mark.svg">
@@ -14,41 +14,77 @@
 <body>
   <a class="skip-link" href="#main" id="skip-link">Skip to content</a>
 
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="#/" id="brand-link">
-        <img src="mark.svg" width="28" height="28" alt="">
-        <span class="brand-name"><bdi dir="ltr">T3 event workflow</bdi></span>
-        <span class="brand-sub" id="brand-sub">Settings</span>
-      </a>
-      <div class="topbar-actions">
-        <span class="loaded-at" id="loaded-at" hidden></span>
-        <button type="button" class="btn btn-ghost" id="reload-btn" hidden>Reload</button>
-        <button type="button" class="btn btn-ghost" id="lang-btn" aria-label="Switch to Arabic">العربية</button>
-        <button type="button" class="icon-btn theme-toggle" id="theme-btn" aria-label="Switch to the light theme" title="Switch to the light theme">
-          <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="4.2"/>
-            <path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>
+  <div class="orbital-backdrop" aria-hidden="true">
+    <svg class="orbital-svg" viewBox="0 0 1440 1200" preserveAspectRatio="xMidYMin slice" fill="none">
+      <defs>
+        <radialGradient id="orbGlow" cx="72%" cy="85%" r="55%">
+          <stop offset="0%" stop-color="#3a2f7a" stop-opacity="0.24"/>
+          <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <rect width="1440" height="1200" fill="url(#orbGlow)"/>
+      <g stroke="#2a2a38" stroke-width="1" opacity="0.55">
+        <ellipse cx="720" cy="420" rx="680" ry="210" transform="rotate(-14 720 420)"/>
+        <ellipse cx="720" cy="460" rx="600" ry="180" transform="rotate(-14 720 460)"/>
+        <ellipse cx="720" cy="500" rx="520" ry="152" transform="rotate(-14 720 500)"/>
+        <ellipse cx="720" cy="540" rx="440" ry="124" transform="rotate(-14 720 540)"/>
+        <ellipse cx="720" cy="580" rx="360" ry="96" transform="rotate(-14 720 580)"/>
+        <ellipse cx="720" cy="620" rx="280" ry="70" transform="rotate(-14 720 620)"/>
+      </g>
+      <ellipse cx="720" cy="420" rx="680" ry="210" transform="rotate(-14 720 420)" stroke="#6a5ce8" stroke-width="1.2" opacity="0.28"/>
+      <circle cx="1180" cy="240" r="3.5" fill="#7868ec" opacity="0.8"/>
+      <circle cx="290" cy="310" r="3" fill="#22d3ee" opacity="0.7"/>
+      <circle cx="960" cy="590" r="2.5" fill="#fbbf24" opacity="0.65"/>
+      <circle cx="480" cy="640" r="2.5" fill="#f472b6" opacity="0.6"/>
+    </svg>
+  </div>
+
+  <div class="app-frame">
+    <header class="topbar">
+      <div class="brand-group">
+        <a class="brand" href="#/" id="brand-link">
+          <img class="brand-mark" src="mark.svg" width="28" height="28" alt="">
+          <span class="brand-titles">
+            <span class="brand-name"><bdi dir="ltr">T3 Lineup</bdi></span>
+            <span class="brand-sub" id="brand-sub">Control</span>
+          </span>
+        </a>
+        <nav class="nav-pills" id="nav-pills" aria-label="Workspace views" hidden>
+          <button type="button" class="nav-pill" id="nav-board-btn">Board</button>
+          <button type="button" class="nav-pill" id="nav-projects-btn">Projects</button>
+          <button type="button" class="nav-pill" id="nav-multi-btn">Edit several</button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <span class="last-loaded" id="loaded-at" hidden></span>
+        <button type="button" class="btn" id="reload-btn" hidden>
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"/>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
           </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M20 14.6A8.2 8.2 0 0 1 9.4 4a8.2 8.2 0 1 0 10.6 10.6Z"/>
+          <span id="reload-btn-text">Reload</span>
+        </button>
+        <button type="button" class="btn btn-lang" id="lang-btn" aria-label="Switch to Arabic">العربية</button>
+        <button type="button" class="theme-toggle" id="theme-btn" aria-label="Switch to the light theme" title="Switch to the light theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/>
           </svg>
         </button>
       </div>
-    </div>
-  </header>
+    </header>
 
-  <main id="main" class="main" tabindex="-1">
-    <div class="loading-box" id="loading-box">Loading…</div>
-  </main>
+    <main id="main" class="main" tabindex="-1">
+      <div class="loading-box" id="loading-box">Loading…</div>
+    </main>
+  </div>
 
   <div class="save-bar" id="save-bar" hidden>
-    <div class="save-bar-inner">
-      <p class="save-bar-status" id="save-bar-status"></p>
-      <div class="save-bar-actions">
-        <button type="button" class="btn btn-ghost" id="discard-btn" hidden>Discard</button>
-        <button type="button" class="btn btn-primary" id="save-btn" disabled>Save</button>
-      </div>
+    <p class="save-bar-status" id="save-bar-status"></p>
+    <div class="save-bar-actions">
+      <button type="button" class="btn btn-ghost" id="discard-btn" hidden>Discard</button>
+      <button type="button" class="btn btn-primary" id="save-btn" disabled>Save</button>
     </div>
   </div>
 

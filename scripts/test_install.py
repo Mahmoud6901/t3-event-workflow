@@ -339,8 +339,11 @@ class InstallTests(unittest.TestCase):
     def test_windows_shortcut_lifecycle_dry_run_upgrade_and_failure_note(self):
         with patch.object(install, "WINDOWS", True), \
                 patch.object(install.shutil, "which", lambda name: "C:/Windows/System32/powershell.exe" if name == "powershell" else None):
-            desktop = self.home / "Desktop" / "T3 Workflow dashboard.lnk"
-            programs = self.home / install.WIN_PROGRAMS / "T3 Workflow dashboard.lnk"
+            desktop = self.home / "Desktop" / f"{install.SHORTCUT_NAME}.lnk"
+            programs = self.home / install.WIN_PROGRAMS / f"{install.SHORTCUT_NAME}.lnk"
+            legacy_desktop = self.home / "Desktop" / "T3 Workflow dashboard.lnk"
+            legacy_desktop.parent.mkdir(parents=True, exist_ok=True)
+            legacy_desktop.write_bytes(b"old")
             # Dry run reports what would change and writes nothing (nor calls PowerShell).
             self.ps_calls.clear()
             dry = install.Installer(self.home, dry_run=True)
@@ -352,8 +355,10 @@ class InstallTests(unittest.TestCase):
             self.assertFalse(programs.exists())
             self.assertFalse(dict(install.Installer(self.home).status())[f"Dashboard shortcut ({install.SHORTCUT_NAME})"])
 
-            # Install creates both .lnk files with the command and icon, holding no secret or address.
+            # Install creates both .lnk files with the command and icon, holding no secret or address,
+            # and removes the legacy shortcut name.
             note = self.run_installer("install")
+            self.assertFalse(legacy_desktop.exists())
             self.assertTrue(desktop.is_file())
             self.assertTrue(programs.is_file())
             self.assertEqual(len(self.ps_calls), 2)
@@ -426,8 +431,8 @@ class InstallTests(unittest.TestCase):
         with patch.object(install, "WINDOWS", True), \
                 patch.object(install, "_windows_known_folder", side_effect=AssertionError("must not query Windows")):
             paths = install.Installer(self.home, custom_home=True).windows_shortcut_paths()
-        self.assertEqual(paths, [self.home / "Desktop" / "T3 Workflow dashboard.lnk",
-                                 self.home / install.WIN_PROGRAMS / "T3 Workflow dashboard.lnk"])
+        self.assertEqual(paths, [self.home / "Desktop" / f"{install.SHORTCUT_NAME}.lnk",
+                                 self.home / install.WIN_PROGRAMS / f"{install.SHORTCUT_NAME}.lnk"])
         # With custom_home=False, SHGetKnownFolderPath is used first (mocked through ctypes).
         fake_ptr_values = {
             "Desktop": str(moved_desktop),
@@ -450,7 +455,7 @@ class InstallTests(unittest.TestCase):
                 patch.object(ctypes, "windll", fake_windll, create=True), \
                 patch.object(ctypes, "wstring_at", lambda v: fake_ptr_values["Desktop" if v == 1 else "Programs"]):
             paths = install.Installer(self.home, custom_home=False).windows_shortcut_paths()
-        self.assertEqual(paths, [moved_desktop / "T3 Workflow dashboard.lnk", moved_programs / "T3 Workflow dashboard.lnk"])
+        self.assertEqual(paths, [moved_desktop / f"{install.SHORTCUT_NAME}.lnk", moved_programs / f"{install.SHORTCUT_NAME}.lnk"])
         self.assertEqual(freed, [1, 2])
         # When SHGetKnownFolderPath fails, User Shell Folders via winreg is used.
         reg_desktop = self.home / "RegDesktop"
@@ -475,11 +480,11 @@ class InstallTests(unittest.TestCase):
                 patch.object(ctypes, "windll", broken_windll, create=True), \
                 patch.dict(sys.modules, {"winreg": fake_winreg}):
             paths = install.Installer(self.home, custom_home=False).windows_shortcut_paths()
-        self.assertEqual(paths, [reg_desktop / "T3 Workflow dashboard.lnk", reg_programs / "T3 Workflow dashboard.lnk"])
+        self.assertEqual(paths, [reg_desktop / f"{install.SHORTCUT_NAME}.lnk", reg_programs / f"{install.SHORTCUT_NAME}.lnk"])
 
     def test_macos_shortcut_lifecycle_dry_run_upgrade_and_failure_note(self):
         with patch.object(install, "WINDOWS", False), patch.object(install, "PLATFORM", "darwin"):
-            app = self.home / "Applications" / "T3 Workflow dashboard.app"
+            app = self.home / "Applications" / f"{install.SHORTCUT_NAME}.app"
             plist_path = app / "Contents" / "Info.plist"
             exec_path = app / "Contents" / "MacOS" / install.MAC_EXEC
             # Dry run reports files and creates nothing.

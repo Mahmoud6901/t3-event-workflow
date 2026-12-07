@@ -1,13 +1,16 @@
 {
   "en": {
-    "app.title": "T3 event workflow — Settings",
-    "app.subtitle": "Settings",
+    "app.title": "T3 Lineup — Control",
+    "app.subtitle": "Control",
     "app.skipToContent": "Skip to content",
 
+    "nav.board": "Board",
     "nav.home": "Projects",
     "nav.multi": "Edit several projects",
+    "nav.multiShort": "Edit several",
+    "nav.viewsLabel": "Workspace views",
     "nav.reload": "Reload",
-    "nav.loadedAt": "Loaded at {time}",
+    "nav.loadedAt": "Last loaded {time}",
     "nav.langSwitch": "العربية",
     "nav.langSwitchLabel": "Switch to Arabic",
     "nav.themeToLight": "Switch to the light theme",
@@ -26,7 +29,7 @@
     "msg.projectNotFound.title": "Project not found",
 
     "home.title": "Projects",
-    "home.intro": "Open one project to change its settings, or edit several projects together.",
+    "home.intro": "Open one project to monitor its live board and settings, or edit several projects together.",
     "home.openProject": "Open",
     "home.noAnswer": "Did not answer",
 
@@ -34,6 +37,12 @@
     "state.paused": "Paused",
     "state.stopped": "Stopped",
     "state.mixed": "Mixed",
+
+    "summary.t3Code": "T3 Code",
+    "summary.running": "Running",
+    "summary.connected": "Connected",
+    "summary.currentState": "Current state",
+    "summary.activeWorkers": "Active workers",
 
     "multi.title": "Several projects",
     "multi.chooseLabel": "Chosen projects",
@@ -48,6 +57,11 @@
     "multi.mixedHint": "Fields where chosen projects differ show \"Mixed\" and keep each project's own value unless you change them.",
 
     "section.controls": "Controls",
+    "section.plans": "Plans",
+    "section.tasksOnly": "Tasks",
+    "section.modelsAndSwitches": "Models & Switches",
+    "section.otherAndDetails": "Other Settings & Project Details",
+
     "controls.stateLabel": "State",
     "controls.activate": "Activate",
     "controls.pause": "Pause",
@@ -125,10 +139,47 @@
 
     "section.tasks": "Plans and tasks",
     "tasks.empty": "No plans or tasks in this project yet.",
-    "tasks.allFinished": "Every plan and task here is finished.",
-    "tasks.showFinished": "Show finished plans and tasks ({n})",
-    "tasks.hideFinished": "Hide finished plans and tasks",
-    "tasks.plan": "Plan",
+    "tasks.summaryWorking": {
+      "one": "1 working now",
+      "other": "{n} working now"
+    },
+    "tasks.summaryAttention": {
+      "one": "1 needs attention",
+      "other": "{n} need attention"
+    },
+    "tasks.summaryQueued": {
+      "one": "1 queued",
+      "other": "{n} queued"
+    },
+    "tasks.summaryFinished": {
+      "one": "1 finished",
+      "other": "{n} finished"
+    },
+    "tasks.queuedExplain": "T3 Code only shows active worker threads. Queued tasks wait here until earlier tasks finish.",
+    "tasks.tabActive": "Active ({n})",
+    "tasks.tabQueued": "Queued ({n})",
+    "tasks.tabOpen": "All open ({n})",
+    "tasks.tabFinished": "Finished ({n})",
+    "tasks.emptyActive": "No tasks are actively running right now.",
+    "tasks.emptyQueued": "No tasks are waiting in the queue.",
+    "tasks.emptyOpen": "Every plan and task here is finished.",
+    "tasks.emptyFinished": "No finished plans or tasks yet.",
+    "tasks.showFinishedPlans": "Show finished ({n})",
+    "tasks.hideFinishedPlans": "Hide finished",
+    "tasks.workerRunning": "Working now",
+    "tasks.workerRunningFallback": "Running in T3 Code",
+    "tasks.waitingOn": "Waiting on {deps}",
+    "tasks.moreDeps": "+{n} more",
+    "tasks.planProgress": "{done}/{total} done",
+    "tasks.planRunning": "Running",
+    "tasks.planReviewing": "Reviewing",
+    "tasks.planMerging": "Merging",
+    "tasks.planAttention": "Needs attention",
+    "tasks.customize": "Customize",
+    "tasks.hideSettings": "Hide",
+    "tasks.customModel": "Custom model",
+    "tasks.skippedReviewer": "Reviewer skipped",
+    "tasks.skippedDevops": "DevOps skipped",
     "tasks.skipDocs": "Skip docs worker for this plan",
     "tasks.skipReviewer": "Skip reviewer",
     "tasks.skipDevops": "Skip DevOps",
@@ -245,14 +296,17 @@
     "leave.discard": "Discard and continue"
   },
   "ar": {
-    "app.title": "T3 event workflow — الإعدادات",
-    "app.subtitle": "الإعدادات",
+    "app.title": "T3 Lineup — لوحة التحكم",
+    "app.subtitle": "لوحة التحكم",
     "app.skipToContent": "انتقل إلى المحتوى",
 
+    "nav.board": "اللوحة",
     "nav.home": "المشاريع",
     "nav.multi": "تعديل عدة مشاريع",
+    "nav.multiShort": "عدة مشاريع",
+    "nav.viewsLabel": "عروض مساحة العمل",
     "nav.reload": "إعادة التحميل",
-    "nav.loadedAt": "تم التحميل في {time}",
+    "nav.loadedAt": "آخر تحميل {time}",
     "nav.langSwitch": "English",
     "nav.langSwitchLabel": "التبديل إلى الإنجليزية",
     "nav.themeToLight": "التبديل إلى الوضع الفاتح",
@@ -271,7 +325,7 @@
     "msg.projectNotFound.title": "المشروع غير موجود",
 
     "home.title": "المشاريع",
-    "home.intro": "افتح مشروعًا لتعديل إعداداته، أو عدّل عدة مشاريع معًا.",
+    "home.intro": "افتح مشروعًا لمتابعة لوحته المباشرة وإعداداته، أو عدّل عدة مشاريع معًا.",
     "home.openProject": "فتح",
     "home.noAnswer": "لم يستجب",
 
@@ -279,6 +333,12 @@
     "state.paused": "متوقف مؤقتًا",
     "state.stopped": "متوقف",
     "state.mixed": "مختلف",
+
+    "summary.t3Code": "T3 Code",
+    "summary.running": "يعمل",
+    "summary.connected": "متصل",
+    "summary.currentState": "الحالة الحالية",
+    "summary.activeWorkers": "العمّال النشطون",
 
     "multi.title": "عدة مشاريع",
     "multi.chooseLabel": "المشاريع المختارة",
@@ -297,6 +357,11 @@
     "multi.mixedHint": "الحقول التي تختلف فيها المشاريع المختارة تظهر بوسم «مختلف»، ويحتفظ كل مشروع بقيمته ما لم تغيّرها.",
 
     "section.controls": "التحكّم",
+    "section.plans": "الخطط",
+    "section.tasksOnly": "المهام",
+    "section.modelsAndSwitches": "النماذج والمفاتيح",
+    "section.otherAndDetails": "إعدادات أخرى وتفاصيل المشروع",
+
     "controls.stateLabel": "الحالة",
     "controls.activate": "تفعيل",
     "controls.pause": "إيقاف مؤقت",
@@ -378,10 +443,63 @@
 
     "section.tasks": "الخطط والمهام",
     "tasks.empty": "لا توجد خطط أو مهام في هذا المشروع بعد.",
-    "tasks.allFinished": "كل الخطط والمهام هنا مكتملة.",
-    "tasks.showFinished": "إظهار الخطط والمهام المكتملة ({n})",
-    "tasks.hideFinished": "إخفاء الخطط والمهام المكتملة",
-    "tasks.plan": "الخطة",
+    "tasks.summaryWorking": {
+      "zero": "لا عمّال يعملون الآن",
+      "one": "عامل واحد يعمل الآن",
+      "two": "عاملان يعملان الآن",
+      "few": "{n} عمّال يعملون الآن",
+      "many": "{n} عاملًا يعملون الآن",
+      "other": "{n} عامل يعمل الآن"
+    },
+    "tasks.summaryAttention": {
+      "zero": "لا مهام تحتاج انتباهك",
+      "one": "مهمة واحدة تحتاج انتباهك",
+      "two": "مهمتان تحتاجان انتباهك",
+      "few": "{n} مهام تحتاج انتباهك",
+      "many": "{n} مهمة تحتاج انتباهك",
+      "other": "{n} مهمة تحتاج انتباهك"
+    },
+    "tasks.summaryQueued": {
+      "zero": "لا مهام في الانتظار",
+      "one": "مهمة واحدة في الانتظار",
+      "two": "مهمتان في الانتظار",
+      "few": "{n} مهام في الانتظار",
+      "many": "{n} مهمة في الانتظار",
+      "other": "{n} مهمة في الانتظار"
+    },
+    "tasks.summaryFinished": {
+      "zero": "لا مهام مكتملة",
+      "one": "مهمة واحدة مكتملة",
+      "two": "مهمتان مكتملتان",
+      "few": "{n} مهام مكتملة",
+      "many": "{n} مهمة مكتملة",
+      "other": "{n} مهمة مكتملة"
+    },
+    "tasks.queuedExplain": "يعرض T3 Code محادثات للعمّال النشطين فقط، بينما تبقى المهام في الانتظار هنا حتى تكتمل المهام السابقة لها.",
+    "tasks.tabActive": "النشطة ({n})",
+    "tasks.tabQueued": "في الانتظار ({n})",
+    "tasks.tabOpen": "كل المفتوحة ({n})",
+    "tasks.tabFinished": "المكتملة ({n})",
+    "tasks.emptyActive": "لا توجد مهام قيد العمل حاليًا.",
+    "tasks.emptyQueued": "لا توجد مهام في قائمة الانتظار.",
+    "tasks.emptyOpen": "كل الخطط والمهام هنا مكتملة.",
+    "tasks.emptyFinished": "لا توجد خطط أو مهام مكتملة بعد.",
+    "tasks.showFinishedPlans": "عرض المكتملة ({n})",
+    "tasks.hideFinishedPlans": "إخفاء المكتملة",
+    "tasks.workerRunning": "يعمل الآن",
+    "tasks.workerRunningFallback": "يعمل في T3 Code",
+    "tasks.waitingOn": "تنتظر: {deps}",
+    "tasks.moreDeps": "+{n} أخرى",
+    "tasks.planProgress": "{done}/{total} مكتملة",
+    "tasks.planRunning": "قيد العمل",
+    "tasks.planReviewing": "قيد المراجعة",
+    "tasks.planMerging": "قيد الدمج",
+    "tasks.planAttention": "يحتاج انتباهك",
+    "tasks.customize": "تخصيص",
+    "tasks.hideSettings": "إخفاء",
+    "tasks.customModel": "نموذج مخصّص",
+    "tasks.skippedReviewer": "تخطّي المُراجِع",
+    "tasks.skippedDevops": "تخطّي DevOps",
     "tasks.skipDocs": "تخطّي عامل التوثيق لهذه الخطة",
     "tasks.skipReviewer": "تخطّي المُراجِع",
     "tasks.skipDevops": "تخطّي DevOps",

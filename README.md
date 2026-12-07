@@ -136,8 +136,8 @@ stops the dashboard server and removes it all again. Every file it edits is back
 | Windows Startup folder | `t3-workflow-watch.cmd`, which starts the watcher at logon |
 | `~/Library/LaunchAgents/com.t3-workflow.watch.plist` (macOS) | The same, as a LaunchAgent |
 | `~/.config/systemd/user/t3-workflow-watch.service` (Linux) | The same, as a systemd user unit, enabled with `systemctl --user enable` |
-| Desktop and Start menu Programs (Windows) | `T3 Workflow dashboard.lnk`, a shortcut that opens the settings dashboard with no console window |
-| `~/Applications/T3 Workflow dashboard.app` (macOS) | The same, as an app bundle |
+| Desktop and Start menu Programs (Windows) | `T3 Lineup.lnk`, a shortcut that opens the settings dashboard with no console window |
+| `~/Applications/T3 Lineup.app` (macOS) | The same, as an app bundle |
 | `~/.local/share/applications/t3-workflow-dashboard.desktop` (Linux) | The same, as a desktop entry (plus an executable copy on the desktop when a desktop folder exists) |
 
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
@@ -240,7 +240,7 @@ projects differ show **Mixed** and keep each project's own value unless you chan
 - **One Save:** clicking **Save** opens **Review changes** first to show what will change (and any
   warnings or refused changes) before **Confirm and save**.
 
-Open it from the **T3 Workflow dashboard** shortcut, by running `t3-workflow dashboard`, or at the
+Open it from the **T3 Lineup** shortcut, by running `t3-workflow dashboard`, or at the
 address `t3-workflow status` shows once your browser is unlocked. It is available in English and
 Arabic (`العربية`) with light and dark themes, runs only on this computer, and everything it does can
 also be done by telling the orchestrator.

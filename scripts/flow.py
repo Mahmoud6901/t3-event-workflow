@@ -1180,8 +1180,33 @@ class Flow:
                   "docs": docs_on(state, name), "skipDocs": bool(plan.get("skipDocs")),
                   "canChangeDocs": can_change_plan_docs(state, name)}
                  for name, plan in state["plans"].items()]
+
+        def active_worker(task):
+            if task["state"] in FINISHED:
+                return None
+            ptr = {"implementing": "implementer", "reviewing": "reviewer", "merging": "devops"}.get(task["state"])
+            w = state["workers"].get(task.get(ptr)) if ptr else None
+            if not (w and w.get("state") == "working"):
+                w = next((cand for cand in state["workers"].values()
+                          if cand.get("state") == "working" and cand.get("task") == task["id"]), None)
+            if not w:
+                return None
+            return {"role": w["role"], "model": w["model"], "effort": w.get("effort")}
+
+        def waiting_on(task):
+            if task["state"] != "waiting":
+                return []
+            deps = [state["tasks"][a]["task"] for a in (task.get("after") or [])
+                    if a in state["tasks"] and state["tasks"][a]["state"] not in FINISHED]
+            plan = state["plans"].get(task["plan"]) or {}
+            for p in plan.get("dependsOn") or []:
+                if p in state["plans"] and state["plans"][p]["status"] != "done" and p not in deps:
+                    deps.append(p)
+            return deps
+
         tasks = [{"id": t["id"], "name": t["task"], "plan": t["plan"], "state": t["state"],
-                  "kind": t.get("kind", "task"), "skips": list(t.get("skips") or []),
+                  "kind": t.get("kind", "task"), "pr": t.get("pr"), "worker": active_worker(t),
+                  "waitingOn": waiting_on(t), "skips": list(t.get("skips") or []),
                   "picks": {role: {k: v for k, v in tp.items() if k in ("model", "effort")}
                             for role, tp in (t.get("picks") or {}).items()},
                   "canChange": {"skipReviewer": can_change_task_skip(state, t, "reviewer"),

@@ -170,8 +170,8 @@ Tell the user:
   does not run.
 - that T3 Code's mobile app can alert them when this thread finishes a turn or needs them, as the
   README's [alerts on your phone](../README.md#alerts-on-your-phone) says
-- that the settings dashboard is at `dashboard` (from `init`), and opens from the **T3 Workflow
-  dashboard** shortcut
+- that the settings dashboard is at `dashboard` (from `init`), and opens from the **T3 Lineup**
+  shortcut
 
 Never ask the user to switch your model.
 

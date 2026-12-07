@@ -3815,10 +3815,72 @@ class FlowTests(unittest.TestCase):
             (task,) = snap["tasks"]
             self.assertEqual((task["id"], task["name"], task["plan"], task["state"], task["kind"]),
                              ("t1", "Fix login", "M30", "implementing", "task"))
+            self.assertIsNone(task["pr"])
+            self.assertEqual(task["worker"]["role"], "implementer")
+            self.assertIn(task["worker"]["model"], flow.PAIR)
+            self.assertTrue(task["worker"]["effort"])
+            self.assertEqual(task["waitingOn"], [])
             self.assertEqual(task["skips"], ["devops"])
             self.assertEqual(task["picks"], {"reviewer": {"model": "gemini-4-neon", "effort": "medium"}})
             self.assertEqual(task["canChange"], {"skipReviewer": True, "skipDevops": True,
                                                  "implementer": True, "reviewer": True})
+        finally:
+            engine.close()
+
+    def test_settings_reports_active_worker_pr_and_waiting_dependencies(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.assertTrue(self.orchestrator("queue_set", noSpec="Direct test plan.", plans=[
+            {"plan": "M30", "owns": ["src/"], "tasks": [
+                {"task": "Core API", "brief": "Build API."},
+                {"task": "UI wiring", "brief": "Call API.", "after": ["Core API"]},
+            ]},
+            {"plan": "M31", "owns": ["web/"], "dependsOn": ["M30"], "tasks": [
+                {"task": "Polish", "brief": "Polish UI."},
+            ]},
+        ])["ok"])
+        (impl,) = self.start()
+        ws, toks, trees = self.implement(impl, "export const api = 1;\n", 42)
+        self.assertTrue(self.worker("pr", ws, toks, "--pr", "42", path=trees)["ok"])
+        self.end(impl)
+        (rev,) = self.start()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            snap = engine.settings(PROJECT)
+            by_name = {t["name"]: t for t in snap["tasks"]}
+            self.assertEqual(by_name["Core API"]["state"], "reviewing")
+            self.assertEqual(by_name["Core API"]["pr"], 42)
+            self.assertEqual(by_name["Core API"]["worker"]["role"], "reviewer")
+            self.assertEqual(by_name["Core API"]["waitingOn"], [])
+            self.assertEqual(by_name["UI wiring"]["state"], "waiting")
+            self.assertIsNone(by_name["UI wiring"]["worker"])
+            self.assertEqual(by_name["UI wiring"]["waitingOn"], ["Core API"])
+            self.assertEqual(by_name["Polish"]["state"], "waiting")
+            self.assertIsNone(by_name["Polish"]["worker"])
+            self.assertEqual(by_name["Polish"]["waitingOn"], ["M30"])
+        finally:
+            engine.close()
+        self.green(git(trees, "rev-parse", "HEAD"))
+        self.approve(rev, trees)
+        self.end(rev)
+        (dev,) = self.start()
+        self.assertEqual(self.worker("take", *worker_command(dev))["job"], "merge")
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            by_name = {t["name"]: t for t in engine.settings(PROJECT)["tasks"]}
+            self.assertEqual(by_name["Core API"]["state"], "merging")
+            self.assertEqual(by_name["Core API"]["worker"]["role"], "devops")
+        finally:
+            engine.close()
+        self.assertTrue(self.worker("merge", *worker_command(dev))["ok"])
+        self.end(dev)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        try:
+            by_name = {t["name"]: t for t in engine.settings(PROJECT)["tasks"]}
+            self.assertEqual(by_name["Core API"]["state"], "merged")
+            self.assertIsNone(by_name["Core API"]["worker"])
+            self.assertEqual(by_name["Core API"]["pr"], 42)
+            self.assertEqual(by_name["UI wiring"]["waitingOn"], [])
         finally:
             engine.close()
 
