@@ -197,3 +197,61 @@ class GitHub:
         """The reviewer's approval: t3/review success on exactly this commit."""
         self.api("POST", f"repos/{self.repo}/statuses/{sha}",
                  {"state": "success", "context": REVIEW_CONTEXT, "description": description})
+
+    def passed_checks(self, sha):
+        """Sorted names of check runs whose latest completed run on sha passed, excluding t3/review."""
+        runs = (self.api("GET", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100") or {}).get("check_runs") or []
+        latest = {}
+        for item in sorted(runs, key=lambda r: r.get("started_at") or ""):
+            if item.get("status") != "completed":
+                latest[item["name"]] = "pending"
+            else:
+                latest[item["name"]] = "success" if item.get("conclusion") in {"success", "neutral", "skipped"} else "failure"
+        return sorted(name for name, state in latest.items() if state == "success" and name != REVIEW_CONTEXT)
+
+    def label(self, number, name):
+        """Attach a label to PR #number (GitHub creates the label automatically if it does not exist yet)."""
+        self.api("POST", f"repos/{self.repo}/issues/{number}/labels", {"labels": [name]})
+
+    def trigger_ci(self, branch, workflow="ci.yml"):
+        """Trigger CI once on branch when CI is turned back on. Tries workflow_dispatch on ci.yml first; falls back
+        to inspecting or rerunning the latest workflow run on branch."""
+        try:
+            self.api("POST", f"repos/{self.repo}/actions/workflows/{workflow}/dispatches", {"ref": branch})
+            return {"status": "dispatched", "workflow": workflow}
+        except Failed as error:
+            if error.status not in {404, 422}:
+                raise
+            runs = (self.api("GET", f"repos/{self.repo}/actions/runs?branch={branch}&per_page=5") or {}).get("workflow_runs") or []
+            if not runs:
+                return {"status": "unavailable", "reason": str(error)}
+            latest = runs[0]
+            name = latest.get("name") or workflow
+            if latest.get("status") == "completed" and latest.get("conclusion") not in {"success", "neutral", "skipped", None}:
+                return {"status": "failed", "workflow": name, "runId": latest.get("id"), "url": latest.get("html_url"),
+                        "conclusion": latest.get("conclusion")}
+            try:
+                self.api("POST", f"repos/{self.repo}/actions/runs/{latest['id']}/rerun")
+                return {"status": "rerun", "workflow": name, "runId": latest.get("id")}
+            except Failed as rerun_error:
+                return {"status": "unavailable", "reason": str(rerun_error)}
+
+    def branch_ci(self, branch, required=()):
+        """Current CI status on branch: {status: passed|failed|pending, failed: [...]}."""
+        if required:
+            found = self.checks(branch, required)
+            failed = [name for name, state in found.items() if state == "failure"]
+            if failed:
+                return {"status": "failed", "failed": failed}
+            if any(state in {"pending", "missing"} for state in found.values()):
+                return {"status": "pending", "failed": []}
+            return {"status": "passed", "failed": []}
+        runs = (self.api("GET", f"repos/{self.repo}/actions/runs?branch={branch}&per_page=5") or {}).get("workflow_runs") or []
+        if not runs:
+            return {"status": "pending", "failed": []}
+        latest = runs[0]
+        if latest.get("status") != "completed":
+            return {"status": "pending", "failed": []}
+        if latest.get("conclusion") in {"success", "neutral", "skipped"}:
+            return {"status": "passed", "failed": []}
+        return {"status": "failed", "failed": [latest.get("name") or "ci"]}

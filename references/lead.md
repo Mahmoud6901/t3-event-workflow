@@ -8,10 +8,13 @@ a token: keep them out of everything you write.
 
 1. **Read the project** and its own instructions (its CLAUDE.md, AGENTS.md or README). Edit nothing there:
    no files, commits or pushes.
-2. **Write the spec:** the goal, what is in scope and out of it, and each question only the user can
-   answer. Keep it short: every reviewer of the plan reads it.
-3. **Split it into tasks.** For each one:
-   - its brief: what to change and how to tell it is done, so a worker can do it alone
+2. **Write the spec** (multi-task work only): the goal, what is in scope and out of it, and each question
+   only the user can answer. Keep it short: every reviewer of the plan reads it. For a single-task note,
+   skip the full spec and write only the task and its note.
+3. **Split it into tasks.** Every task — single or multi-task — gets:
+   - `brief`: what to change and how to tell it is done, so a worker can do it alone
+   - `note`: a short task note with `change` (one sentence), `rules` (rules it must keep), `tests` (new
+     test, or regression test for a bug), and `mustNotChange` (public types, other features, existing tests)
    - `owns`: the paths it may change, as narrow as the work allows
    - `after`: the tasks whose merged code it builds on, if any
 4. **Submit** the spec and the plan as JSON from a file in your temporary folder, outside the project, with

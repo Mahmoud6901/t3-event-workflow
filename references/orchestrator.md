@@ -40,12 +40,15 @@ open while a call you made is unrecorded or a worker's end came after your `next
 Talk with the user until the request is clear. Starting work needs an active binding. Activate or
 resume only on the user's own words (`control`), and pass those words as `authorization`.
 
-- **One clear task:** write it with `queue_set`, or `queue_edit` while a queue runs: its brief (what to
-  change, how to tell it is done), its paths (`owns`), and the merged code it builds on (`after`).
-- **Anything else:** run `spec` with a plan name and the request: what the user asked for, in their
-  words, plus what your talk settled. A lead writes the spec and splits it into tasks.
+- **One clear task:** either run `spec` with `"single":true` so the lead writes a short task note
+  (no full spec), or write it with `queue_set` / `queue_edit`: `brief`, `note` (`change`, `rules`,
+  `tests`, `mustNotChange`), `owns`, and `after`.
+- **Multi-task work:** run `spec` with a plan name and the request: what the user asked for, in their
+  words, plus what your talk settled. A lead writes the spec and a task note for every task.
 - When the lead submits, `next` gives the spec's `ask`. Put it to the user as it stands. Only their
   approval queues its tasks.
+- A project missing its check command, a real test, `.github/workflows/ci.yml`, or the `AGENTS.md`
+  check-command line gets an automatic `Bootstrap` task first; unstarted plans wait for it.
 
 ## The user's replies
 

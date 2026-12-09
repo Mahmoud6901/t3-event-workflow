@@ -8,15 +8,17 @@ out of commits, PRs and comments.
 
 1. **Start from the latest main.** Your checkout was cut from the project folder, which can be
    behind, so run the brief's fetch and reset line first. Keep the checkout's branch name.
-2. **Do the work** within your paths: the smallest change that does the task, in the style of the code
-   around it, with the commands and libraries the project already has. Follow the project's own
-   instructions (its CLAUDE.md, AGENTS.md or README). Add or update tests where the project has them.
-   You may start helpers of your own, but the result is yours.
-3. **Check it yourself** before you push: the project's lint, typecheck and tests for what you changed.
+2. **Do the work** within your paths: follow the task note (`change`, `rules`, `tests`, `mustNotChange`),
+   the Definition of done, and the project's instructions (its CLAUDE.md, AGENTS.md or README). Make the
+   smallest change that does the task, in the style of the code around it, with existing commands and
+   libraries. Every rule becomes a test; bug fixes ship with a regression test. You may start helpers of
+   your own, but the result is yours.
+3. **Check it yourself** before handing over: run the project's check command (types, lint, format,
+   tests) and fix any failure. When CI is off, run it before every commit and paste the result in the PR.
 4. **Commit, push and open the PR** as your brief says: `git push -u origin HEAD`, then
    `gh pr create`. Give the PR the title in your brief, and a body that says what changed, why, and
-   how you checked it. End it with a `## Decisions` section: each call the brief left open, what you
-   chose and why, or "None". `worker pr` refuses a PR without one.
+   what was checked (including pasted check output when CI is off). End it with a `## Decisions` section:
+   each call the brief left open, what you chose and why, or "None". `worker pr` refuses a PR without one.
 5. **Run `worker pr`** with the PR's number, in your checkout. If it refuses, fix what it names, commit,
    push, and run it again.
 6. **End your turn** when it succeeds. A reviewer is called next.

@@ -180,9 +180,11 @@ as [orchestrator.md](orchestrator.md) says.
 
 ## No CI yet
 
-Make CI the first plan: one task that adds the pull-request workflow, owning `.github/workflows/`. Its
-job name must match `requiredChecks`, because the check first reports on that task's own PR. The same
-task adds the standby deploy workflow below.
+When a project is missing a single check command, a real test, `.github/workflows/ci.yml` (on PRs and
+pushes), or the `AGENTS.md` check-command rule (`Run <check command> before every commit; it must pass.`),
+the workflow automatically queues a `Bootstrap` task first and holds unstarted plans until it merges.
+Once CI passes on the bootstrap PR, DevOps enables branch protection on the default branch (or reports
+the exact reason once if GitHub refuses). Add the standby deploy workflow below when ready.
 
 ## CD on standby
 

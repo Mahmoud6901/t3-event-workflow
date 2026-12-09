@@ -15,8 +15,11 @@ commands, with your worker id and a token: keep them out of commits, PRs and com
         End your turn.
    2. Wait for CI: `gh pr checks <number> --repo <repo> --watch --required`. When `worker update`
       says CI is off, skip to `worker merge`.
-   3. If it passes, run `worker merge` and end your turn.
-   4. If a check fails, triage it (below).
+   3. On a bootstrap PR, once CI first passes, run `worker protect` to enable default-branch protection
+      (require PRs, require CI checks, block force pushes). If GitHub refuses (permissions/plan limits),
+      it records the exact reason for the user once — do not retry.
+   4. If CI passes, run `worker merge` and end your turn.
+   5. If a check fails, triage it (below).
 3. **A `triage` job:** CI had already failed on the approved commit. Triage it (below), then carry on
    from step 2.1.
 
@@ -43,8 +46,8 @@ Read the failed run: `gh run view <id> --log-failed`. Then decide whose failure 
 ## The pipeline
 
 - Change workflow files only in your own pipeline-fix PRs, never in a task's PR or its branch.
-- Repo settings and the main branch's protection belong to the orchestrator's `setup_github`, on the
-  user's word. Do not change them.
+- Repo settings and default-branch protection belong to the orchestrator's `setup_github` and to
+  `worker protect` once CI first passes on a bootstrap PR. Do not change them otherwise.
 - Deployment is on standby: `deploy.yml`'s job skips itself until the repo variable `DEPLOY_TARGET` is
   set. Do not set it, and do not write deploy steps until the user names the server.
 

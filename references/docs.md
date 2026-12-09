@@ -26,15 +26,19 @@ your turn.
 ## AGENTS.md
 
 `AGENTS.md` at the repo's root is yours whatever your paths: it tells every worker what the repo does not
-show at a glance. Create it when it is missing, and keep it true after what merged. It holds only:
-- the stack's limits: pinned versions, and what changes only when a task names it (dependencies, the
-  database schema, deploy files)
-- the real commands to install, run, test one file and lint, each checked against the repo; link to the
-  README for the rest
-- where secrets live, never their values
+show at a glance. Create it when it is missing, and keep it true after what merged:
+- Always include the workflow's `assets/engineering-rules.md` (path in your brief) verbatim under a
+  `## Shared engineering rules` section, unchanged. Never remove or weaken it.
+- Put project-specific rules in a separate section below (under 40 lines), holding only:
+  - `Run <check command> before every commit; it must pass.` (when the project has a check command)
+  - the stack's limits: pinned versions, and what changes only when a task names it (dependencies, the
+    database schema, deploy files)
+  - the real commands to install, run, test one file and lint, each checked against the repo; link to the
+    README for the rest
+  - where secrets live, never their values
 
-Keep it under 40 lines. Where the repo has a CLAUDE.md, link to it and repeat nothing from it. A first
-task with no merged PRs asks only for this file, read from the project.
+Where the repo has a CLAUDE.md, link to it and repeat nothing from it. A first task with no merged PRs
+asks only for this file, read from the project. State every rule a plan defines in the docs.
 
 ## Fix rounds
 

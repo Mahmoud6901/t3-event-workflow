@@ -35,8 +35,11 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # protocol.md and orchestrator.md.
 # Raised on 2026-12-05: the orchestrator's by 311 for the dashboard shortcut, its address in status and init, and
 # "From the dashboard:" lines in orchestrator.md and protocol.md.
-BUDGET = {"orchestrator": 18926, "implementer": 3020, "reviewer": 2430, "devops": 3150, "lead": 2000,
-          "docs": 2660}
+# Raised on 2026-12-09 for self-checking projects: shared engineering rules (docs +384), automatic project bootstrap,
+# DevOps branch protection on bootstrap (devops +237), per-task notes (lead +185), implementer/reviewer gates
+# (implementer +234, reviewer +447), and CI-off local check enforcement/labeling/recheck (orchestrator +1287).
+BUDGET = {"orchestrator": 20220, "implementer": 3260, "reviewer": 2880, "devops": 3390, "lead": 2190,
+          "docs": 3050}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.
 

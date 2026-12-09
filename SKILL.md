@@ -11,11 +11,11 @@ back. Everything else runs in the background, as T3 delegated tasks the orchestr
 | Role | Does | Model |
 |---|---|---|
 | Orchestrator | Plans with the user, makes the harness's calls, reports | Any Claude or Codex model, picked by the user in T3 |
-| Lead | Reads the project, writes a spec and splits it into tasks; the user approves it before any task starts. It edits nothing. The user can turn it off | The user's choice, else Fable 5.2, `high` |
-| Implementer | One task in its own T3 checkout, ending in one PR | The task's or project's choice, else Opus 5.5 and Gemini 4 Neon taking turns (each with its own optional effort), `xhigh` |
-| Reviewer | Reads the PR at one commit, tries the change, and approves it or asks for changes. The user can turn it off or skip it for a task | The task's or project's choice, else GPT-6.2 Astra, `xhigh` |
-| DevOps | One per plan: updates and squash-merges confirmed PRs, triages CI, owns the pipeline. The user can turn it off or skip it for a task; then the harness merges | The user's choice, else Sonnet 5.5, `high` |
-| Docs worker | First, when the project has no `AGENTS.md`, one that writes it while plans not started wait. Then one per finished plan with merged work: updates the README, an existing changelog and the binding's docs paths in one PR (reviewed unless it changes only `AGENTS.md`), and always keeps `AGENTS.md`, creating it when the project has none, or ends with no PR when nothing needs it. The user can turn it off or skip it for a plan | The user's choice, else Kimi K3.1 Pro (paid through OpenRouter), `high` |
+| Lead | Reads the project, writes a full spec for multi-task work and a short task note (`change`, `rules`, `tests`, `mustNotChange`) for every task; the user approves before any task starts. It edits nothing. The user can turn it off | The user's choice, else Fable 5.2, `high` |
+| Implementer | One task in its own T3 checkout, following the task note and running the check command, ending in one PR | The task's or project's choice, else Opus 5.5 and Gemini 4 Neon taking turns (each with its own optional effort), `xhigh` |
+| Reviewer | Reads the PR at one commit, enforces test/type/doc gates, tries the change (and re-runs local checks on that exact commit when CI is off), and approves it or requests changes (with regression tests for bugs). The user can turn it off or skip it for a task | The task's or project's choice, else GPT-6.2 Astra, `xhigh` |
+| DevOps | One per plan: updates and squash-merges confirmed PRs, enables default-branch protection after bootstrap CI passes (or reports why once), triages CI, owns the pipeline. The user can turn it off or skip it for a task; then the harness merges | The user's choice, else Sonnet 5.5, `high` |
+| Docs worker | First, when the project has no `AGENTS.md`, one that writes it while plans not started wait. Then one per finished plan with merged work: updates the README, an existing changelog and the binding's docs paths in one PR (reviewed unless it changes only `AGENTS.md`), and always keeps `AGENTS.md` with `assets/engineering-rules.md` unchanged under `## Shared engineering rules`, or ends with no PR when nothing needs it. The user can turn it off or skip it for a plan | The user's choice, else Kimi K3.1 Pro (paid through OpenRouter), `high` |
 
 A reviewer whose model is of the same family (maker) as the model that wrote its PR runs instead on the
 best-scored approved reviewer of another family that can run, over the user's choice too.
@@ -32,12 +32,17 @@ The implementer pair alone implements, on their subscriptions: when one cannot s
 every task, and with both at their limits a task waits for the first reset. Nothing stands in for them
 and nothing is paid, unless T3 runs neither of them at all.
 
+A project missing a check command, a real test, `.github/workflows/ci.yml` (on PRs and pushes), or the
+`AGENTS.md` check-command rule gets an automatic `Bootstrap` task first; unstarted plans wait for it.
+
 A task merges only when all of these hold:
 - the reviewer approved the PR's exact head commit (the `t3/review` status)
 - the orchestrator's rule confirmed it: that commit is still the head, CI has not failed, only the
   task's paths changed, and no guarded path did (otherwise the user decides)
 - GitHub's protection on the main branch passes: the required checks and `t3/review` are green on an
-  up-to-date branch
+  up-to-date branch (or, when CI is off, the reviewer's own local check passed on that exact commit and
+  the PR is labeled `"ci-off: checked locally"`; turning CI back on runs CI once on the default branch
+  and queues a new task if it fails)
 
 A task whose reviewer asked for changes 3 times goes once, by itself, to the other of the implementer
 pair on the same PR (Opus to Neon, Neon to Opus); while that one is at its limit, the implementer

@@ -2,17 +2,26 @@
 
 Run a GitHub project in [T3 Code](https://github.com/pingdotgg/t3code) through one session. You plan
 with the orchestrator and it reports to you. A lead, implementers, reviewers, a DevOps worker and a
-docs worker run in the background as T3 delegated tasks. For work of more than one task, the lead
-reads the project and writes a spec and a task split, and nothing starts until you approve it. Each
-task becomes a branch and a pull request. A reviewer approves the exact commit it read, the
-orchestrator confirms it, and DevOps merges it through GitHub, where CI and branch protection have the
-last word. When a plan's tasks are finished, the docs worker updates the README, the other docs and
-`AGENTS.md`, creating it when the project has none, in one more pull request, reviewed unless it
-changes only `AGENTS.md`. A project with no `AGENTS.md` gets it first: plans that have not started
-wait for it. You can turn the lead, reviewer, DevOps or docs worker off for the project, or skip the
-reviewer or DevOps for one task or docs for one plan; with DevOps off or skipped, the workflow merges
-confirmed PRs itself, with no model. When GitHub cannot run CI, as when its billing stops Actions,
-you can turn CI off: PRs then merge on their local checks and review, until you turn it back on.
+docs worker run in the background as T3 delegated tasks. For work of more than one task, the lead reads the project and writes a full spec and task split, and
+nothing starts until you approve it; every task (single or multi-task) gets a short task note naming
+what should change, rules to keep, proving tests, and what must not change. A project missing a check
+command, a real test, `.github/workflows/ci.yml` (on PRs and pushes), or the `AGENTS.md` check-command
+rule gets an automatic `Bootstrap` task first, and unstarted plans wait for it; once CI passes on that
+PR, DevOps enables branch protection on the default branch (or reports why it could not, once). Each
+task becomes a branch and a pull request. A reviewer approves the exact commit it read (enforcing test,
+regression-test, type, and docs gates), the orchestrator confirms it, and DevOps merges it through
+GitHub, where CI and branch protection have the last word. When a plan's tasks are finished, the docs
+worker updates the README, the other docs and `AGENTS.md` (always embedding `assets/engineering-rules.md`
+unchanged under `## Shared engineering rules`, with project-specific rules below), creating `AGENTS.md`
+when the project has none, in one more pull request, reviewed unless it changes only `AGENTS.md`. A
+project with no `AGENTS.md` gets it first: plans that have not started wait for it. You can turn the
+lead, reviewer, DevOps or docs worker off for the project, or skip the reviewer or DevOps for one task
+or docs for one plan; with DevOps off or skipped, the workflow merges confirmed PRs itself, with no
+model. When GitHub cannot run CI, as when its billing stops Actions, you can turn CI off: implementers
+run the check command before every commit and paste the result in the PR, reviewers re-run it themselves
+on the exact commit they approve, PRs merge only after the reviewer's local check passed on that exact
+commit and are labeled `"ci-off: checked locally"`, and turning CI back on runs CI once on the default
+branch and queues a new task if it fails.
 
 Website: [mahmoud6901.github.io/t3-event-workflow](https://mahmoud6901.github.io/t3-event-workflow/)
 ([العربية](https://mahmoud6901.github.io/t3-event-workflow/ar/)).

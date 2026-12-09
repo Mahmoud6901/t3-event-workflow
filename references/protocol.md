@@ -13,7 +13,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | done | `{"op":"done","results":[{"call":"w1-start","taskId":"…","childThreadId":"…"}]}` | `recorded`, `tell` |
 | queue_set | `{"op":"queue_set","plans":[{"plan":"M30","owns":["src/login/"],"dependsOn":[],"tasks":[{"task":"Fix the login typo","brief":"…"},{"task":"Add the login test","brief":"…","after":["Fix the login typo"]}]}]}` | `plans` |
 | queue_edit | `{"op":"queue_edit","plan":"M30","tasks":[{"task":"…","brief":"…"}]}`, `{"op":"queue_edit","plans":[…]}`, `{"op":"queue_edit","drop":"Fix the login typo"}`, `{"op":"queue_edit","task":"Add the login test","after":[],"why":"…"}` | `plans`, `tasks`, `dropped`, `relinked` |
-| spec | `{"op":"spec","plan":"M31","request":"<the user's words>"}`, `{"op":"spec","plan":"M31","drop":true}` | `spec`, `state` |
+| spec | `{"op":"spec","plan":"M31","request":"<the user's words>"}` (add `"single":true` for a one-task note), `{"op":"spec","plan":"M31","drop":true}` | `spec`, `state` |
 | answer | `{"op":"answer","ask":"a7","answer":"merge"}` | `task` or `spec`, `state` |
 | restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` | `task` or `spec`, `state` |
 | control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` (`cancelled` on `stop`) |
@@ -40,6 +40,10 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   the lead is on, unless it carries the user's own words to skip the spec as `noSpec`.
 - **queue_set** starts a queue when none is running. Rules for its tasks:
   - `owns` lists the paths a plan's tasks may change; a task can narrow it with its own `owns`.
+  - Every task may carry `note` (`change`, `rules`, `tests`, `mustNotChange`), shown to implementer and
+    reviewer.
+  - A project missing a check command, a real test, `.github/workflows/ci.yml`, or the `AGENTS.md`
+    check-command rule gets an automatic `Bootstrap` task first; unstarted plans wait for it.
   - A task waits for its `after` tasks to merge and its plan's `dependsOn` plans to finish. The rest
     start at once, with no cap.
 - **queue_edit** changes a running queue: it adds plans, adds tasks to a plan (a finished plan opens
@@ -48,8 +52,8 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   - **Relinking:** `task` with `after`, or `plan` with `dependsOn`, replaces that list; `[]` waits for
     nothing. A task's links change only while it is `waiting`, a loop is refused, and taking off a link
     to unfinished work needs `why`.
-- **spec** starts a lead for a new plan, on an active binding; `drop` ends an open spec. A spec's text
-  holds at most 4000 characters.
+- **spec** starts a lead for a new plan, on an active binding; `single:true` asks for a one-task note
+  with no full spec; `drop` ends an open spec. A spec's text holds at most 4000 characters.
 - **answer** answers an `ask`:
   - A spec takes `approve` (its plan joins the queue), `drop`, or the user's words, sent to its lead.
   - A PR outside its task's paths or under a guarded path takes `merge`, `back` (to its implementer)
@@ -75,12 +79,15 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   they are. Off, `next` merges each confirmed PR itself, one at a time, with DevOps's update and merge
   checks; the watcher wakes you when CI finishes. Every CI failure goes to the implementer.
 - **docs** sets the docs worker `on` and its `paths` for plans that start later. A finished plan with
-  merged work gets a docs task, and is done after it. A missing `AGENTS.md` is written first.
+  merged work gets a docs task, and is done after it. A missing `AGENTS.md` is written first, including
+  `assets/engineering-rules.md` unchanged under `## Shared engineering rules`.
 - **skip** skips (`on:true`) or restores (`on:false`) `reviewer` or `devops` for one `task`, or `docs`
   for one `plan`, before that step starts.
 - **quiet** sets `quietMinutes` (a whole number of minutes, at least 1) from the watcher's next pass.
-- **ci** off, as when GitHub billing stops Actions: PRs merge on local checks and review, the branch
-  requires only `t3/review`, and `freed` tasks go on. On puts back what it removed.
+- **ci** off, as when GitHub billing stops Actions: PRs merge only after the reviewer's local check
+  passes on that exact head commit (labeled `"ci-off: checked locally"`), main requires only `t3/review`,
+  and `freed` tasks go on. Turning CI back on restores required checks, triggers CI once on the default
+  branch, and queues a new task if that run fails.
 - **guarded** replaces the guarded paths, written as in `owns`; `[]` for none.
 
 The hook runs `ended` for each "Delegated task …" notice; you never do.
@@ -137,10 +144,11 @@ exactly as given, `mode` included.
 | Implementer | `worker pr --pr N` | Checks PR N, its Decisions section and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success it goes to review, unless a docs PR changes only `AGENTS.md`. |
 | Implementer | `worker stuck --why "…"` | Blocks the task with a question for the user |
 | Implementer | `worker waits --on "<task>" --why "…"` | Waits for that task's code; the same implementer carries on once it merges |
-| Reviewer | `worker review --verdict approve\|changes --sha S` | `approve` posts `t3/review` on S, which must still be the PR's head. `changes` sends the task back to its implementer. |
+| Reviewer | `worker review --verdict approve\|changes --sha S` | `approve` posts `t3/review` on S, which must still be the PR's head (when CI is off, re-runs local checks on S first and labels the PR `"ci-off: checked locally"`). `changes` sends the task back to its implementer. |
 | DevOps | `worker take` | Gives the oldest confirmed or CI-failed task of its plan, or nothing while another merge runs |
-| DevOps | `worker update` | Brings the PR up to date through GitHub. If the task's own change is unchanged, the approval carries to the new head; otherwise the task goes back to its implementer. |
-| DevOps | `worker merge` | Squash-merges the approved head once its required checks and `t3/review` are green, then fast-forwards the project folder when it is on the branch. |
+| DevOps | `worker update` | Brings the PR up to date through GitHub. If the task's own change is unchanged, the approval carries to the new head (unless CI is off, where a new head needs a fresh reviewer local check); otherwise the task goes back to its implementer. |
+| DevOps | `worker protect` | Once CI passes on a bootstrap PR, enables default-branch protection or records the exact refusal reason once |
+| DevOps | `worker merge` | Squash-merges the approved head once its required checks and `t3/review` are green (or reviewer's local check passed on that exact commit while CI is off), then fast-forwards the project folder when it is on the branch. |
 | DevOps | `worker failed --cause task\|pipeline --detail "…"` | `task` sends the failure to the implementer. `pipeline` holds the task until DevOps's own fix merges. |
 | DevOps | `worker pipeline --pr N` | Registers DevOps's pipeline-fix PR as a task, which a reviewer then reads |
 | Docs worker | `worker unchanged --why "…"` | Ends its task with no PR |

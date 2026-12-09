@@ -61,6 +61,7 @@ class HomeTests(unittest.TestCase):
         self.assertEqual(home.name, "my-app-5c1e7a2d")
         self.assertTrue((home / "scripts" / "harness.py").is_file())
         self.assertTrue((home / "references" / "orchestrator.md").is_file())
+        self.assertTrue((home / "assets" / "engineering-rules.md").is_file())
         self.assertFalse(list(home.glob("scripts/test_*.py")))
         self.assertEqual(places.base(home), home)  # Its data is its own state/.
         self.assertEqual(places.home_of(home)["shared"], str(self.shared))

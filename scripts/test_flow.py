@@ -92,6 +92,11 @@ class FakeHub:
         self.checks_on = {}  # sha -> {name: state}
         self.posted = []
         self.merged = []
+        self.labels = {}
+        self.ci_triggers = []
+        self.ci_trigger_reply = {"status": "dispatched", "workflow": "ci.yml"}
+        self.branch_ci_reply = {"status": "passed", "failed": []}
+        self.setup_error = None
         self.protection = [{"context": "t3/review"}, {"context": "acceptance", "app_id": 15368}]  # main's required checks
 
     def open(self, number, branch, files, body="Fixes it.\n\n## Decisions\nNone", lines=2):
@@ -115,7 +120,24 @@ class FakeHub:
 
     def setup(self, branch, required):
         self.setups = getattr(self, "setups", []) + [(branch, list(required))]
+        if self.setup_error:
+            raise self.setup_error
         return ["delete_branch_on_merge", f"protection of {branch}"] if len(self.setups) == 1 else []
+
+    def passed_checks(self, sha):
+        return sorted(n for n, s in self.checks_on.get(sha, {}).items() if s == "success" and n != github.REVIEW_CONTEXT)
+
+    def label(self, number, name):
+        labels = self.labels.setdefault(number, [])
+        if name not in labels:
+            labels.append(name)
+
+    def trigger_ci(self, branch, workflow="ci.yml"):
+        self.ci_triggers.append((branch, workflow))
+        return dict(self.ci_trigger_reply)
+
+    def branch_ci(self, branch, required=()):
+        return dict(self.branch_ci_reply)
 
     def drop_ci_checks(self, branch):
         removed = [c for c in self.protection if c["context"] != "t3/review"]
@@ -187,7 +209,14 @@ class FlowTests(unittest.TestCase):
         git(self.workspace, "config", "user.name", "Test")
         (self.workspace / "src").mkdir()
         (self.workspace / "src" / "login.ts").write_text("export const a = 1;\n")
-        (self.workspace / "AGENTS.md").write_text("# Agents\n")  # So no binding gets a task that writes it first.
+        (self.workspace / "tests").mkdir()
+        (self.workspace / "tests" / "login.test.ts").write_text("export const ok = true;\n")
+        (self.workspace / ".github" / "workflows").mkdir(parents=True)
+        (self.workspace / ".github" / "workflows" / "ci.yml").write_text(
+            "name: ci\non: [push, pull_request]\njobs:\n  acceptance:\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: npm run check\n")
+        # Baseline self-checking setup so unrelated tests do not start with a bootstrap or AGENTS.md task first.
+        (self.workspace / "AGENTS.md").write_text("# Agents\nRun npm run check before every commit; it must pass.\n")
         git(self.workspace, "add", ".")
         git(self.workspace, "commit", "-m", "start")
         git(self.workspace, "push", "origin", "main")
@@ -1681,7 +1710,7 @@ class FlowTests(unittest.TestCase):
         git(self.workspace, "fetch", "origin")
         fix_tree = Path(self.tmp.name) / "wt-devops"
         git(self.workspace, "worktree", "add", "-b", "t3/devops", str(fix_tree), "origin/main")
-        (fix_tree / ".github").mkdir()
+        (fix_tree / ".github").mkdir(exist_ok=True)
         (fix_tree / ".github" / "ci.yml").write_text("node: 24\n")
         git(fix_tree, "add", ".")
         git(fix_tree, "commit", "-m", "Pin Node")
@@ -2022,7 +2051,7 @@ class FlowTests(unittest.TestCase):
         git(self.workspace, "fetch", "origin")
         fix_tree = Path(self.tmp.name) / "wt-devops"
         git(self.workspace, "worktree", "add", "-b", "t3/devops", str(fix_tree), "origin/main")
-        (fix_tree / ".github").mkdir()
+        (fix_tree / ".github").mkdir(exist_ok=True)
         (fix_tree / ".github" / "ci.yml").write_text("node: 24\n")
         git(fix_tree, "add", ".")
         git(fix_tree, "commit", "-m", "Pin Node")
@@ -4324,6 +4353,269 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(engine.settings(PROJECT)["workingWorkers"], 3)
         finally:
             engine.close()
+
+    # Self-checking projects: shared rules, automatic bootstrap, DevOps branch protection, task notes, and CI-off gate.
+
+    def remove_from_main(self, *paths):
+        clone = self.hub.helper()
+        git(clone, "checkout", "-B", "main", "origin/main")
+        for rel in paths:
+            git(clone, "rm", rel)
+        git(clone, "commit", "-m", f"Remove {', '.join(paths)}")
+        git(clone, "push", "origin", "main")
+
+    def test_shared_engineering_rules_exist_and_docs_worker_brief_embeds_them(self):
+        rules = flow.ENGINEERING_RULES.read_text(encoding="utf-8")
+        for phrase in ("Every rule becomes a test", "regression test", "Never delete, skip, or weaken tests",
+                       "Never loosen public types silently", "Delete dead code", "Store own copies of registered data"):
+            self.assertIn(phrase, rules)
+        self.agents_md(False)
+        self.bind(docs=True)
+        (guide,) = self.start()
+        brief = guide["arguments"]["task"]
+        self.assertIn(flow.slash(flow.ENGINEERING_RULES), brief)
+        self.assertIn("## Shared engineering rules", brief)
+
+    def test_bootstrap_is_created_automatically_when_self_checking_pieces_are_missing_and_holds_plans(self):
+        self.remove_from_main("tests/login.test.ts", ".github/workflows/ci.yml")
+        self.bind(devops=False)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        (boot,) = self.start()
+        self.assertTrue(any("missing self-checking setup" in line for line in self.last_step["tell"]), self.last_step["tell"])
+        self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]],
+                         [("Bootstrap project checks and CI", "implementing")])
+        brief = boot["arguments"]["task"]
+        for words in ("Bootstrap", "Task note:", ".github/workflows/ci.yml", flow.slash(flow.ENGINEERING_RULES)):
+            self.assertIn(words, brief)
+        self.queue("Fix the login typo")  # Allowed while bootstrap runs, and waits for it.
+        self.assertEqual(self.start(), [], "feature plan waits for bootstrap")
+        worker, token, tree = self.work(boot, {
+            "tests/login.test.ts": "export const ok = true;\n",
+            ".github/workflows/ci.yml": "name: ci\non: [push, pull_request]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run check\n",
+        })
+        self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts", ".github/workflows/ci.yml"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        self.start()  # confirm
+        (implementer,) = self.start()  # harness merges bootstrap, then starts the queued feature plan
+        self.assertEqual(self.hub.merged, [8])
+        self.assertIn("Fix the login typo", implementer["arguments"]["task"])
+
+    def test_bootstrap_detects_missing_agents_check_line_and_incomplete_ci_workflow(self):
+        self.push_main("AGENTS.md", "# Agents\nNo check command rule here.\n")
+        self.bind()
+        (boot,) = self.start()
+        self.assertIn("agents_check_line", boot["arguments"]["task"])
+        self.assertEqual(self.status()["tasks"][0]["task"], "Bootstrap project checks and CI")
+
+        # Pure workflow detection: push-only workflow without pull_request does not count as CI.
+        self.assertFalse(flow.has_ci_workflow(
+            [".github/workflows/release.yml"],
+            lambda p: "on:\n  push:\n    tags: ['v*']\njobs:\n  rel:\n    steps:\n      - run: echo hi\n"))
+        self.assertTrue(flow.has_ci_workflow(
+            [".github/workflows/ci.yml"],
+            lambda p: "on: [push, pull_request]\njobs:\n  ci:\n    steps:\n      - run: pytest\n"))
+
+    def test_devops_enables_branch_protection_after_bootstrap_ci_passes(self):
+        self.remove_from_main("tests/login.test.ts")
+        self.bind()
+        (boot,) = self.start()
+        worker, token, tree = self.work(boot, {"tests/login.test.ts": "export const ok = true;\n"})
+        head = git(tree, "rev-parse", "HEAD")
+        self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        (devops_call,) = self.start()
+        devops = worker_command(devops_call)
+        self.assertEqual(self.worker("take", *devops)["job"], "merge")
+        updated = self.worker("update", *devops)
+        self.assertIn("run protect", updated["next"])
+        self.hub.checks_on[head] = {"acceptance": "success", "check": "success"}
+        protected = self.worker("protect", *devops)
+        self.assertEqual((protected["ok"], protected["status"]), (True, "enabled"))
+        self.assertEqual(self.hub.setups, [("main", ["acceptance", "check"])])
+        self.assertTrue(self.worker("merge", *devops)["ok"])
+        # Already attempted: merge does not call setup a second time.
+        self.assertEqual(len(self.hub.setups), 1)
+        tell = self.orchestrator("next")["tell"]
+        self.assertTrue(any("Enabled branch protection on main" in line for line in tell), tell)
+
+    def test_devops_reports_branch_protection_refusal_once_without_retrying(self):
+        self.remove_from_main("tests/login.test.ts")
+        self.hub.setup_error = github.Failed("Upgrade to GitHub Pro or make this repository public to enable this feature.", 403)
+        self.bind()
+        (boot,) = self.start()
+        worker, token, tree = self.work(boot, {"tests/login.test.ts": "export const ok = true;\n"})
+        head = git(tree, "rev-parse", "HEAD")
+        self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts"])
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        (devops_call,) = self.start()
+        devops = worker_command(devops_call)
+        self.worker("take", *devops)
+        self.worker("update", *devops)
+        self.hub.checks_on[head] = {"acceptance": "success"}
+        # Even if DevOps goes straight to merge without calling protect, merge attempts protection once and reports exact reason.
+        self.assertTrue(self.worker("merge", *devops)["ok"])
+        self.assertEqual(len(self.hub.setups), 1)
+        tell = self.orchestrator("next")["tell"]
+        self.assertTrue(any("Could not enable branch protection on main: Upgrade to GitHub Pro" in line for line in tell), tell)
+        self.assertEqual(self.stored()["branchProtection"]["status"], "failed")
+        # Next wakes do not silently retry or re-report.
+        self.assertEqual(self.orchestrator("next")["tell"], [])
+        self.assertEqual(len(self.hub.setups), 1)
+
+    def test_task_note_is_validated_for_single_and_multi_task_work_and_shown_to_implementer_and_reviewer(self):
+        self.bind()
+        bad_queue = self.orchestrator("queue_set", plans=[{"plan": "M1", "owns": ["src/"], "tasks": [
+            {"task": "Bad note", "brief": "Do it.", "note": {"change": "Only change"}}]}])
+        self.assertFalse(bad_queue["ok"])
+        self.assertIn("note.rules", bad_queue["error"])
+
+        # Single-task spec asks lead for a short task note without requiring a full spec.
+        self.assertTrue(self.orchestrator("spec", plan="S1", request="Fix typo in login", single=True)["ok"])
+        (lead,) = self.start()
+        self.assertIn("single-task change", lead["arguments"]["task"])
+        me = worker_command(lead)
+        bad_file = Path(self.tmp.name) / "single-bad.json"
+        bad_file.write_text(json.dumps({"owns": ["src/"], "tasks": [{"task": "Fix typo", "brief": "Fix it."}]}))
+        refused = self.worker("submit", *me, "--file", str(bad_file))
+        self.assertFalse(refused["ok"])
+        self.assertIn("needs a note", refused["error"])
+
+        good_file = Path(self.tmp.name) / "single-good.json"
+        good_file.write_text(json.dumps({
+            "owns": ["src/"],
+            "tasks": [{
+                "task": "Fix typo",
+                "note": {
+                    "change": "Rename nmae to name in src/login.ts.",
+                    "rules": ["Keep strict types"],
+                    "tests": ["Add regression test for login name"],
+                    "mustNotChange": ["Public LoginResult type", "Existing passing tests"],
+                },
+            }],
+        }))
+        self.assertTrue(self.worker("submit", *me, "--file", str(good_file))["ok"])
+        self.end(lead)
+        (ask,) = self.orchestrator("next")["ask"]
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="approve")["ok"])
+        (impl,) = self.start()
+        impl_brief = impl["arguments"]["task"]
+        for phrase in ("Task note:", "What should change: Rename nmae to name in src/login.ts.",
+                       "Rules it must keep: Keep strict types",
+                       "Tests that prove it: Add regression test for login name",
+                       "What must not change: Public LoginResult type; Existing passing tests"):
+            self.assertIn(phrase, impl_brief)
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (rev,) = self.start()
+        self.assertIn("Task note:", rev["arguments"]["task"])
+        self.assertIn("Add regression test for login name", rev["arguments"]["task"])
+
+    def test_ci_off_reviewer_reruns_local_check_blocks_failing_commit_and_labels_pr(self):
+        sentinel = Path(self.tmp.name) / "check-pass.txt"
+        sentinel.write_text("pass", encoding="utf-8")
+        check = [{"name": "check", "argv": [sys.executable, "-c",
+                  f"import pathlib, sys; sys.exit(0 if pathlib.Path({str(sentinel)!r}).read_text() == 'pass' else 1)"],
+                  "cwd": ".", "timeoutSeconds": 30}]
+        self.bind(checks=check)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        self.queue("Fix the login typo")
+        (impl,) = self.start()
+        self.assertIn("CI is off: run the project's check command before every commit", impl["arguments"]["task"])
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertIn("CI is off: re-run the project's check command yourself", review["arguments"]["task"])
+        head = git(tree, "rev-parse", "HEAD")
+
+        # If the check fails when the reviewer approves while CI is off, approval is refused!
+        sentinel.write_text("fail", encoding="utf-8")
+        refused = self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)
+        self.assertFalse(refused["ok"])
+        self.assertIn("CI is off and local checks failed", refused["error"])
+        self.assertEqual(self.hub.posted, [])
+        self.assertEqual(self.hub.labels, {})
+
+        # Once the check passes, reviewer approval succeeds, labels PR "ci-off: checked locally", and DevOps merges.
+        sentinel.write_text("pass", encoding="utf-8")
+        approved = self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)
+        self.assertTrue(approved["ok"], approved)
+        self.assertEqual(self.hub.labels.get(7), [flow.CI_OFF_LABEL])
+        (devops_call,) = self.start()
+        devops = worker_command(devops_call)
+        self.assertEqual(self.worker("take", *devops)["job"], "merge")
+        self.worker("update", *devops)
+        self.assertTrue(self.worker("merge", *devops)["ok"])
+        self.assertEqual(self.hub.merged, [7])
+
+    def test_ci_off_merge_gate_refuses_commit_without_reviewer_local_check_including_after_update(self):
+        check = [{"name": "check", "argv": [sys.executable, "-c", "print('ok')"], "cwd": ".", "timeoutSeconds": 30}]
+        self.bind(checks=check)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        self.queue("Fix the login typo")
+        (impl,) = self.start()
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        head = self.approve(review, tree)
+        (devops_call,) = self.start()
+        devops = worker_command(devops_call)
+        self.worker("take", *devops)
+
+        # If reviewerCheckedSha does not match head, worker merge refuses fail-closed!
+        self.edited_state(lambda s: [t.pop("reviewerCheckedSha", None) for t in s["tasks"].values()])
+        refused = self.worker("merge", *devops)
+        self.assertFalse(refused["ok"])
+        self.assertIn("reviewer's local check has not passed", refused["error"])
+        self.assertEqual(self.hub.merged, [])
+
+        # Restore reviewerCheckedSha on head, then advance main so update creates a new merge commit head2:
+        # CI is off, so update must NOT carry local-check approval to head2 and sends the task back for review!
+        self.edited_state(lambda s: [t.update(reviewerCheckedSha=head) for t in s["tasks"].values()])
+        self.push_main("README.md", "# Updated main\n")
+        updated = self.worker("update", *devops)
+        self.assertEqual((updated["ok"], updated["result"]), (True, "updated"))
+        self.assertNotEqual(updated["head"], head)
+        self.assertEqual(self.status()["tasks"][0]["state"], "review_needed")
+
+    def test_turning_ci_back_on_triggers_ci_on_default_branch_and_reports_failure_as_a_new_task(self):
+        self.bind()
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["acceptance"]}
+        on = self.orchestrator("ci", on=True, authorization="Turn CI back on.")
+        self.assertTrue(on["ok"], on)
+        self.assertEqual(self.hub.ci_triggers, [("main", "ci.yml")])
+        self.assertEqual(on["ciRun"]["status"], "dispatched")
+
+        # Next wake observes default-branch CI failure and queues a new task to fix it.
+        (fix_call,) = self.start()
+        self.assertIn("Fix CI on main", fix_call["arguments"]["task"])
+        self.assertTrue(any("CI failed on main after turning CI back on" in line for line in self.last_step["tell"]),
+                        self.last_step["tell"])
+        self.assertNotIn("ciRecheck", self.stored())
+
+        # Immediate failure reported by trigger_ci also queues a new task immediately.
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off again.")["ok"])
+        self.hub.ci_trigger_reply = {"status": "failed", "workflow": "ci.yml", "conclusion": "failure"}
+        on2 = self.orchestrator("ci", on=True, authorization="Turn CI on again.")
+        self.assertTrue(on2.get("ciFailureTask"))
+        self.assertTrue(any(t["id"] == on2["ciFailureTask"] and t["task"] == "Fix CI on main"
+                            for t in self.status()["tasks"]))
+
+        # When default-branch CI passes on recheck, no failure task is created and the user is told.
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Off once more.")["ok"])
+        self.hub.ci_trigger_reply = {"status": "dispatched", "workflow": "ci.yml"}
+        self.hub.branch_ci_reply = {"status": "passed", "failed": []}
+        before = len(self.status()["tasks"])
+        self.assertTrue(self.orchestrator("ci", on=True, authorization="On once more.")["ok"])
+        step = self.orchestrator("next")
+        self.assertIn("CI passed on main after turning CI back on.", step["tell"])
+        self.assertEqual(len(self.status()["tasks"]), before)
 
 
 class QuotaTests(unittest.TestCase):

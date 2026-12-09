@@ -22,7 +22,7 @@ import store
 
 ROOT = places.STATE / "homes"
 INFO = "home.json"
-CODE = ("install.py", "SKILL.md", "README.md", "LICENSE", "scripts/*.py", "references/*.md", "agents/*.yaml", "assets/*.json")
+CODE = ("install.py", "SKILL.md", "README.md", "LICENSE", "scripts/*.py", "references/*.md", "agents/*.yaml", "assets/*.json", "assets/*.md")
 TABLES = (("projects", "id"), ("audit", "project"), ("events", "project"), ("runs", "project"), ("usage", "project"),
           ("deliveries", "project"), ("retired_bindings", "id"))  # A binding's rows; the rest are not one project's.
 

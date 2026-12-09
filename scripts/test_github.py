@@ -280,5 +280,62 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual([c for c in fake.calls if c[0] != "GET"], [])
 
 
+class SelfCheckingGitHubTests(unittest.TestCase):
+    def test_passed_checks_lists_latest_successful_check_runs_without_t3_review(self):
+        fake = FakeGh()
+        fake.on("GET", f"repos/{REPO}/commits/s1/check-runs?per_page=100", {"check_runs": [
+            run("lint", conclusion="failure", started="2026-11-10T10:00:00Z"),
+            run("lint", conclusion="success", started="2026-11-10T11:00:00Z"),
+            run("tests", conclusion="success"),
+            run("t3/review", conclusion="success"),
+            run("build", conclusion="failure"),
+        ]})
+        self.assertEqual(hub(fake).passed_checks("s1"), ["lint", "tests"])
+
+    def test_label_posts_the_label_on_the_pr(self):
+        fake = FakeGh()
+        fake.on("POST", f"repos/{REPO}/issues/7/labels", [{"name": "ci-off: checked locally"}])
+        hub(fake).label(7, "ci-off: checked locally")
+        self.assertEqual(fake.calls, [("POST", f"repos/{REPO}/issues/7/labels", {"labels": ["ci-off: checked locally"]})])
+
+    def test_trigger_ci_dispatches_ci_yml_on_branch(self):
+        fake = FakeGh()
+        fake.on("POST", f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "")
+        self.assertEqual(hub(fake).trigger_ci("main"), {"status": "dispatched", "workflow": "ci.yml"})
+        self.assertEqual(fake.calls, [("POST", f"repos/{REPO}/actions/workflows/ci.yml/dispatches", {"ref": "main"})])
+
+    def test_trigger_ci_falls_back_to_failed_run_or_rerun_or_unavailable(self):
+        fake = FakeGh()
+        fake.on("POST", f"repos/{REPO}/actions/workflows/ci.yml/dispatches",
+                (422, {"message": "Workflow does not have workflow_dispatch trigger"}))
+        fake.on("GET", f"repos/{REPO}/actions/runs?branch=main&per_page=5",
+                {"workflow_runs": [{"id": 55, "name": "CI", "status": "completed", "conclusion": "failure",
+                                    "html_url": f"https://github.com/{REPO}/actions/runs/55"}]})
+        self.assertEqual(hub(fake).trigger_ci("main")["status"], "failed")
+
+        fake2 = FakeGh()
+        fake2.on("POST", f"repos/{REPO}/actions/workflows/ci.yml/dispatches", (404, {"message": "Not Found"}))
+        fake2.on("GET", f"repos/{REPO}/actions/runs?branch=main&per_page=5",
+                 {"workflow_runs": [{"id": 77, "name": "CI", "status": "completed", "conclusion": "success"}]})
+        fake2.on("POST", f"repos/{REPO}/actions/runs/77/rerun", {})
+        self.assertEqual(hub(fake2).trigger_ci("main"), {"status": "rerun", "workflow": "CI", "runId": 77})
+
+        fake3 = FakeGh()
+        fake3.on("POST", f"repos/{REPO}/actions/workflows/ci.yml/dispatches", (404, {"message": "Not Found"}))
+        fake3.on("GET", f"repos/{REPO}/actions/runs?branch=main&per_page=5", {"workflow_runs": []})
+        self.assertEqual(hub(fake3).trigger_ci("main")["status"], "unavailable")
+
+    def test_branch_ci_reads_required_checks_or_latest_workflow_run(self):
+        fake = FakeGh()
+        fake.on("GET", f"repos/{REPO}/commits/main/check-runs?per_page=100", {"check_runs": [run("check", conclusion="failure")]})
+        fake.on("GET", f"repos/{REPO}/commits/main/status", {"statuses": []})
+        self.assertEqual(hub(fake).branch_ci("main", ["check"]), {"status": "failed", "failed": ["check"]})
+
+        fake2 = FakeGh()
+        fake2.on("GET", f"repos/{REPO}/actions/runs?branch=main&per_page=5",
+                 {"workflow_runs": [{"id": 9, "name": "CI", "status": "completed", "conclusion": "success"}]})
+        self.assertEqual(hub(fake2).branch_ci("main", []), {"status": "passed", "failed": []})
+
+
 if __name__ == "__main__":
     unittest.main()

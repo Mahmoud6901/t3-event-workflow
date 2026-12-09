@@ -92,6 +92,14 @@ OPEN = ("waiting", "ready", "implementing", "review_needed", "reviewing", "appro
 FINISHED = ("merged", "dropped", "unchanged")  # A docs task whose worker found nothing to update ends unchanged.
 DOCS_PATHS = ["README.md", "CHANGELOG.md", "docs/"]  # What a docs task may change, unless the user names other paths.
 AGENTS = "AGENTS.md"  # The docs worker keeps this file at the repo's root whatever its paths, and creates it when missing.
+ENGINEERING_RULES = ROOT / "assets" / "engineering-rules.md"
+CI_OFF_LABEL = "ci-off: checked locally"
+BOOTSTRAP_PLAN = "Bootstrap"
+CHECK_LINE = re.compile(r"Run\s+`?[^`\r\n]+?`?\s+before every commit;\s*it must pass\.?", re.IGNORECASE)
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+TEST_FILE = re.compile(
+    r"(^test_.*\.py$|_test\.(?:py|go|rs|dart)$|\.(?:test|spec)\.[^./]+$|(?:Test|Tests)\.(?:cs|java|kt|swift|rb|php)$)"
+)
 # A spec waits for its lead to start, is being written, asks the user, or is blocked; then it is approved or dropped.
 SPEC_OPEN = ("waiting", "writing", "asking", "blocked")
 SPEC_OPTIONS = ["approve", "drop"]
@@ -642,6 +650,74 @@ def guiding(state):
     finish without the user, so not once it is finished, blocked, asking, or waiting for a model with capacity."""
     task = state["tasks"].get(state.get("guide"))
     return bool(task) and task["state"] not in (*FINISHED, "blocked", "asking") and not task.get("held")
+
+
+def bootstrapping(state):
+    """Whether the project bootstrap task holds plans not started yet: only while it can still finish without the user."""
+    task = state["tasks"].get(state.get("bootstrap"))
+    return bool(task) and task["state"] not in (*FINISHED, "blocked", "asking") and not task.get("held")
+
+
+def has_test_file(paths):
+    """Whether the repository file list contains at least one test file (excluding .github/)."""
+    for raw in paths:
+        norm = raw.replace("\\", "/")
+        if norm.startswith(".github/"):
+            continue
+        parts = norm.split("/")
+        if any(part.lower() in TEST_DIRS for part in parts[:-1]) or TEST_FILE.search(parts[-1]):
+            return True
+    return False
+
+
+def has_ci_workflow(paths, read_file):
+    """Whether the repository has .github/workflows/ci.yml (or another CI workflow) running commands on PRs and pushes."""
+    workflows = [p for p in paths if p.startswith(".github/workflows/") and p.endswith((".yml", ".yaml"))]
+    ordered = sorted(workflows, key=lambda p: (p not in {".github/workflows/ci.yml", ".github/workflows/ci.yaml"}, p))
+    for path in ordered:
+        body = read_file(path) or ""
+        if re.search(r"\bpull_request\b", body) and re.search(r"\bpush\b", body) and re.search(r"^\s*(?:-\s*)?run\s*:", body, re.M):
+            return True
+    return False
+
+
+def validate_note(raw, task_name):
+    """Validate a task note: one-sentence change, rules to keep, proving tests, and what must not change."""
+    require(isinstance(raw, dict), f"Task {task_name}: note must be an object with change, rules, tests and mustNotChange")
+    change = raw.get("change")
+    require(isinstance(change, str) and change.strip(),
+            f"Task {task_name}: note.change says in one sentence what should change")
+    normalized = {"change": change.strip()}
+    labels = {
+        "rules": "rules it must keep",
+        "tests": "tests that prove it (new test, or regression test for a bug)",
+        "mustNotChange": "what must not change (public types, other features, existing tests)",
+    }
+    for key, desc in labels.items():
+        value = raw.get(key)
+        if isinstance(value, str):
+            items = [value.strip()] if value.strip() else []
+        elif isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value):
+            items = [v.strip() for v in value]
+        else:
+            items = []
+        require(items, f"Task {task_name}: note.{key} names {desc}")
+        normalized[key] = items
+    return normalized
+
+
+def ci_off_merge_ok(config, state, task, head):
+    """While CI is off, a PR merges only if the reviewer's local check passed on this exact commit. Unreviewed PRs
+    rely on worker pr's local check; PRs approved before CI was turned off on a project with no local checks also pass."""
+    if state.get("ciOn", True):
+        return True
+    if unreviewed_reason(state, task):
+        return True
+    if task.get("reviewerCheckedSha") == head:
+        return True
+    if task.get("approvedWhileCiOn") and not config.get("checks"):
+        return True
+    return False
 
 
 def maker(task):
@@ -1555,18 +1631,85 @@ class Flow:
         if on:  # What CI off removed, as it was, and the binding's own checks, which an older CI off may have taken.
             back = list(state.get("ciRemoved") or [])
             back += [{"context": n} for n in config["github"]["requiredChecks"] if n not in {c["context"] for c in back}]
-            return gh.restore_ci_checks(config["branch"], back), []
-        return gh.drop_ci_checks(config["branch"])
+            changed = gh.restore_ci_checks(config["branch"], back)
+            ci_run = None
+            if not state.get("ciOn", True) and hasattr(gh, "trigger_ci"):
+                try:
+                    ci_run = gh.trigger_ci(config["branch"])
+                except github.Failed as error:
+                    ci_run = {"status": "unavailable", "reason": str(error)}
+            return changed, [], ci_run
+        changed, removed = gh.drop_ci_checks(config["branch"])
+        return changed, removed, None
+
+    def add_ci_failure_task(self, config, state, detail):
+        """Queue a new task reporting a default-branch CI failure after turning CI back on."""
+        name, count = "CI check", 1
+        while name in state["plans"]:
+            count += 1
+            name = f"CI check ({count})"
+        branch = config["branch"]
+        state["plans"][name] = {"plan": name, "owns": ["."], "dependsOn": [], "status": "open", "started": False}
+        task_id = next_id(state, "t")
+        state["tasks"][task_id] = {
+            "id": task_id, "plan": name, "task": f"Fix CI on {branch}",
+            "brief": f"CI failed on {branch} after turning CI back on: {detail}. Reproduce the failure, fix it, "
+                     "add a regression test, and make sure the check command passes.",
+            "note": {
+                "change": f"Fix the failing CI check on {branch} ({detail}).",
+                "rules": ["Follow AGENTS.md and the shared engineering rules", "All checks and CI must pass"],
+                "tests": ["Add a regression test covering the failure that broke CI"],
+                "mustNotChange": ["Unrelated features", "Existing passing tests", "Public types unless required"],
+            },
+            "owns": ["."], "after": [], "kind": "task", "state": "waiting", "rev": 0, "history": [],
+        }
+        state["tell"].append(f"CI failed on {branch} after turning CI back on ({detail}): queued {task_id} ({name}) to fix it.")
+        return task_id
+
+    def check_branch_ci(self, project):
+        """After CI is turned back on and triggered on the default branch, report any failure as a new task."""
+        config, state = self.load(project)
+        recheck = state.get("ciRecheck")
+        if state["control"] != "active" or not state.get("ciOn", True) or not recheck:
+            return
+        gh = self.hub_for(config["github"]["repo"])
+        if not hasattr(gh, "branch_ci"):
+            return
+        try:
+            outcome = gh.branch_ci(config["branch"], config["github"]["requiredChecks"])
+            health.ok(self.path.parent, "github")
+        except github.Failed as error:
+            health.failed(self.path.parent, "github", error)
+            return
+        if outcome["status"] == "pending":
+            return
+
+        def change(config, state):
+            if not state.get("ciRecheck") or not state.get("ciOn", True):
+                return {}
+            state.pop("ciRecheck", None)
+            if outcome["status"] == "failed":
+                detail = ", ".join(outcome.get("failed") or ["CI"])
+                return {"ciFailureTask": self.add_ci_failure_task(config, state, detail)}
+            state["tell"].append(f"CI passed on {config['branch']} after turning CI back on.")
+            return {"ciRecheck": "passed"}
+        self.transact(project, change, "ci_recheck")
 
     def apply_ci(self, config, state, req, ci_result=None):
         """Apply a validated CI switch change to state using GitHub's result."""
         on = req.get("on")
         require(isinstance(on, bool), "on is true or false")
-        changed, removed = ci_result if ci_result is not None else ([], [])
+        if ci_result is None:
+            changed, removed, ci_run = [], [], None
+        elif len(ci_result) == 2:
+            changed, removed, ci_run = ci_result[0], ci_result[1], None
+        else:
+            changed, removed, ci_run = ci_result
         state["ciOn"] = on
         if on:
             state.pop("ciRemoved", None)
         else:
+            state.pop("ciRecheck", None)
             saved = state.get("ciRemoved") or []
             state["ciRemoved"] = saved + [c for c in removed if c["context"] not in {s["context"] for s in saved}]
         freed = [] if on else [t for t in state["tasks"].values() if t["state"] in {"ci_failed", "pipeline_wait"}]
@@ -1574,7 +1717,20 @@ class Flow:
             for key in ("ciFailed", "pipeline", "waitingOn"):
                 task.pop(key, None)
             self.move(task, "confirmed", "CI is off")
-        return {"ci": on, "changed": changed, "freed": [t["id"] for t in freed]}
+        recheck_task = None
+        if on and ci_run:
+            status = ci_run.get("status")
+            if status == "failed":
+                detail = f"{ci_run.get('workflow', 'CI')} ({ci_run.get('conclusion') or 'failed'})"
+                recheck_task = self.add_ci_failure_task(config, state, detail)
+            elif status in {"dispatched", "rerun"}:
+                state["ciRecheck"] = {"branch": config["branch"], "workflow": ci_run.get("workflow"), "at": now()}
+            elif status == "unavailable":
+                state["tell"].append(
+                    f"Could not trigger CI on {config['branch']} after turning CI back on: {ci_run.get('reason')}")
+        return {"ci": on, "changed": changed, "freed": [t["id"] for t in freed],
+                **({"ciRun": ci_run} if ci_run else {}),
+                **({"ciFailureTask": recheck_task} if recheck_task else {})}
 
     def ci(self, project, req):
         """The user turns GitHub's CI off, as when GitHub billing stops Actions, or back on. Off, a PR merges on its local
@@ -1689,8 +1845,11 @@ class Flow:
                                                   "user's own words first")
             require(name not in state["plans"], f"Plan {name} is already queued; give the new plan another name")
             require(not (spec and spec["state"] in SPEC_OPEN), f"Plan {name} already has an open spec")
+            single = req.get("single", False)
+            require(isinstance(single, bool), "single is true or false")
             specs[name] = {"id": name, "kind": "spec", "task": "Spec", "plan": name, "request": request,
-                           "state": "waiting", "rev": 0, "history": [], "lead": None, "draft": None, "answers": []}
+                           "single": single, "state": "waiting", "rev": 0, "history": [], "lead": None,
+                           "draft": None, "answers": []}
             return {"spec": name, "state": "waiting", "next": "Run next: it starts the lead."}
         return self.transact(project, change, "spec")
 
@@ -1765,8 +1924,9 @@ class Flow:
         def change(config, state):
             if lead_on(state):
                 self.one_task(req)
-            # The task that writes the first AGENTS.md is the workflow's own, not a queue the user set.
-            require(not any(t["state"] in OPEN and t["id"] != state.get("guide") for t in state["tasks"].values()),
+            # The workflow's automatic bootstrap and first AGENTS.md tasks are not a queue the user set.
+            require(not any(t["state"] in OPEN and t["id"] not in {state.get("guide"), state.get("bootstrap")}
+                            for t in state["tasks"].values()),
                     "A queue is running; add to it with queue_edit")
             for plan in plans:
                 self.add_plan(state, plan)
@@ -1791,9 +1951,11 @@ class Flow:
         for item in tasks:
             task_name = text(item.get("task"), "task")
             after = [names[a] if a in names else self.task_id(state, a) for a in item.get("after") or []]
+            note = validate_note(item["note"], task_name) if item.get("note") is not None else None
             task_id = next_id(state, "t")
             names[task_name] = task_id
             state["tasks"][task_id] = {"id": task_id, "plan": name, "task": task_name, "brief": item.get("brief") or "",
+                                       **({"note": note} if note else {}),
                                        "owns": item.get("owns") or state["plans"][name]["owns"], "after": after,
                                        "kind": "task", "state": "waiting", "rev": 0, "history": []}
         return list(names.values())
@@ -1889,7 +2051,9 @@ class Flow:
 
     def next(self, project, req):
         self.harness_merges(project)
+        self.bootstrap(project)
         self.guide(project)
+        self.check_branch_ci(project)
         config, state = self.load(project)
         ready = {t["id"] for t in state["tasks"].values()
                  if t["state"] == "waiting" and self.unblocked(state, t) and not self.parked(state, t)}
@@ -2713,7 +2877,8 @@ class Flow:
 
     def unblocked(self, state, task):
         plan = state["plans"][task["plan"]]
-        if not plan["started"] and task["id"] != state.get("guide") and guiding(state):
+        if not plan["started"] and task["id"] not in {state.get("guide"), state.get("bootstrap")} \
+                and (guiding(state) or bootstrapping(state)):
             return False
         return (all(state["plans"][p]["status"] == "done" for p in plan["dependsOn"])
                 and all(state["tasks"][a]["state"] in FINISHED for a in task["after"]))
@@ -2882,7 +3047,8 @@ class Flow:
         task["reviewer"] = worker["id"]
         self.move(task, "reviewing")
         self.delegate(config, state, worker, f"Review {task['plan']}: {task['task']}", "review", "shared",
-                      reviewer_brief(config, task, worker, state["plans"][task["plan"]].get("spec")))
+                      reviewer_brief(config, task, worker, state["plans"][task["plan"]].get("spec"),
+                                     ci_on=state.get("ciOn", True)))
 
     def other_family(self, config, state, task, worker):
         """A reviewer whose model is of the same family as the model that wrote the PR (its implementer's; for a pipeline
@@ -3007,11 +3173,11 @@ class Flow:
         require(not worker.get("stopCancelled"), "This worker was cancelled when the workflow stopped; end your turn")
         handler = {"pr": self.pr, "stuck": self.stuck, "waits": self.waits, "review": self.review, "take": self.take,
                    "update": self.update, "merge": self.merge, "failed": self.failed, "pipeline": self.pipeline,
-                   "submit": self.submit, "unchanged": self.unchanged}.get(command)
+                   "protect": self.protect, "submit": self.submit, "unchanged": self.unchanged}.get(command)
         require(handler, f"{command} is not available yet")
         if command == "unchanged":
             require(worker["role"] == "docs", "Only a docs worker runs unchanged")
-        if command in {"take", "update", "merge", "failed", "pipeline"}:
+        if command in {"take", "update", "merge", "failed", "pipeline", "protect"}:
             require(worker["role"] == "devops", f"Only DevOps runs {command}")
         if command == "submit":
             require(worker["role"] == "lead", "Only a lead runs submit")
@@ -3235,7 +3401,7 @@ class Flow:
             spec = (state.get("specs") or {}).get(worker.get("spec"))
             require(spec and spec.get("lead") == worker["id"] and spec["state"] == "writing",
                     "This spec is not waiting for you; end your turn")
-            spec["draft"] = self.spec_draft(state, spec["plan"], raw)
+            spec["draft"] = self.spec_draft(state, spec["plan"], raw, single=bool(spec.get("single")))
             self.reported(state, worker, spec)
             self.move(spec, "asking", "its lead submitted it")
             ask_id = next_id(state, "a")
@@ -3245,44 +3411,63 @@ class Flow:
                                                "their words here. End your turn."}
         return self.transact(project, change, "submit")
 
-    def spec_draft(self, state, name, raw):
+    def spec_draft(self, state, name, raw, single=False):
         """A lead's file as a spec and its plan, checked as queue_set checks a plan and on a copy of the queue, so
         nothing is queued yet. Each refusal says what to fix in the file."""
         def check(ok, message):
             require(ok, f"{message}. Fix the file and run this again.")
         check(isinstance(raw, dict), "The file holds one JSON object with goal, inScope, outOfScope, questions, owns, "
                                      "dependsOn and tasks")
-        check(isinstance(raw.get("goal"), str) and raw["goal"].strip(), "goal says in a few sentences what the work is for")
+        tasks = raw.get("tasks")
+        check(isinstance(tasks, list) and tasks and all(isinstance(t, dict) for t in tasks), "tasks lists the plan's tasks")
+        if single:
+            check(len(tasks) == 1, "A single-task note must list exactly one task")
+        names = [t.get("task").strip() if isinstance(t.get("task"), str) else None for t in tasks]
+        check(all(names), "Each task has a name in task")
+        check(len(set(names)) == len(names), "Each task's name is its own: two tasks share one")
+        normalized_tasks = []
+        for task in tasks:
+            task_name = task["task"].strip()
+            note = None
+            if single or task.get("note") is not None:
+                check(task.get("note") is not None,
+                      f"Task {task_name} needs a note with change, rules, tests and mustNotChange")
+                try:
+                    note = validate_note(task["note"], task_name)
+                except Refused as error:
+                    check(False, str(error))
+            brief = task.get("brief").strip() if isinstance(task.get("brief"), str) else ""
+            if not brief and note:
+                brief = note["change"]
+            check(bool(brief), f"Task {task_name} needs a brief: what to change and how to tell it is done")
+            owns = task.get("owns")
+            check(owns is None or (isinstance(owns, list) and owns and all(isinstance(o, str) and o for o in owns)),
+                  f"Task {task_name}: owns lists the paths it may change")
+            check(isinstance(task.get("after") or [], list), f"Task {task_name}: after lists the tasks it waits for")
+            normalized_tasks.append({"task": task_name, "brief": brief, **({"note": note} if note else {}),
+                                     **({"owns": owns} if owns else {}), "after": task.get("after") or []})
+        goal_raw = raw.get("goal")
+        if single and not (isinstance(goal_raw, str) and goal_raw.strip()):
+            goal = normalized_tasks[0]["note"]["change"]
+        else:
+            check(isinstance(goal_raw, str) and goal_raw.strip(), "goal says in a few sentences what the work is for")
+            goal = goal_raw.strip()
         found = {}
         for key in ("inScope", "outOfScope", "questions"):
             value = raw.get(key) or []
             check(isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value),
                   f"{key} lists short texts; [] for none")
             found[key] = [v.strip() for v in value]
-        tasks = raw.get("tasks")
-        check(isinstance(tasks, list) and tasks and all(isinstance(t, dict) for t in tasks), "tasks lists the plan's tasks")
-        names = [t.get("task").strip() if isinstance(t.get("task"), str) else None for t in tasks]
-        check(all(names), "Each task has a name in task")
-        check(len(set(names)) == len(names), "Each task's name is its own: two tasks share one")
-        for task in tasks:
-            check(isinstance(task.get("brief"), str) and task["brief"].strip(),
-                  f"Task {task['task']} needs a brief: what to change and how to tell it is done")
-            owns = task.get("owns")
-            check(owns is None or (isinstance(owns, list) and owns and all(isinstance(o, str) and o for o in owns)),
-                  f"Task {task['task']}: owns lists the paths it may change")
-            check(isinstance(task.get("after") or [], list), f"Task {task['task']}: after lists the tasks it waits for")
-        owns = raw.get("owns") or list(dict.fromkeys(o for t in tasks for o in t.get("owns") or []))
-        plan = {"plan": name, "owns": owns, "dependsOn": raw.get("dependsOn") or [], "tasks": [
-            {"task": t["task"].strip(), "brief": t["brief"].strip(), **({"owns": t["owns"]} if t.get("owns") else {}),
-             "after": t.get("after") or []} for t in tasks]}
+        owns = raw.get("owns") or list(dict.fromkeys(o for t in normalized_tasks for o in t.get("owns") or []))
+        plan = {"plan": name, "owns": owns, "dependsOn": raw.get("dependsOn") or [], "tasks": normalized_tasks}
         try:
             self.add_plan(copy.deepcopy(state), copy.deepcopy(plan))
         except Refused as error:
             check(False, f"The plan is refused: {error}")
-        words = spec_text(raw["goal"].strip(), found)
+        words = spec_text(goal, found)
         check(len(words) <= SPEC_CHARS, f"The spec's text (goal, scope and questions) is {len(words)} characters; keep it "
                                         f"within {SPEC_CHARS}")
-        return {"goal": raw["goal"].strip(), **found, "text": words, "owns": plan["owns"],
+        return {"goal": goal, **found, "text": words, "owns": plan["owns"],
                 "dependsOn": plan["dependsOn"], "tasks": plan["tasks"]}
 
     def submitted(self, config, project, name, args, decisions=False):
@@ -3316,8 +3501,25 @@ class Flow:
         gh = self.hub_for(config["github"]["repo"])
         head = gh.pull(task["pr"])["head"]
         require(head == sha, f"PR #{task['pr']} moved to {head[:12]} after the commit you reviewed; end your turn")
+        ci_on = state.get("ciOn", True)
+        review_evidence = None
+        labeled = False
         if verdict == "approve":
-            gh.approve(sha, f"Approved by the t3 workflow reviewer ({worker['model']})")
+            if not ci_on:
+                tree = self.checkout(config, args.get("path") or task.get("worktree") or Path.cwd(),
+                                     {"number": task["pr"], "head": sha})
+                review_evidence = self.run_checks(config, project, f"{task['id']}-review", tree, sha)
+                if not review_evidence["passed"]:
+                    raise Refused(
+                        "CI is off and local checks failed on this commit; request changes with --verdict changes instead:\n"
+                        + "\n".join(f"--- {r['name']}: {r['error'] or 'exit ' + str(r['returncode'])}\n{r['tail']}"
+                                    for r in review_evidence["results"] if not r["passed"]))
+                gh.approve(sha, f"Approved by the t3 workflow reviewer ({worker['model']}); local checks passed")
+                if hasattr(gh, "label"):
+                    gh.label(task["pr"], CI_OFF_LABEL)
+                    labeled = True
+            else:
+                gh.approve(sha, f"Approved by the t3 workflow reviewer ({worker['model']})")
 
         def change(config, state):
             task = state["tasks"][worker["task"]]
@@ -3327,6 +3529,14 @@ class Flow:
             task.pop("returned", None)
             if verdict == "approve":
                 task["approvedSha"] = sha
+                if not ci_on:
+                    task["reviewerCheckedSha"] = sha
+                    task["reviewerEvidence"] = review_evidence
+                    if labeled:
+                        task["ciOffLabeled"] = True
+                    task.pop("approvedWhileCiOn", None)
+                else:
+                    task["approvedWhileCiOn"] = True
                 self.move(task, "approved", f"t3/review on {sha[:12]}")
             else:
                 task["rounds"] = task.get("rounds", 0) + 1
@@ -3398,6 +3608,13 @@ class Flow:
                 return {"result": "current", "head": head, "next": wait_steps(config, state, task)}
             if same:
                 task.update(head=head, approvedSha=head)
+                if not ci_off_merge_ok(config, state, task, head):
+                    task.pop("devops", None)
+                    self.reported(state, worker, task)
+                    self.move(task, "review_needed",
+                              f"updated with {config['branch']}; CI is off so reviewer must check {head[:12]}")
+                    return {"result": "updated", "head": head,
+                            "next": "CI is off and updating created a new commit: the reviewer will re-run local checks on it. End your turn."}
                 task["rev"] += 1
                 task["history"].append({"at": now(), "from": "merging", "to": "merging",
                                         "note": f"updated with {config['branch']}; approval carried to {head[:12]}"})
@@ -3410,12 +3627,72 @@ class Flow:
             return {"result": outcome, "next": "The task went back to its implementer. End your turn."}
         return self.transact(project, change, "update")
 
+    def attempt_branch_protection(self, config, state, head):
+        """Enable branch protection on the default branch after CI first passes on the bootstrap PR. Never raises on
+        GitHub permission/plan limits: returns the outcome to record once so the workflow reports it without retrying."""
+        branch = config["branch"]
+        gh = self.hub_for(config["github"]["repo"])
+        required = list(ci_checks(config, state))
+        if hasattr(gh, "passed_checks"):
+            try:
+                for name in gh.passed_checks(head):
+                    if name not in required:
+                        required.append(name)
+            except github.Failed:
+                pass
+        try:
+            changed = gh.setup(branch, required)
+            return {"status": "enabled", "branch": branch, "checks": required, "changed": changed, "at": now()}
+        except github.Failed as error:
+            return {"status": "failed", "branch": branch, "reason": str(error), "at": now()}
+
+    def record_branch_protection(self, state, outcome):
+        """Record a one-time branch protection attempt and queue a single user message."""
+        if not outcome or state.get("branchProtection"):
+            return
+        state["branchProtection"] = outcome
+        branch = outcome["branch"]
+        if outcome["status"] == "enabled":
+            checks = ", ".join(outcome.get("checks") or []) or "t3/review"
+            if outcome.get("changed"):
+                state["tell"].append(
+                    f"Enabled branch protection on {branch} (require PRs, required checks: {checks}, block force pushes).")
+            else:
+                state["tell"].append(f"Branch protection on {branch} is already enabled.")
+        else:
+            state["tell"].append(f"Could not enable branch protection on {branch}: {outcome['reason']}")
+
+    def protect(self, project, worker, args):
+        """DevOps enables protection on the default branch once CI passes on the bootstrap PR, or reports why it could not."""
+        config, state = self.load(project)
+        task = self.held(state, worker)
+        if state.get("branchProtection"):
+            recorded = state["branchProtection"]
+            return {"status": recorded["status"], **({"reason": recorded["reason"]} if recorded.get("reason") else {}),
+                    "next": "Branch protection was already attempted. Continue with merge."}
+        require(state.get("ciOn", True), "CI is off for this project; enable branch protection after CI runs")
+        gh = self.hub_for(config["github"]["repo"])
+        pr = gh.pull(task["pr"])
+        names = [*ci_checks(config, state), github.REVIEW_CONTEXT]
+        waiting = [f"{name} is {result}" for name, result in gh.checks(pr["head"], names).items() if result != "success"]
+        require(not waiting, f"PR #{task['pr']} CI has not passed yet: {', '.join(waiting)}.")
+        outcome = self.attempt_branch_protection(config, state, pr["head"])
+
+        def change(config, state):
+            self.record_branch_protection(state, outcome)
+            return {"status": outcome["status"], **({"reason": outcome["reason"]} if outcome.get("reason") else {}),
+                    **({"changed": outcome["changed"]} if outcome.get("changed") is not None else {}),
+                    "next": "Run merge next."}
+        return self.transact(project, change, "protect")
+
     def merge(self, project, worker, args):
         config, state = self.load(project)
         task = self.held(state, worker)
         rev, number = task["rev"], task["pr"]
         gh = self.hub_for(config["github"]["repo"])
         pr = gh.pull(number)
+        labeled = False
+        protection = None
         if pr["merged"]:  # An earlier merge that was not recorded.
             sha = pr["mergeCommit"]
         else:
@@ -3423,19 +3700,31 @@ class Flow:
             require(pr["head"] == task["head"] == task.get("approvedSha"),
                     f"PR #{number} is at {pr['head'][:12]}, but the approved commit is "
                     f"{(task.get('approvedSha') or 'none')[:12]}; run update")
+            require(ci_off_merge_ok(config, state, task, pr["head"]),
+                    f"PR #{number} cannot merge while CI is off: the reviewer's local check has not passed on commit "
+                    f"{pr['head'][:12]}")
             names = [*ci_checks(config, state), github.REVIEW_CONTEXT]
             waiting = [f"{name} is {result}" for name, result in gh.checks(pr["head"], names).items() if result != "success"]
             require(not waiting, f"PR #{number} cannot merge yet: {', '.join(waiting)}. {wait_steps(config, state, task)}")
+            if not state.get("ciOn", True) and not task.get("ciOffLabeled") and hasattr(gh, "label"):
+                gh.label(number, CI_OFF_LABEL)
+                labeled = True
             sha = gh.merge(number, pr["head"], f"{task['plan']}: {task['task']} (#{number})")
+            if task.get("kind") == "bootstrap" and state.get("ciOn", True) and not state.get("branchProtection"):
+                protection = self.attempt_branch_protection(config, state, pr["head"])
         moved = self.forward(config)
 
         def change(config, state):
             task = state["tasks"][self.held(state, worker)["id"]]
             require(task["rev"] == rev, "The task changed meanwhile")
             task.pop("devops", None)
+            if labeled:
+                task["ciOffLabeled"] = True
             task["size"] = pr_size(pr, task.get("size"))
             self.reported(state, worker, task)
             self.landed(state, task, sha, moved)
+            if protection:
+                self.record_branch_protection(state, protection)
             return {"merged": sha, "next": "End your turn."}
         return self.transact(project, change, "merge")
 
@@ -3470,23 +3759,23 @@ class Flow:
             task = self.harness_task(state) if state["control"] == "active" else None
             if not task:
                 return
-            outcome = self.merge_step(config, task, ci_checks(config, state))
+            outcome = self.merge_step(config, state, task, ci_checks(config, state))
             self.transact(project, lambda config, state: self.merge_record(config, state, task["id"], task["rev"], outcome),
                           "harness_merge")
             if outcome["result"] != "merged":
                 return
 
-    def merge_step(self, config, task, ci):
+    def merge_step(self, config, state, task, ci):
         """The GitHub side of one step, outside any transaction; ci names the CI checks it waits for."""
         try:
-            outcome = self.github_step(config, task, ci)
+            outcome = self.github_step(config, state, task, ci)
         except github.Failed as error:
             health.failed(self.path.parent, "github", error)
             return {"result": "github", "error": str(error)}
         health.ok(self.path.parent, "github")
         return outcome
 
-    def github_step(self, config, task, ci):
+    def github_step(self, config, state, task, ci):
         gh, number = self.hub_for(config["github"]["repo"]), task["pr"]
         pr = gh.pull(number)
         if pr["merged"]:  # An earlier merge that was not recorded.
@@ -3503,22 +3792,36 @@ class Flow:
             outcome = "carried"
         if outcome != "current":
             return {"result": outcome, "head": head}
+        if not ci_off_merge_ok(config, state, task, head):
+            return {"result": "ci_off_unchecked", "head": head}
         checks = gh.checks(head, [*ci, github.REVIEW_CONTEXT])
         failed = [name for name, result in checks.items() if result == "failure"]
         if failed:
             return {"result": "ci", "failed": failed}
         if any(result != "success" for result in checks.values()):
             return {"result": "waiting"}
+        labeled = False
+        if not state.get("ciOn", True) and not task.get("ciOffLabeled") and hasattr(gh, "label"):
+            gh.label(number, CI_OFF_LABEL)
+            labeled = True
         sha = gh.merge(number, head, f"{task['plan']}: {task['task']} (#{number})")
-        return {"result": "merged", "sha": sha, "moved": self.forward(config), "size": pr_size(pr)}
+        protection = None
+        if task.get("kind") == "bootstrap" and state.get("ciOn", True) and not state.get("branchProtection"):
+            protection = self.attempt_branch_protection(config, state, head)
+        return {"result": "merged", "sha": sha, "moved": self.forward(config), "size": pr_size(pr),
+                "labeled": labeled, "protection": protection}
 
     def merge_record(self, config, state, task_id, rev, outcome):
         task, result = state["tasks"][task_id], outcome["result"]
         number = task["pr"]
         if result == "merged":  # A fact on GitHub, whatever happened here meanwhile.
             task.pop("merger", None)
+            if outcome.get("labeled"):
+                task["ciOffLabeled"] = True
             task["size"] = outcome.get("size") if outcome.get("size") not in (None, "unknown") else task.get("size")
             self.landed(state, task, outcome["sha"], outcome.get("moved"))
+            if outcome.get("protection"):
+                self.record_branch_protection(state, outcome["protection"])
             return outcome
         if task["rev"] != rev or task["state"] not in {"confirmed", "merging"}:
             return outcome  # The task moved on meanwhile.
@@ -3537,6 +3840,10 @@ class Flow:
                 self.move(task, "merging", "the harness merges it")
             return outcome
         task.pop("merger", None)
+        if result == "ci_off_unchecked":
+            task["head"] = outcome.get("head", task["head"])
+            self.move(task, "review_needed", "CI is off: reviewer must run local checks on this exact commit")
+            return outcome
         if result == "closed":
             task["blockedFrom"], task["blockedWorker"] = "merging", None
             self.move(task, "blocked", f"PR #{number} was closed without merging")
@@ -3756,6 +4063,113 @@ class Flow:
             "covers": [t["id"] for t in fresh], "state": "waiting", "rev": 0, "history": []}
         return True
 
+    def repo_snapshot(self, config):
+        """Files on origin/<branch> and a reader for file contents there, or None when git cannot tell."""
+        tree, branch = config["workspace"], config["branch"]
+        try:
+            git(tree, "fetch", "origin", branch, check=False)
+            code, listed, _ = git(tree, "ls-tree", "-r", "--name-only", f"origin/{branch}", check=False)
+        except OSError:
+            return None
+        if code:
+            return None
+        paths = [line.strip() for line in listed.splitlines() if line.strip()]
+
+        def read_at(relpath):
+            if relpath not in paths:
+                return None
+            c, out, _ = git(tree, "show", f"origin/{branch}:{relpath}", check=False)
+            return out if c == 0 else None
+
+        return paths, read_at
+
+    def bootstrap_missing(self, config, state):
+        """Which self-checking pieces are missing on origin/<branch>, or None when git cannot tell."""
+        snap = self.repo_snapshot(config)
+        if snap is None:
+            return None
+        paths, read_at = snap
+        missing = []
+        has_tests = has_test_file(paths)
+        has_ci = has_ci_workflow(paths, read_at)
+        agents_text = read_at(AGENTS)
+        has_agents = agents_text is not None
+        has_agents_check = bool(agents_text and CHECK_LINE.search(agents_text))
+        has_check_cmd = bool(config.get("checks")) or has_ci
+        if not has_check_cmd:
+            missing.append("check_command")
+        if not has_tests:
+            missing.append("tests")
+        if not has_ci:
+            missing.append("ci_workflow")
+        if not has_agents_check:
+            missing.append("agents_check_line")
+        # If ONLY AGENTS.md is missing completely, let guide() write it when docs are on; when docs are off with
+        # no feature plan queued yet, wait until docs turn on or a plan is queued.
+        if missing == ["agents_check_line"] and not has_agents:
+            if state.get("docsOn", True):
+                return []
+            has_feature_plan = any(p["status"] != "done" and name != BOOTSTRAP_PLAN for name, p in state["plans"].items())
+            if not has_feature_plan:
+                return None
+        return missing
+
+    def bootstrap(self, project):
+        """When an active project is missing its check command, a real test, .github/workflows/ci.yml, or the
+        AGENTS.md check-command line, create a bootstrap task first; unstarted plans wait for it."""
+        config, state = self.load(project)
+        if state["control"] != "active" or "bootstrap" in state:
+            return
+        missing = self.bootstrap_missing(config, state)
+        if missing is None:
+            return
+
+        def change(config, state):
+            if state["control"] != "active" or "bootstrap" in state:
+                return {}
+            if not missing:
+                state["bootstrap"] = None
+                return {}
+            name, count = BOOTSTRAP_PLAN, 1
+            while name in state["plans"]:
+                count += 1
+                name = f"{BOOTSTRAP_PLAN} ({count})"
+            descriptions = {
+                "check_command": "one check command for the stack running types, lint, format, and tests",
+                "tests": "at least one real test of the project's main behavior",
+                "ci_workflow": ".github/workflows/ci.yml running the check command on pull requests and pushes",
+                "agents_check_line": (f"{AGENTS} including the shared engineering rules from "
+                                      f"{slash(ENGINEERING_RULES)} verbatim under \"## Shared engineering rules\" and "
+                                      "the line: \"Run <check command> before every commit; it must pass.\""),
+            }
+            missing_text = "; ".join(descriptions[m] for m in missing)
+            state["plans"][name] = {"plan": name, "owns": ["."], "dependsOn": [], "status": "open", "started": False}
+            task_id = next_id(state, "t")
+            state["tasks"][task_id] = {
+                "id": task_id, "plan": name, "task": "Bootstrap project checks and CI",
+                "brief": (f"Set up deterministic self-checking for this project. Missing: {missing_text}. "
+                          "Add a single check command for the stack (e.g. npm run check, dotnet format + build "
+                          "-warnaserror + test, ruff + mypy + pytest), at least one real test of main behavior, "
+                          ".github/workflows/ci.yml running that check command on pull_request and push, and AGENTS.md "
+                          f"with {slash(ENGINEERING_RULES)} verbatim under \"## Shared engineering rules\" plus "
+                          "\"Run <check command> before every commit; it must pass.\""),
+                "note": {
+                    "change": f"Add the missing self-checking pieces ({', '.join(missing)}) so the project checks itself in CI.",
+                    "rules": ["One check command runs types, lint, format, and tests",
+                              "AGENTS.md includes Shared engineering rules unchanged and the check-command rule"],
+                    "tests": ["At least one real test of the project's main behavior that passes under the check command"],
+                    "mustNotChange": ["Existing product behavior", "Existing public types or passing tests"],
+                },
+                "owns": ["."], "after": [], "kind": "bootstrap", "state": "waiting", "rev": 0, "history": [],
+            }
+            state["bootstrap"] = task_id
+            state["guide"] = None  # Bootstrap writes AGENTS.md too.
+            state["tell"].append(
+                f"The project is missing self-checking setup ({', '.join(missing)}): a bootstrap task runs first, "
+                "and plans that have not started wait for it.")
+            return {"bootstrap": task_id, "missing": missing}
+        self.transact(project, change, "bootstrap")
+
     def guide(self, project):
         """Once per binding, while it is active with the docs worker on: when the branch has no AGENTS.md, a plan whose
         one docs task writes it, which plans not started yet wait for. state["guide"] keeps that task's id, or
@@ -3904,6 +4318,20 @@ def waits_line(state, task, me):
 TASK, NEED = '"<task>"', '"<the file you need and what in it>"'
 
 
+def note_lines(task):
+    """Structured task note lines for implementer and reviewer briefs."""
+    note = task.get("note")
+    if not note:
+        return []
+    return [
+        "Task note:",
+        f"- What should change: {note['change']}",
+        f"- Rules it must keep: {'; '.join(note['rules'])}",
+        f"- Tests that prove it: {'; '.join(note['tests'])}",
+        f"- What must not change: {'; '.join(note['mustNotChange'])}",
+    ]
+
+
 def implementer_brief(config, state, task, worker):
     branch = config["branch"]
     me = f"--worker {worker['id']} --token {worker['token']}"
@@ -3926,20 +4354,27 @@ def implementer_brief(config, state, task, worker):
                  f"Task: {task['task']}.", f"Brief: {task['brief']}",
                  *([f"The plan's spec:\n{spec['text']}"] if spec else []),
                  "Change no code, and create no changelog: update one only if it already exists.",
-                 f"{AGENTS} at the repo's root is yours too: create it when the project has none.",
+                 f"{AGENTS} at the repo's root is yours too: create it when the project has none. Always include "
+                 f"{slash(ENGINEERING_RULES)} verbatim under \"## Shared engineering rules\" (project-specific rules go "
+                 "below it, never remove or weaken the shared section).",
                  f"If nothing needs updating, run {command('worker', 'unchanged', me, '--why', WHY_UNCHANGED)} instead "
                  "of opening a PR, and end your turn."]
     else:
         about = [f"You are the implementer of one task in the t3 workflow. First read "
                  f"{slash(ROOT / 'references' / 'implementer.md')}.",
                  f"Plan: {task['plan']}. Task: {task['task']}.", f"Brief: {task['brief'] or task['task']}",
-                 *([f"The plan's goal: {spec['goal']}"] if spec else [])]
+                 *([f"The plan's goal: {spec['goal']}"] if spec else []),
+                 *note_lines(task)]
+    ci_off = ([] if state.get("ciOn", True) else [
+        "CI is off: run the project's check command before every commit and paste the result in the PR body; "
+        "fix any failing check before handing over."])
     return "\n".join([
         *about,
         f"Paths you may change: {', '.join(task['owns'])}.",
         *unlinked_lines(task, implementer=True),
         start[0],
         f"Keep this checkout's branch name. Never push to {branch}, never force-push, never merge.",
+        *ci_off,
         start[1],
         "The PR's body ends with a \"## Decisions\" section: each call this brief left open, what you chose and why, "
         "or \"None\" when there were none. worker pr refuses a PR without one.",
@@ -4029,15 +4464,16 @@ def devops_brief(config, plan, worker):
         f"You merge confirmed pull requests into {config['branch']}, one per turn, and you own the CI workflows and repo settings.",
         f"Start with: {command('worker', 'take', me)}",
         "It gives you one job, or tells you to end your turn. Follow devops.md for the job, then end your turn.",
-        f"Your other commands: {command('worker', '<update|merge|failed|pipeline>', me, '...')}",
+        f"Your other commands: {command('worker', '<update|merge|failed|pipeline|protect>', me, '...')}",
     ])
 
 
 def wait_steps(config, state, task):
     if not state.get("ciOn", True):
         return "CI is off for this project, so nothing waits for it: run merge."
-    return (f"Wait for CI: gh pr checks {task['pr']} --repo {config['github']['repo']} --watch --required. "
-            f"When it passes, run merge. If a check fails, follow devops.md: rerun a flaky one once, else run failed.")
+    extra = " Once CI passes on this bootstrap PR, run protect to enable branch protection, then run merge." if task.get("kind") == "bootstrap" else " When it passes, run merge."
+    return (f"Wait for CI: gh pr checks {task['pr']} --repo {config['github']['repo']} --watch --required."
+            f"{extra} If a check fails, follow devops.md: rerun a flaky one once, else run failed.")
 
 
 def devops_steps(config, task):
@@ -4072,14 +4508,19 @@ def reviewed_before(config, task, tree):
             f"git -C {tree} diff {reviews[-1]['sha']} {task['head']}"]
 
 
-def reviewer_brief(config, task, worker, spec=None):
+def reviewer_brief(config, task, worker, spec=None, ci_on=True):
     """`spec` is the plan's approved spec, which a task of the plan is judged against too."""
     me = f"--worker {worker['id']} --token {worker['token']}"
     tree, head, branch = slash(task["worktree"]), task["head"], config["branch"]
+    ci_off_lines = [] if ci_on else [
+        f"CI is off: re-run the project's check command yourself in {tree} on commit {head} (do not trust the "
+        f"implementer's result). If it fails, request changes. Approving verifies the local check on {head} and "
+        f"labels the PR \"{CI_OFF_LABEL}\"."]
     return "\n".join([
         f"You are the reviewer of one task in the t3 workflow. First read {slash(ROOT / 'references' / 'reviewer.md')}.",
         f"Plan: {task['plan']}. Task: {task['task']}.",
         f"Brief: {task['brief'] or task['task']}",
+        *note_lines(task),
         *([f"The plan's spec, which this task serves; judge the change against it too:\n{spec['text']}"]
           if spec and task.get("kind") != "pipeline" else []),
         f"Paths it may change: {', '.join(task['owns'])}.",
@@ -4099,6 +4540,7 @@ def reviewer_brief(config, task, worker, spec=None):
         f"Where the project can be run (its README or instructions say how), run it in {tree} and try what the task "
         f"changed, as a user would. Something that fails when tried is a blocking finding. In your comment, say what "
         f"you tried and what happened, or why you could not run it. Leave no files behind.",
+        *ci_off_lines,
         "Local checks at that commit:", *[f"- {line}" for line in evidence_lines(task)],
         f"Post your findings as one comment: gh pr comment {task['pr']} --repo {config['github']['repo']} --body \"...\"",
         f"Then run {command('worker', 'review', me, '--verdict', 'approve', '--sha', head)} "
@@ -4107,11 +4549,20 @@ def reviewer_brief(config, task, worker, spec=None):
 
 
 SPEC_FILE = '"<the JSON file>"'
+NOTE_EXAMPLE = {
+    "change": "One sentence saying what should change",
+    "rules": ["Rules it must keep"],
+    "tests": ["Tests that prove it (new test, or regression test for a bug)"],
+    "mustNotChange": ["Public types, other features, existing tests"],
+}
 SPEC_EXAMPLE = json.dumps({
     "goal": "What the work is for, in a few sentences", "inScope": ["What it does"], "outOfScope": ["What it leaves"],
     "questions": ["What the user must decide; [] for none"], "owns": ["src/"], "dependsOn": [],
-    "tasks": [{"task": "Add the table", "brief": "What to change and how to tell it is done", "owns": ["db/"]},
-              {"task": "Show it", "brief": "...", "owns": ["src/ui/"], "after": ["Add the table"]}]})
+    "tasks": [{"task": "Add the table", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["db/"]},
+              {"task": "Show it", "brief": "...", "note": NOTE_EXAMPLE, "owns": ["src/ui/"], "after": ["Add the table"]}]})
+SINGLE_NOTE_EXAMPLE = json.dumps({
+    "owns": ["src/"], "dependsOn": [],
+    "tasks": [{"task": "Fix the bug", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["src/"]}]})
 
 
 def spec_text(goal, found):
@@ -4141,6 +4592,13 @@ def lead_brief(config, state, spec, worker):
     me = f"--worker {worker['id']} --token {worker['token']}"
     queued = sorted((t for t in state["tasks"].values() if t["state"] not in FINISHED), key=lambda t: int(t["id"][1:]))
     earlier = spec.get("draft")
+    if spec.get("single"):
+        shape = ("This is a single-task change: full specs stay for multi-task work only. Write one task with a short "
+                 f"task note (change, rules, tests, mustNotChange) as JSON in your temporary folder, outside the "
+                 f"project, in this form: {SINGLE_NOTE_EXAMPLE}")
+    else:
+        shape = ("Write the spec and the plan (with a task note on every task: change, rules, tests, mustNotChange) as "
+                 f"one JSON object in a file in your temporary folder, outside the project, in this form: {SPEC_EXAMPLE}")
     return "\n".join([
         f"You are the lead of plan {spec['plan']} in the t3 workflow. First read {slash(ROOT / 'references' / 'lead.md')}.",
         f"The user's request: {spec['request']}",
@@ -4152,8 +4610,7 @@ def lead_brief(config, state, spec, worker):
            + "; ".join(f"{t['task']} ({t['plan']})" for t in queued[:20])] if queued else []),
         *([f"Plans already queued, which yours may wait for in dependsOn: {', '.join(state['plans'])}."]
           if state["plans"] else []),
-        "Write the spec and the plan as one JSON object in a file in your temporary folder, outside the project, in "
-        f"this form: {SPEC_EXAMPLE}",
+        shape,
         f"Keep the spec's text (goal, scope and questions) within {SPEC_CHARS} characters.",
         f"Then run: {command('worker', 'submit', me, '--file', SPEC_FILE)}",
         "If it refuses, fix the file and run it again. When it succeeds, end your turn: the spec goes to the user.",
