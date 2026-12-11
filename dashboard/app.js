@@ -3453,6 +3453,61 @@
     }
   }
 
+  // ---------- quiet refresh ----------
+  // States, workers and tasks change while the page is open, so it asks again every few seconds. It never does while
+  // the user is in the middle of something: unsaved changes, an open dialog or menu, a field in focus, a save or
+  // action running, or a tab nobody is looking at (that one refreshes as soon as it is shown again).
+  const REFRESH_MS = 10000;
+  let refreshing = false;
+
+  function quiet() {
+    if (document.hidden || app.busy || app.locked || !app.state || !app.state.t3Running) return false;
+    if (hasUnsavedChanges() || app.pendingDryRun || app.multiMenuOpen || app.pickerContext) return false;
+    if (document.querySelector("dialog[open]")) return false;
+    const active = document.activeElement;
+    return !(active && active.matches && active.matches("input, select, textarea"));
+  }
+
+  async function quietRefresh() {
+    if (refreshing || !quiet()) return;
+    refreshing = true;
+    try {
+      const stateRes = await apiGet("/api/state");
+      if (stateRes.locked) {
+        app.locked = true;
+        render();
+        return;
+      }
+      // A failed ask keeps what is shown; the next one tries again.
+      if (!stateRes.ok || !stateRes.data || !stateRes.data.ok || !quiet()) return;
+      const ids = app.route.view === "home" ? [] : app.route.ids;
+      if (ids.length && (await fetchProjectSettings(ids))) {
+        app.locked = true;
+        render();
+        return;
+      }
+      app.state = stateRes.data;
+      app.networkError = null;
+      app.loadedAt = new Date();
+      if (!quiet()) return; // The new data shows with the user's next action.
+      const focused = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.focusId;
+      const x = window.scrollX, y = window.scrollY;
+      render(focused || undefined);
+      window.scrollTo(x, y);
+    } catch (e) {
+      // Offline for a moment: keep the page as it is.
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function startQuietRefresh() {
+    setInterval(quietRefresh, REFRESH_MS);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) quietRefresh();
+    });
+  }
+
   function wireEvents() {
     $("lang-btn").addEventListener("click", () => {
       app.lang = app.lang === "ar" ? "en" : "ar";
@@ -3591,6 +3646,7 @@
     }
     applyChrome();
     await loadAll();
+    startQuietRefresh();
   }
 
   init();
