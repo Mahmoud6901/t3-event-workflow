@@ -3605,6 +3605,16 @@ class Flow:
             task = state["tasks"][self.held(state, worker)["id"]]
             require(task["rev"] == rev, "The task changed meanwhile; run take")
             if outcome == "current":
+                if not ci_off_merge_ok(config, state, task, head):
+                    # Approved without a review while the reviewer was off, then the user turned it back on: with
+                    # CI off the reviewer's local check is what lets it merge, so it goes to the reviewer, not to a
+                    # refused merge.
+                    task.pop("devops", None)
+                    self.reported(state, worker, task)
+                    self.move(task, "review_needed", f"CI is off, so the reviewer must check {head[:12]} before it merges")
+                    return {"result": "current", "head": head,
+                            "next": "CI is off and no reviewer has checked this commit: the reviewer will run the local "
+                                    "checks on it first. End your turn."}
                 return {"result": "current", "head": head, "next": wait_steps(config, state, task)}
             if same:
                 task.update(head=head, approvedSha=head)

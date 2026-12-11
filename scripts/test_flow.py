@@ -4583,6 +4583,39 @@ class FlowTests(unittest.TestCase):
         self.assertNotEqual(updated["head"], head)
         self.assertEqual(self.status()["tasks"][0]["state"], "review_needed")
 
+    def test_with_ci_off_a_pr_approved_while_the_reviewer_was_off_goes_to_the_reviewer_once_it_is_back_on(self):
+        check = [{"name": "check", "argv": [sys.executable, "-c", "print('ok')"], "cwd": ".", "timeoutSeconds": 30}]
+        self.bind(checks=check)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        self.assertTrue(self.orchestrator("reviewer", on=False, authorization="Turn the reviewer off.")["ok"])
+        self.queue("Fix the login typo")
+        (impl,) = self.start()
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        sent = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertEqual((sent["ok"], sent["state"]), (True, "approved"), sent)
+        head = git(tree, "rev-parse", "HEAD")
+        self.assertTrue(self.orchestrator("reviewer", on=True, authorization="Turn the reviewer back on.")["ok"])
+
+        # DevOps takes the merge, but no reviewer has checked the commit: update hands it to the reviewer.
+        (devops_call,) = self.start()
+        devops = worker_command(devops_call)
+        self.assertEqual(self.worker("take", *devops)["job"], "merge")
+        updated = self.worker("update", *devops)
+        self.assertEqual((updated["ok"], updated["result"]), (True, "current"), updated)
+        self.assertIn("the reviewer will run the local checks", updated["next"])
+        self.assertEqual(self.status()["tasks"][0]["state"], "review_needed")
+        self.assertEqual(self.hub.merged, [])
+
+        # The reviewer's approval runs the local checks on that commit, and then the merge goes through.
+        review = next(call for call in self.start() if "reviewer" in call["arguments"]["task"])
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)["ok"])
+        self.assertEqual(self.stored()["tasks"]["t1"]["reviewerCheckedSha"], head)
+        self.start()
+        self.assertEqual(self.worker("take", *devops)["job"], "merge", "the same DevOps worker takes it again")
+        self.worker("update", *devops)
+        self.assertTrue(self.worker("merge", *devops)["ok"])
+        self.assertEqual(self.hub.merged, [7])
+
     def test_turning_ci_back_on_triggers_ci_on_default_branch_and_reports_failure_as_a_new_task(self):
         self.bind()
         self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
