@@ -3230,6 +3230,7 @@ class Flow:
         """The binding's local checks in the worker's checkout; their logs go under state/harness-artifacts."""
         folder = self.path.parent.joinpath("harness-artifacts", *(places.segment(part) for part in (project, name, head)))
         folder.mkdir(parents=True, exist_ok=True)
+        clean = not git(tree, "status", "--porcelain")
         results = []
         for index, check in enumerate(config["checks"], 1):
             log = folder / f"check-{index}.log"
@@ -3245,8 +3246,19 @@ class Flow:
             tail = log.read_bytes()[-2000:].decode("utf-8", "replace")
             results.append({"name": check["name"], "passed": code == 0, "returncode": code, "error": error,
                             "log": str(log), "tail": tail})
+        # A check may write into the checkout: a newer Flutter, for one, adds an analyzer exclude to
+        # analysis_options.yaml. The checkout was clean before the checks, so it is put back as it was, or the next
+        # worker who uses it (the reviewer, in the implementer's checkout) is refused for changes nobody made.
+        restored = []
+        if clean:
+            restored = sorted({*git(tree, "ls-files", "--modified", "--deleted").splitlines(),
+                               *git(tree, "ls-files", "--others", "--exclude-standard").splitlines()})
+            if restored:
+                git(tree, "checkout", "--", ".")
+                git(tree, "clean", "-fdq")
         return {"head": head, "passed": all(r["passed"] for r in results), "results": results,
-                "noChecksReason": None if results else config.get("noChecksReason")}
+                "noChecksReason": None if results else config.get("noChecksReason"),
+                **({"restored": restored} if restored else {})}
 
     def approve_unreviewed(self, state, task, pr_number, head, reason):
         """Approve a PR head without a reviewer: t3/review is already on GitHub, no review is recorded, and the user

@@ -4516,6 +4516,26 @@ class FlowTests(unittest.TestCase):
         self.assertIn("Task note:", rev["arguments"]["task"])
         self.assertIn("Add regression test for login name", rev["arguments"]["task"])
 
+    def test_a_check_that_writes_into_the_checkout_leaves_it_clean_for_the_reviewer(self):
+        # Like a newer Flutter adding an analyzer exclude to analysis_options.yaml: the check edits a tracked file and
+        # leaves a new one, yet the reviewer, who checks in the same checkout, must not be refused for it.
+        script = ("import pathlib; p = pathlib.Path('src/login.ts'); p.write_text(p.read_text() + '// touched\\n'); "
+                  "pathlib.Path('generated.txt').write_text('x')")
+        check = [{"name": "check", "argv": [sys.executable, "-c", script], "cwd": ".", "timeoutSeconds": 30}]
+        self.bind(checks=check)
+        self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
+        self.queue("Fix the login typo")
+        (impl,) = self.start()
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        sent = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertTrue(sent["ok"], sent)
+        self.assertEqual(git(tree, "status", "--porcelain"), "", "the checks' writes are undone")
+        self.assertEqual(sorted(self.stored()["tasks"]["t1"]["evidence"]["restored"]), ["generated.txt", "src/login.ts"])
+        (review,) = self.start()
+        head = self.approve(review, tree)
+        self.assertEqual(self.stored()["tasks"]["t1"]["reviewerCheckedSha"], head)
+        self.assertEqual(git(tree, "status", "--porcelain"), "")
+
     def test_ci_off_reviewer_reruns_local_check_blocks_failing_commit_and_labels_pr(self):
         sentinel = Path(self.tmp.name) / "check-pass.txt"
         sentinel.write_text("pass", encoding="utf-8")
