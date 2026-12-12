@@ -90,6 +90,23 @@ class SecretTests(unittest.TestCase):
         done = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(__file__).resolve().parent, capture_output=True)
         self.assertEqual(done.returncode, 0, "the hooks run on every tool call, and http.server is slow to import")
 
+    def test_model_defaults_file_reads_writes_and_tolerates_missing_or_broken(self):
+        self.assertEqual(dashboard.read_model_defaults(self.state), {})
+        written = dashboard.write_model_defaults(
+            {"reviewer": {"model": "claude-sonnet-5-5", "provider": "claudeAgent", "effort": "high"}},
+            self.state,
+        )
+        self.assertEqual(dashboard.read_model_defaults(self.state), written)
+        updated = dashboard.update_model_defaults(
+            {"orchestrator": {"model": "claude-opus-5-5", "provider": "claudeAgent"}, "reviewer": {}},
+            self.state,
+        )
+        self.assertEqual(list(updated.keys()), ["orchestrator"])
+        (self.state / dashboard.MODEL_DEFAULTS_FILE).write_text("{not valid json", encoding="utf-8")
+        self.assertEqual(dashboard.read_model_defaults(self.state), {})
+        (self.state / dashboard.MODEL_DEFAULTS_FILE).write_text("[1, 2, 3]", encoding="utf-8")
+        self.assertEqual(dashboard.read_model_defaults(self.state), {})
+
 
 class HarnessDashboardTests(unittest.TestCase):
     def setUp(self):
@@ -591,6 +608,103 @@ class ServerTests(unittest.TestCase):
         status, headers, _ = raw_request(port, "GET", "/", headers={"Host": f"evil.example:{port}"})
         self.assertEqual(status, 403)
         self.assertEqual(headers.get("Content-Security-Policy"), expected_csp)
+
+    def test_apply_all_projects_fans_out_writes_model_defaults_and_seeds_new_project(self):
+        caches = self.root / "t3" / "caches"
+        caches.mkdir(parents=True, exist_ok=True)
+        efforts = [{"id": e, "label": e.title()} for e in ("low", "medium", "high", "xhigh", "max")]
+        (caches / "claudeAgent.json").write_text(json.dumps({
+            "enabled": True, "installed": True, "status": "ready", "auth": {"status": "authenticated"},
+            "models": [
+                {"slug": "claude-opus-5-5", "capabilities": {"optionDescriptors": [{"id": "effort", "options": efforts}]}},
+                {"slug": "claude-sonnet-5-5", "capabilities": {"optionDescriptors": [{"id": "effort", "options": efforts}]}},
+            ],
+        }), encoding="utf-8")
+
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        hdrs = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+                "Cookie": cookie, "Content-Type": "application/json"}
+
+        # Dry run fans out to every bound project without saving, waking, or writing model-defaults.json.
+        req_body = {
+            "dryRun": True,
+            "requests": [
+                {"projectId": "proj-a", "changes": [{"op": "quiet", "minutes": 45}]},
+                {"allProjects": True, "changes": [
+                    {"op": "pick", "role": "reviewer", "model": "claude-sonnet-5-5", "effort": "high"},
+                    {"op": "pick", "role": "orchestrator", "model": "claude-opus-5-5", "effort": "xhigh"},
+                ]},
+            ],
+        }
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps(req_body))
+        self.assertEqual(status, 200)
+        dry = json.loads(body)
+        self.assertTrue(dry["dryRun"])
+        dry_by_id = {e["projectId"]: e for e in dry["results"]}
+        self.assertEqual(set(dry_by_id.keys()), {"proj-a", "mcp:beta-2"})
+        self.assertEqual(len(dry_by_id["proj-a"]["results"]), 3)
+        self.assertEqual(len(dry_by_id["mcp:beta-2"]["results"]), 2)
+        self.assertTrue(all(e["ok"] for e in dry["results"]))
+        self.assertEqual(self.wakes, [])
+        self.assertFalse((self.state / dashboard.MODEL_DEFAULTS_FILE).exists())
+
+        # Real apply updates every bound project through its own copy, wakes orchestrators, and writes model-defaults.json.
+        req_body["dryRun"] = False
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps(req_body))
+        self.assertEqual(status, 200)
+        applied = json.loads(body)
+        self.assertNotIn("settledPick", body.decode("utf-8"))
+        app_by_id = {e["projectId"]: e for e in applied["results"]}
+        self.assertTrue(app_by_id["proj-a"]["ok"])
+        self.assertTrue(app_by_id["mcp:beta-2"]["ok"])
+        self.assertTrue(app_by_id["proj-a"]["woken"])
+        self.assertTrue(app_by_id["mcp:beta-2"]["woken"])
+        self.assertEqual({t for t, _ in self.wakes}, {"orch-a", "orch-b"})
+
+        # Both existing projects now reflect the picks.
+        for pid in ("proj-a", "mcp:beta-2"):
+            encoded = parse.quote(pid, safe="")
+            snap = json.loads(raw_request(port, "GET", f"/api/projects/{encoded}/settings", headers={"Cookie": cookie})[2])
+            self.assertEqual(snap["models"]["reviewer"]["model"], "claude-sonnet-5-5")
+            self.assertEqual(snap["models"]["reviewer"]["effort"], "high")
+            self.assertEqual(snap["models"]["orchestrator"]["model"], "claude-opus-5-5")
+            self.assertEqual(snap["models"]["orchestrator"]["effort"], "xhigh")
+
+        defaults = dashboard.read_model_defaults(self.state)
+        self.assertEqual(defaults["reviewer"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(defaults["orchestrator"]["model"], "claude-opus-5-5")
+        self.assertEqual(defaults["orchestrator"]["effort"], "xhigh")
+
+        # A brand-new project bound later via its own copy starts seeded with model-defaults.json.
+        ws_c = self.root / "work" / "gamma-app"
+        (ws_c / ".git").mkdir(parents=True)
+        home_c = homes.create("proj-c", ws_c, self.homes, CODE, self.shared)
+        init_c = homes.run(home_c, [], stdin_text=json.dumps({
+            "op": "init", "projectId": "proj-c", "threadId": "orch-c", "workspace": str(ws_c),
+            "repo": "owner/gamma-app", "requiredChecks": ["acceptance"], "noChecksReason": "Test", "docs": False,
+        }))
+        self.assertTrue(init_c["ok"], init_c)
+        snap_c = json.loads(raw_request(port, "GET", "/api/projects/proj-c/settings", headers={"Cookie": cookie})[2])
+        self.assertEqual(snap_c["models"]["reviewer"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(snap_c["models"]["orchestrator"]["model"], "claude-opus-5-5")
+        next_c = homes.run(home_c, [], stdin_text=json.dumps({"op": "next", "projectId": "proj-c", "threadId": "orch-c"}))
+        self.assertEqual([c["tool"] for c in next_c["calls"]], ["t3_thread_configure"])
+
+        # Clearing orchestrator with allProjects clears every project, sends no wake, and removes it from model-defaults.json.
+        self.wakes.clear()
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": False,
+            "requests": [{"allProjects": True, "changes": [{"op": "pick", "role": "orchestrator", "model": "default"}]}],
+        }))
+        self.assertEqual(status, 200)
+        cleared = json.loads(body)
+        self.assertEqual(len(cleared["results"]), 3)
+        self.assertTrue(all(e["ok"] and not e["wake"] for e in cleared["results"]))
+        self.assertEqual(self.wakes, [])
+        defaults_after = dashboard.read_model_defaults(self.state)
+        self.assertNotIn("orchestrator", defaults_after)
+        self.assertIn("reviewer", defaults_after)
 
 
 class LifecycleTests(unittest.TestCase):

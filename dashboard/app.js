@@ -4,6 +4,7 @@
   "use strict";
 
   const ROLES = ["lead", "implementer", "reviewer", "devops", "docs"];
+  const MODEL_ROLES = ["orchestrator", ...ROLES];
   const SWITCHES = ["lead", "reviewer", "devops", "docs", "ci"];
   const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
   const FINISHED_STATES = new Set(["merged", "dropped", "unchanged"]);
@@ -29,6 +30,7 @@
     settingsById: {}, // { [pid]: settingsSnapshot }
     projectErrors: {}, // { [pid]: { status, error } }
     staged: {}, // { [pid]: { [fieldKey]: value } }
+    applyAllRoles: {}, // { [role]: true } on the single-project page
     loadedAt: null,
     busy: false,
     lastResults: null, // { kind: "save"|"action", entries: [...] }
@@ -168,6 +170,7 @@
   }
 
   function roleLabel(role) {
+    if (role === "orchestrator") return t("role.orchestrator");
     if (role === "lead") return t("role.lead");
     if (role === "implementer") return t("role.implementer");
     if (role === "reviewer") return t("role.reviewer");
@@ -609,6 +612,7 @@
 
   function clearAllStaged() {
     app.staged = {};
+    app.applyAllRoles = {};
   }
 
   function sharedFieldState(pids, key) {
@@ -630,14 +634,25 @@
 
   // ---------- effective model/effort & source resolution ----------
   function effectiveRoleDisplay(snap, pid, role) {
-    const info = snap.models[role];
+    const info =
+      (snap.models && snap.models[role]) ||
+      (role === "orchestrator"
+        ? { model: "set in T3", modelSource: "default", effort: null, effortSource: "default" }
+        : { model: "", modelSource: "default", effort: "", effortSource: "default" });
     const stagedModel = effectiveFieldValue(pid, "roleModel:" + role);
     const stagedEffort = effectiveFieldValue(pid, "roleEffort:" + role);
     const isPair = role === "implementer" && stagedModel === "default";
     const modelSource = stagedModel !== "default" ? "project" : "default";
     const modelValue = stagedModel !== "default" ? stagedModel : isPair ? info.models || pairModelsFor(snap) : info.model;
     const effortSource = stagedEffort !== "default" ? "project" : "default";
-    const effortValue = stagedEffort !== "default" ? stagedEffort : info.effort;
+    const effortValue =
+      role === "orchestrator"
+        ? stagedModel !== "default" && stagedEffort !== "default"
+          ? stagedEffort
+          : null
+        : stagedEffort !== "default"
+        ? stagedEffort
+        : info.effort;
     return { isPair, modelValue, modelSource, effortValue, effortSource, pickModel: stagedModel, pickEffort: stagedEffort };
   }
 
@@ -682,7 +697,11 @@
     const parts = [];
     if (Object.prototype.hasOwnProperty.call(op, "model")) {
       if (op.model === "default") {
-        parts.push(el("span", { text: t("change.pickPartModelDefault") }));
+        parts.push(
+          el("span", {
+            text: op.role === "orchestrator" ? t("models.setInT3") : t("change.pickPartModelDefault"),
+          })
+        );
       } else {
         parts.push(tn("change.pickPartModel", { value: bdiLtr(op.model) }));
       }
@@ -772,10 +791,35 @@
     return el("span", { text: op.op });
   }
 
+  function buildRoleApplyAllItem(pid, snap, role) {
+    const effModel = effectiveFieldValue(pid, "roleModel:" + role);
+    const effEffort = effectiveFieldValue(pid, "roleEffort:" + role);
+    const keys = ["roleModel:" + role, "roleEffort:" + role];
+    if (role === "orchestrator") {
+      const op = effModel === "default" ? { op: "pick", role, model: "default" } : { op: "pick", role, model: effModel, effort: effEffort };
+      return { op, keys, applyAllRole: role, meta: {} };
+    }
+    const op = { op: "pick", role, model: effModel, effort: effEffort };
+    if (role === "implementer" && effModel === "default") {
+      const pairObj = {};
+      for (const pm of pairModelsFor(snap)) {
+        const pk = "pairEffort:" + pm;
+        keys.push(pk);
+        pairObj[pm] = effectiveFieldValue(pid, pk);
+      }
+      if (Object.keys(pairObj).length) op.efforts = pairObj;
+    }
+    return { op, keys, applyAllRole: role, meta: {} };
+  }
+
   function buildApplyPlan() {
     const pids = activeProjectIds();
+    const isSingle = app.route.view === "single" && pids.length === 1;
+    const allRoles = isSingle ? MODEL_ROLES.filter((r) => Boolean(app.applyAllRoles[r])) : [];
+    const allRoleSet = new Set(allRoles);
     const requests = [];
     const byProject = [];
+    const byProjectMap = new Map();
     let totalChanges = 0;
 
     for (const pid of pids) {
@@ -807,7 +851,8 @@
         items.push({ op: { op: "quiet", minutes: st.quietMinutes }, keys: ["quietMinutes"], meta: {} });
       }
 
-      for (const role of ROLES) {
+      for (const role of MODEL_ROLES) {
+        if (allRoleSet.has(role)) continue;
         const mk = "roleModel:" + role;
         const ek = "roleEffort:" + role;
         const hasM = Object.prototype.hasOwnProperty.call(st, mk);
@@ -888,7 +933,37 @@
       if (items.length) {
         totalChanges += items.length;
         requests.push({ projectId: pid, changes: items.map((x) => x.op) });
-        byProject.push({ projectId: pid, items });
+        const slot = { projectId: pid, items };
+        byProject.push(slot);
+        byProjectMap.set(pid, slot);
+      }
+    }
+
+    if (allRoles.length) {
+      const sourcePid = pids[0];
+      const sourceSnap = app.settingsById[sourcePid];
+      if (sourceSnap) {
+        const allItems = allRoles.map((role) => buildRoleApplyAllItem(sourcePid, sourceSnap, role));
+        requests.push({ allProjects: true, changes: allItems.map((x) => x.op) });
+        const boundIds = ((app.state && app.state.projects) || []).map((p) => p.id);
+        const targetIds = boundIds.length ? boundIds.slice() : [sourcePid];
+        if (!targetIds.includes(sourcePid)) targetIds.unshift(sourcePid);
+        for (const targetPid of targetIds) {
+          const cloned = allItems.map((item) => ({
+            op: item.op,
+            keys: targetPid === sourcePid ? item.keys : [],
+            applyAllRole: item.applyAllRole,
+            meta: item.meta,
+          }));
+          let slot = byProjectMap.get(targetPid);
+          if (!slot) {
+            slot = { projectId: targetPid, items: [] };
+            byProject.push(slot);
+            byProjectMap.set(targetPid, slot);
+          }
+          slot.items.push(...cloned);
+          totalChanges += cloned.length;
+        }
       }
     }
 
@@ -1013,6 +1088,10 @@
 
     const { plan, response } = pending;
     const rawEntries = Array.isArray(response.results) ? response.results : [];
+    const entryByProject = new Map();
+    for (const r of rawEntries) {
+      if (r && r.projectId) entryByProject.set(r.projectId, r);
+    }
     const summaryText = t("save.summary", {
       changes: tp("save.changesCount", plan.totalChanges),
       projects: tp("save.projectsCount", plan.projectCount),
@@ -1024,7 +1103,7 @@
     const allWarnings = [];
 
     plan.byProject.forEach((proj, pIdx) => {
-      const entry = rawEntries[pIdx] || { ok: false, error: t("home.noAnswer") };
+      const entry = entryByProject.get(proj.projectId) || rawEntries[pIdx] || { ok: false, error: t("home.noAnswer") };
       const box = el("div", { class: "preview-project" });
       box.appendChild(el("p", { class: "preview-project-name" }, bdiAuto(projectName(proj.projectId))));
       const list = el("ul", { class: "preview-list" });
@@ -1114,17 +1193,30 @@
       }
 
       const rawEntries = (resp.data && Array.isArray(resp.data.results) && resp.data.results) || [];
+      const entryByProject = new Map();
+      for (const r of rawEntries) {
+        if (r && r.projectId) entryByProject.set(r.projectId, r);
+      }
       const resultEntries = [];
       let anyRefused = false;
+      const applyAllRefused = new Set();
+      const applyAllSeen = new Set();
 
       plan.byProject.forEach((proj, pIdx) => {
-        const entry = rawEntries[pIdx] || { ok: false, error: (resp.data && resp.data.error) || t("home.noAnswer") };
+        const entry =
+          entryByProject.get(proj.projectId) ||
+          rawEntries[pIdx] ||
+          { ok: false, error: (resp.data && resp.data.error) || t("home.noAnswer") };
         const itemsOut = [];
 
         if (!Array.isArray(entry.results)) {
           anyRefused = true;
           // Project-level failure: every staged change for this project stays staged.
           proj.items.forEach((item) => {
+            if (item.applyAllRole) {
+              applyAllSeen.add(item.applyAllRole);
+              applyAllRefused.add(item.applyAllRole);
+            }
             itemsOut.push({
               ok: false,
               op: item.op,
@@ -1137,6 +1229,7 @@
         } else {
           proj.items.forEach((item, iIdx) => {
             const r = entry.results[iIdx] || { ok: false, error: t("home.noAnswer") };
+            if (item.applyAllRole) applyAllSeen.add(item.applyAllRole);
             if (r.ok) {
               for (const k of item.keys) clearProjectField(proj.projectId, k);
               itemsOut.push({
@@ -1149,6 +1242,7 @@
               });
             } else {
               anyRefused = true;
+              if (item.applyAllRole) applyAllRefused.add(item.applyAllRole);
               // Refused change stays staged so the user can correct it.
               itemsOut.push({
                 ok: false,
@@ -1170,6 +1264,10 @@
           wakeError: entry.wakeError || null,
         });
       });
+
+      for (const role of applyAllSeen) {
+        if (!applyAllRefused.has(role)) delete app.applyAllRoles[role];
+      }
 
       app.lastResults = { kind: "save", entries: resultEntries, anyRefused };
       await refreshSelectedAndState();
@@ -1251,6 +1349,8 @@
     if (showDefault) {
       const descText = ctx.isTask
         ? t("picker.defaultTaskDesc")
+        : ctx.role === "orchestrator"
+        ? t("picker.defaultOrchestratorDesc")
         : ctx.role === "implementer"
         ? t("picker.defaultPairDesc")
         : t("picker.defaultDesc");
@@ -1340,10 +1440,19 @@
     } else {
       const pids = activeProjectIds();
       setSharedField(pids, "roleModel:" + ctx.role, modelValue);
-      if (modelValue !== "default") {
+      if (modelValue === "default" && ctx.role === "orchestrator") {
+        clearSharedField(pids, "roleEffort:" + ctx.role);
+      } else if (modelValue !== "default") {
         const offered = offeredEffortsFor(modelValue, false);
         if (offered && offered.length === 0) {
           clearSharedField(pids, "roleEffort:" + ctx.role);
+        } else if (ctx.role === "orchestrator" && offered) {
+          for (const pid of pids) {
+            const cur = effectiveFieldValue(pid, "roleEffort:" + ctx.role);
+            if (cur !== "default" && !offered.includes(cur)) {
+              setProjectField(pid, "roleEffort:" + ctx.role, "default");
+            }
+          }
         }
       }
     }
@@ -1643,8 +1752,9 @@
     for (const sw of SWITCHES) {
       if (isFieldModified(pids, "switch:" + sw)) return true;
     }
-    for (const role of ROLES) {
+    for (const role of MODEL_ROLES) {
       if (isFieldModified(pids, "roleModel:" + role) || isFieldModified(pids, "roleEffort:" + role)) return true;
+      if (app.route.view === "single" && app.applyAllRoles[role]) return true;
     }
     for (const pm of allPairModels(pids)) {
       if (isFieldModified(pids, "pairEffort:" + pm)) return true;
@@ -1775,6 +1885,37 @@
           text: t("multi.clearAll"),
           onclick: () => applyMultiSelection([]),
         }),
+      ])
+    );
+
+    const allSelected = answeringIds.length > 0 && selectedAnswering.length === answeringIds.length;
+    const someSelected = selectedAnswering.length > 0 && !allSelected;
+    const allCb = el("input", {
+      type: "checkbox",
+      checked: allSelected,
+      disabled: !answeringIds.length,
+      "data-focus-id": "multi-cb:all",
+      onchange: (e) => {
+        const wantAll = e.target.checked;
+        if (hasUnsavedChanges()) {
+          e.target.checked = !wantAll;
+        }
+        applyMultiSelection(wantAll ? answeringIds : [], "multi-cb:all");
+      },
+    });
+    if (someSelected) {
+      allCb.indeterminate = true;
+      allCb.setAttribute("aria-checked", "mixed");
+    }
+    menu.appendChild(
+      el("label", { class: "multi-option multi-option-all" + (!answeringIds.length ? " is-disabled" : "") }, [
+        allCb,
+        el("span", { class: "multi-option-text" }, [
+          el("span", { class: "multi-option-row" }, [
+            el("span", { text: t("multi.allProjects") }),
+            el("span", { class: "badge badge-neutral", text: String(answeringIds.length) }),
+          ]),
+        ]),
       ])
     );
 
@@ -2031,7 +2172,7 @@
     }
 
     const rows = el("div", { class: "model-rows" });
-    for (const role of ROLES) {
+    for (const role of MODEL_ROLES) {
       rows.appendChild(renderRoleModelRow(pids, role));
     }
     frag.appendChild(rows);
@@ -2055,7 +2196,8 @@
     const effortState = sharedFieldState(pids, "roleEffort:" + role);
     const pairList = role === "implementer" ? allPairModels(pids) : [];
     const anyPairMod = pairList.some((m) => isFieldModified(pids, "pairEffort:" + m));
-    const rowModified = modelState.modified || effortState.modified || anyPairMod;
+    const applyAll = app.route.view === "single" && Boolean(app.applyAllRoles[role]);
+    const rowModified = modelState.modified || effortState.modified || anyPairMod || applyAll;
 
     // Effective display across selected projects (for default labels & sources).
     const displays = pids.map((pid) => effectiveRoleDisplay(app.settingsById[pid], pid, role));
@@ -2063,6 +2205,7 @@
     const sameEffortDisplay = displays.every((d) => d.effortValue === displays[0].effortValue && d.effortSource === displays[0].effortSource);
 
     const isPairMode = role === "implementer" && !modelState.mixed && modelState.value === "default";
+    const isOrchUnset = role === "orchestrator" && !modelState.mixed && modelState.value === "default";
 
     // Build model value node
     let modelValueNode;
@@ -2070,6 +2213,8 @@
       modelValueNode = el("span", { class: "badge badge-mixed", text: t("field.mixed") });
     } else if (isPairMode) {
       modelValueNode = tn("models.defaultPair", { models: bdiLtr((displays[0].modelValue || []).join(" / ")) });
+    } else if (isOrchUnset) {
+      modelValueNode = el("span", { text: t("models.setInT3") });
     } else if (displays[0].modelSource === "default") {
       modelValueNode = tn("models.defaultWith", { value: bdiLtr(displays[0].modelValue) });
     } else {
@@ -2139,6 +2284,9 @@
           el("span", { class: "source-tag", text: t("models.pairTitle") }),
         ])
       );
+    } else if (isOrchUnset) {
+      effortField.appendChild(el("span", { class: "field-label", text: t("models.effortLabel") }));
+      effortField.appendChild(el("div", { class: "readonly-value", text: t("models.noEffort") }));
     } else {
       const effortId = "effort-" + role;
       effortField.appendChild(
@@ -2162,6 +2310,8 @@
         const effText =
           effortState.mixed || !sameEffortDisplay
             ? el("span", { class: "badge badge-mixed", text: t("field.mixed") })
+            : displays[0].effortValue === null
+            ? el("span", { text: t("models.default") })
             : displays[0].effortSource === "default"
             ? tn("models.defaultWith", { value: bdiLtr(displays[0].effortValue) })
             : bdiLtr(displays[0].effortValue);
@@ -2188,7 +2338,7 @@
             select.appendChild(el("option", { value: "__mixed__", text: t("field.mixed") }));
           }
           const defaultEffLabel =
-            sameEffortDisplay && displays[0].effortSource === "default"
+            sameEffortDisplay && displays[0].effortSource === "default" && displays[0].effortValue
               ? t("models.defaultWith", { value: displays[0].effortValue })
               : t("models.default");
           select.appendChild(el("option", { value: "default", text: defaultEffLabel }));
@@ -2203,7 +2353,7 @@
           effortField.appendChild(select);
 
           // Warn if picked model does not accept the currently effective effort.
-          if (effectiveModelId && offered && offered.length && sameEffortDisplay && !offered.includes(displays[0].effortValue)) {
+          if (effectiveModelId && offered && offered.length && sameEffortDisplay && displays[0].effortValue && !offered.includes(displays[0].effortValue)) {
             effortField.appendChild(el("span", { class: "field-warn", text: t("models.effortMismatch") }));
           }
         }
@@ -2292,6 +2442,28 @@
 
       pairBox.appendChild(grid);
       row.appendChild(pairBox);
+    }
+
+    if (app.route.view === "single") {
+      const cbId = "apply-all-" + role;
+      row.appendChild(
+        el("div", { class: "model-row-foot" }, [
+          el("label", { class: "model-apply-all", for: cbId }, [
+            el("input", {
+              id: cbId,
+              type: "checkbox",
+              checked: applyAll,
+              "data-focus-id": "applyAll:" + role,
+              onchange: (e) => {
+                if (e.target.checked) app.applyAllRoles[role] = true;
+                else delete app.applyAllRoles[role];
+                render("applyAll:" + role);
+              },
+            }),
+            el("span", { text: t("models.applyAll") }),
+          ]),
+        ])
+      );
     }
 
     return row;

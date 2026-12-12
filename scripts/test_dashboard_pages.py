@@ -86,6 +86,7 @@ def sample_projects():
                     "noChecksReason": None,
                 },
                 "models": {
+                    "orchestrator": {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"},
                     "lead": {"model": "claude-fable-5-2", "modelSource": "default", "effort": "high", "effortSource": "default"},
                     "implementer": {
                         "models": ["claude-opus-5-5", "gemini-4-neon"],
@@ -182,6 +183,7 @@ def sample_projects():
                     "noChecksReason": "Runs in CI only",
                 },
                 "models": {
+                    "orchestrator": {"model": "claude-opus-5-5", "modelSource": "pick", "effort": "high", "effortSource": "pick"},
                     "lead": {"model": "claude-fable-5-2", "modelSource": "default", "effort": "high", "effortSource": "default"},
                     "implementer": {
                         "models": ["claude-opus-5-5", "gemini-4-neon"],
@@ -388,7 +390,9 @@ class DemoBackend:
             return {"ok": True, "task": task["id"], "name": task["name"], "plan": task["plan"], "role": role, "on": on, "skips": skips}, False
 
         if op == "pick":
-            return self._apply_pick(snap, item), False
+            res = self._apply_pick(snap, item)
+            wake = bool(res.get("ok")) and item.get("role") == "orchestrator" and res.get("modelSource") == "pick"
+            return res, wake
 
         return {"ok": False, "error": f"The dashboard cannot run {op}"}, False
 
@@ -447,6 +451,40 @@ class DemoBackend:
                     alt = "gpt-6.2-astra" if self._family(im) != "OpenAI" else "gemini-4-neon"
                     warns.append(f"{task['name']} ({task['plan']}): {rev_model} is the same family ({self._family(rev_model)}) as its implementer ({im}), so {alt} will review it instead.")
             return {"ok": True, "task": task["id"], "name": task["name"], "plan": task["plan"], "role": role, "warn": warns}
+
+        if role == "orchestrator":
+            info = snap["models"].setdefault(
+                "orchestrator",
+                {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"},
+            )
+            if "model" in item:
+                if item["model"] in (None, "", "default"):
+                    info.update({"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"})
+                    return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": []}
+                entry = self._catalog_model(item["model"])
+                if not entry:
+                    return {"ok": False, "error": f"T3 cannot run {item['model']}"}
+                info["model"] = item["model"]
+                info["modelSource"] = "pick"
+                if "effort" not in item and info.get("effort") and info["effort"] not in (entry.get("efforts") or []):
+                    info["effort"] = None
+                    info["effortSource"] = "default"
+            if "effort" in item:
+                if item["effort"] in (None, "", "default"):
+                    info["effort"] = None
+                    info["effortSource"] = "default"
+                else:
+                    if info.get("modelSource") != "pick":
+                        return {"ok": False, "error": "Pick a model for the orchestrator before setting its effort"}
+                    entry = self._catalog_model(info["model"])
+                    offered = entry["efforts"] if entry else []
+                    if not offered:
+                        return {"ok": False, "error": f"{info['model']} takes no effort setting"}
+                    if item["effort"] not in offered:
+                        return {"ok": False, "error": f"{info['model']} takes the effort {', '.join(offered)}, not {item['effort']}"}
+                    info["effort"] = item["effort"]
+                    info["effortSource"] = "pick"
+            return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": []}
 
         if role not in self.DEFAULTS:
             return {"ok": False, "error": f"Unknown role: {role}"}
@@ -647,6 +685,23 @@ class DashboardPagesTests(unittest.TestCase):
                 self.assertTrue(res[2]["ok"])
                 self.assertEqual(res[2]["cancelled"], 3)
                 self.assertEqual(backend.projects["proj-app"]["settings"]["control"], "active", "dryRun mutates nothing")
+
+                # Orchestrator pick and allProjects fan-out work through the demo server.
+                status, _, body = test_dashboard.raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+                    "dryRun": True,
+                    "requests": [
+                        {"allProjects": True, "changes": [
+                            {"op": "pick", "role": "orchestrator", "model": "claude-opus-5-5", "effort": "xhigh"},
+                        ]},
+                    ],
+                }))
+                self.assertEqual(status, 200)
+                fan = json.loads(body)["results"]
+                by_id = {e["projectId"]: e for e in fan}
+                self.assertTrue(by_id["proj-app"]["ok"])
+                self.assertTrue(by_id["proj-app"]["wake"])
+                self.assertTrue(by_id["proj-shop"]["ok"])
+                self.assertFalse(by_id["proj-docs-site"]["ok"])
             finally:
                 srv.shutdown()
                 srv.server_close()

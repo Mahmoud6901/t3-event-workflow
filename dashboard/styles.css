@@ -1652,6 +1652,26 @@ html[data-theme="light"] .theme-toggle svg {
   border-color: var(--accent-border);
 }
 
+.model-row-foot {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+}
+
+.model-apply-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.model-apply-all input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
 .switch-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1919,6 +1939,13 @@ html[dir="rtl"] .switch-input:indeterminate::after {
   padding: 6px 8px;
   border-radius: var(--radius-badge);
   cursor: pointer;
+}
+
+.multi-option-all {
+  font-weight: 500;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: var(--radius-badge) var(--radius-badge) 0 0;
+  padding-bottom: 8px;
 }
 
 .multi-option:hover {

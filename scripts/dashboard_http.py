@@ -31,6 +31,7 @@ class DashboardServer(http.server.ThreadingHTTPServer):
         self.expected_cookie = dashboard.cookie_value(secret)
         self.used_tickets = {}  # Each opening ticket's stamp and when it was used: a ticket works once.
         self.tickets_lock = threading.Lock()
+        self.defaults_lock = threading.Lock()
         self.t3_running_fn = t3_running_fn or dashboard._default_t3_running
         self.send_wake_fn = send_wake_fn or dashboard._default_send_wake
         self.catalog_fn = catalog_fn or dashboard._default_catalog
@@ -196,6 +197,40 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         data = self.server.catalog_fn()
         self._send_json(200, {"ok": True, **data})
 
+    @staticmethod
+    def _merge_default_pick(current, change, settled):
+        """Merge one succeeded all-projects pick into the shared model-defaults.json entry for its role."""
+        clear = (None, "", "default")
+        role = change.get("role")
+        settled = settled if isinstance(settled, dict) else {}
+        if role == "orchestrator":
+            return dict(settled) if settled.get("model") else {}
+        out = dict(current or {})
+        if "model" in change:
+            for key in ("model", "provider", "thinking", "efforts"):
+                out.pop(key, None)
+            if change["model"] not in clear and settled.get("model"):
+                for key in ("model", "provider", "thinking", "efforts"):
+                    if key in settled:
+                        out[key] = settled[key]
+        if "effort" in change:
+            out.pop("effort", None)
+            if change["effort"] not in clear and settled.get("effort"):
+                out["effort"] = settled["effort"]
+        if "efforts" in change and role == "implementer" and isinstance(change["efforts"], dict):
+            pair = dict(out.get("pairEfforts") or {})
+            settled_pair = settled.get("pairEfforts") if isinstance(settled.get("pairEfforts"), dict) else {}
+            for model, val in change["efforts"].items():
+                if val in clear:
+                    pair.pop(model, None)
+                elif model in settled_pair:
+                    pair[model] = settled_pair[model]
+            if pair:
+                out["pairEfforts"] = pair
+            else:
+                out.pop("pairEfforts", None)
+        return out
+
     def _handle_apply(self, body):
         requests_list = body.get("requests")
         if not isinstance(requests_list, list):
@@ -205,33 +240,80 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(dry_run, bool):
             self._send_json(400, {"ok": False, "error": "dryRun is true or false"})
             return
-        entries = []
+        # Collect explicit per-project requests and any allProjects fan-out changes.
+        plan = []  # ("error", entry) or ("project", project_id)
+        by_project = {}  # project_id -> {"home": Path, "changes": list, "all_map": [(change_idx, all_idx)]}
+        all_changes = []
         for item in requests_list:
             if not isinstance(item, dict):
-                entries.append({"projectId": None, "ok": False, "error": "Each request must be an object"})
+                plan.append(("error", {"projectId": None, "ok": False, "error": "Each request must be an object"}))
+                continue
+            if item.get("allProjects") is True:
+                changes = item.get("changes")
+                if not isinstance(changes, list):
+                    plan.append(("error", {"projectId": None, "ok": False, "error": "changes must be a list"}))
+                    continue
+                all_changes.extend(changes)
                 continue
             project_id = item.get("projectId")
             if not isinstance(project_id, str) or not project_id.strip():
-                entries.append({"projectId": project_id if isinstance(project_id, str) else None,
-                                "ok": False, "error": "projectId is required"})
+                plan.append(("error", {"projectId": project_id if isinstance(project_id, str) else None,
+                                       "ok": False, "error": "projectId is required"}))
                 continue
             home = homes.for_project(project_id, self.server.homes_root)
             if not home:
-                entries.append({"projectId": project_id, "ok": False, "error": f"Unknown project: {project_id}"})
+                plan.append(("error", {"projectId": project_id, "ok": False, "error": f"Unknown project: {project_id}"}))
                 continue
             changes = item.get("changes")
             if not isinstance(changes, list):
-                entries.append({"projectId": project_id, "ok": False, "error": "changes must be a list"})
+                plan.append(("error", {"projectId": project_id, "ok": False, "error": "changes must be a list"}))
                 continue
+            if project_id not in by_project:
+                by_project[project_id] = {"home": home, "changes": [], "all_map": []}
+                plan.append(("project", project_id))
+            by_project[project_id]["changes"].extend(changes)
+
+        if all_changes:
+            for home, data in homes.listing(self.server.homes_root):
+                project_id = data["project"]
+                if project_id not in by_project:
+                    by_project[project_id] = {"home": home, "changes": [], "all_map": []}
+                    plan.append(("project", project_id))
+                slot = by_project[project_id]
+                start = len(slot["changes"])
+                slot["changes"].extend(all_changes)
+                for offset in range(len(all_changes)):
+                    slot["all_map"].append((start + offset, offset))
+
+        settled_all = {}  # all_idx -> settledPick from the first project where it succeeded
+        entries = []
+        for kind, target in plan:
+            if kind == "error":
+                entries.append(target)
+                continue
+            project_id = target
+            slot = by_project[project_id]
             payload = {"key": self.server.secret, "do": "apply", "projectId": project_id,
-                       "changes": changes, "dryRun": dry_run}
-            res = self.server.call_copy_fn(home, payload)
+                       "changes": slot["changes"], "dryRun": dry_run}
+            res = self.server.call_copy_fn(slot["home"], payload)
             if not isinstance(res, dict) or not res.get("ok"):
                 error = dashboard.sanitize(res.get("error") if isinstance(res, dict) else "No answer", self.server.secret)
                 entries.append({"projectId": project_id, "ok": False,
                                 "error": error or "The project's own workflow failed"})
                 continue
-            per_change = res.get("results") if isinstance(res.get("results"), list) else []
+            raw_per_change = res.get("results") if isinstance(res.get("results"), list) else []
+            all_index_for = dict(slot["all_map"])
+            per_change = []
+            for idx, r in enumerate(raw_per_change):
+                if isinstance(r, dict):
+                    clean = dict(r)
+                    settled = clean.pop("settledPick", None)
+                    if (not dry_run and clean.get("ok") and isinstance(settled, dict) and idx in all_index_for
+                            and all_index_for[idx] not in settled_all):
+                        settled_all[all_index_for[idx]] = settled
+                    per_change.append(clean)
+                else:
+                    per_change.append(r)
             wake = bool(res.get("wake"))
             entry = {
                 "projectId": project_id,
@@ -254,6 +336,24 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     health.failed(self.server.state_dir, dashboard.HEALTH_PART, f"wake {project_id}: {detail}")
                     dashboard.log(self.server.state_dir, f"wake failed for {project_id}: {detail}", self.server.secret)
             entries.append(entry)
+
+        if not dry_run and settled_all:
+            with self.server.defaults_lock:
+                defaults = dashboard.read_model_defaults(self.server.state_dir)
+                changed_defaults = False
+                for all_idx, change in enumerate(all_changes):
+                    if (all_idx in settled_all and isinstance(change, dict) and change.get("op") == "pick"
+                            and change.get("task") is None and isinstance(change.get("role"), str)):
+                        role = change["role"]
+                        merged = self._merge_default_pick(defaults.get(role), change, settled_all[all_idx])
+                        if merged:
+                            defaults[role] = merged
+                        else:
+                            defaults.pop(role, None)
+                        changed_defaults = True
+                if changed_defaults:
+                    dashboard.write_model_defaults(defaults, self.server.state_dir)
+
         self._send_json(200, {"ok": True, "dryRun": dry_run, "results": entries})
 
     def _serve_static(self, path):
