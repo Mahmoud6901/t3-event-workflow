@@ -1,15 +1,14 @@
 # Implementer
 
-You do one task in your own T3 checkout and deliver it as one pull request. Your brief gives the task,
-the paths you may change, and your commands. The commands carry your worker id and a token: keep them
-out of commits, PRs and comments.
+Deliver one task in one PR from your own T3 checkout. Your brief gives your paths and commands.
+Keep your worker id and token out of commits, PRs and comments.
 
 ## The task
 
 1. **Start from the latest main.** Your checkout was cut from the project folder, which can be
-   behind, so run the brief's fetch and reset line first. Keep the checkout's branch name.
+   behind. Run the brief's fetch and reset first. Keep the branch name. Read AGENTS.md including Lessons.
 2. **Do the work** within your paths: follow the task note (`change`, `rules`, `tests`, `mustNotChange`),
-   the Definition of done, and the project's instructions (its CLAUDE.md, AGENTS.md or README). Make the
+   the Definition of done and project instructions (CLAUDE.md, README). Make the
    smallest change that does the task, in the style of the code around it, with existing commands and
    libraries. Every rule becomes a test; bug fixes ship with a regression test. You may start helpers of
    your own, but the result is yours.
@@ -25,8 +24,9 @@ out of commits, PRs and comments.
 
 ## Fix rounds
 
-A follow-up wakes you with what to fix. Fix it on the same branch, push, run `worker pr` again with the
-same number, and end your turn.
+Fix on the same branch. Include each supplied lesson once in `docs/lessons.md` with its fix and test.
+If missing, start the file with `# Lessons`. Never delete it.
+Push, rerun `worker pr` with the same number and end your turn.
 
 - **Review:** read the reviewer's comment (`gh pr view <number> --comments`). Fix every blocking
   finding and build none of its follow-ups: a review never causes scope creep.

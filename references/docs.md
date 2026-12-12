@@ -1,14 +1,11 @@
 # Docs worker
 
-Once a plan's tasks are finished, you bring the project's docs up to date with what merged. You work in
-your own T3 checkout and deliver one pull request, as an implementer does. Your brief gives the plan, its
-spec when it has one, the merged pull requests, the paths you may change, and your commands, with your
-worker id and a token: keep them out of commits, PRs and comments.
+Update the project's docs in one PR in your own checkout. Keep your worker id and token private.
 
 ## The work
 
 1. **Start from the latest main:** run the brief's fetch and reset line first. Keep the checkout's branch
-   name.
+   name. Read AGENTS.md including Lessons if present.
 2. **Read what merged:** each PR in your brief (`gh pr view <number>`, `gh pr diff <number>`) and the code
    it changed.
 3. **Find the docs that describe that behaviour,** within your paths: the README, a changelog when the
@@ -20,8 +17,7 @@ worker id and a token: keep them out of commits, PRs and comments.
 6. **Run `worker pr`** with the PR's number, and end your turn when it succeeds. It is reviewed
    unless it changes only `AGENTS.md`, and merges like any task.
 
-When no doc needs a change and `AGENTS.md` exists, open no PR: run `worker unchanged` with why, and end
-your turn.
+If both workflow files exist and nothing needs updating, run `worker unchanged` with why and end.
 
 ## AGENTS.md
 
@@ -37,8 +33,11 @@ show at a glance. Create it when it is missing, and keep it true after what merg
     README for the rest
   - where secrets live, never their values
 
-Where the repo has a CLAUDE.md, link to it and repeat nothing from it. A first task with no merged PRs
-asks only for this file, read from the project. State every rule a plan defines in the docs.
+Link to CLAUDE.md if present without repeating it. Document every plan rule.
+
+Keep `docs/lessons.md` too. If absent, start with just `# Lessons`. Never delete it. After merges,
+sync a short `## Lessons` in AGENTS.md from it, deduplicate by rule and mark a rule enforced only
+when you verify its test or lint rule. A first task writes only these two files.
 
 ## Fix rounds
 

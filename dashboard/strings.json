@@ -168,7 +168,7 @@
 
     "section.other": "Other settings",
     "other.docsPaths": "Docs paths",
-    "other.docsPathsHint": "One path per line, relative to the repository root. AGENTS.md is always included.",
+    "other.docsPathsHint": "One path per line, relative to the repository root. AGENTS.md and docs/lessons.md are always included.",
     "other.guarded": "Guarded paths",
     "other.guardedHint": "One path per line. A pull request touching these paths waits for your answer. Leave empty for none.",
     "other.quietMinutes": "Quiet minutes",
@@ -522,7 +522,7 @@
 
     "section.other": "إعدادات أخرى",
     "other.docsPaths": "مسارات التوثيق",
-    "other.docsPathsHint": "مسار واحد في كل سطر بالنسبة إلى جذر المستودع. يُدرَج AGENTS.md دائمًا.",
+    "other.docsPathsHint": "مسار واحد في كل سطر بالنسبة إلى جذر المستودع. يُدرَج الملفان AGENTS.md وdocs/lessons.md دائمًا.",
     "other.guarded": "المسارات المحمية",
     "other.guardedHint": "مسار واحد في كل سطر. أي طلب دمج يمسّ هذه المسارات ينتظر إجابتك. اتركه فارغًا لعدم حماية أي مسار.",
     "other.quietMinutes": "دقائق الصمت",

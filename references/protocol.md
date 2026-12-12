@@ -1,7 +1,6 @@
 # Protocol
 
-Every workflow call prints one JSON object: `{"ok": true, ...}`, or `{"ok": false, "error": "..."}`
-with a reason to act on.
+Calls print `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
 
 The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the project and thread.
 
@@ -40,8 +39,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   the lead is on, unless it carries the user's own words to skip the spec as `noSpec`.
 - **queue_set** starts a queue when none is running. Rules for its tasks:
   - `owns` lists the paths a plan's tasks may change; a task can narrow it with its own `owns`.
-  - Every task may carry `note` (`change`, `rules`, `tests`, `mustNotChange`), shown to implementer and
-    reviewer.
+  - Tasks may carry `note` (`change`, `rules`, `tests`, `mustNotChange`) and a fix `lesson` (format below).
   - A project missing a check command, a real test, `.github/workflows/ci.yml`, or the `AGENTS.md`
     check-command rule gets an automatic `Bootstrap` task first; unstarted plans wait for it.
   - A task waits for its `after` tasks to merge and its plan's `dependsOn` plans to finish. The rest
@@ -82,9 +80,8 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 - **devops** turns DevOps on or off for plans that start later; `keep` lists running plans that stay as
   they are. Off, `next` merges each confirmed PR itself, one at a time, with DevOps's update and merge
   checks; the watcher wakes you when CI finishes. Every CI failure goes to the implementer.
-- **docs** sets the docs worker `on` and its `paths` for plans that start later. A finished plan with
-  merged work gets a docs task, and is done after it. A missing `AGENTS.md` is written first, including
-  `assets/engineering-rules.md` unchanged under `## Shared engineering rules`.
+- **docs** sets `on` and `paths` for later plans. Docs writes missing `AGENTS.md` first and updates docs
+  after merged work, always owning `AGENTS.md` and `docs/lessons.md`.
 - **skip** skips (`on:true`) or restores (`on:false`) `reviewer` or `devops` for one `task`, or `docs`
   for one `plan`, before that step starts.
 - **quiet** sets `quietMinutes` (a whole number of minutes, at least 1) from the watcher's next pass.
@@ -149,7 +146,7 @@ exactly as given, `mode` included.
 | Implementer | `worker stuck --why "…"` | Blocks the task with a question for the user |
 | Implementer | `worker waits --on "<task>" --why "…"` | Waits for that task's code; the same implementer carries on once it merges |
 | Implementer, Docs, DevOps | `worker saved [--branch B]` | After a model-change save prompt, checks B on GitHub (optional for DevOps with no branch), records it, and hands over |
-| Reviewer | `worker review --verdict approve\|changes --sha S` | `approve` posts `t3/review` on S, which must still be the PR's head (when CI is off, re-runs local checks on S first and labels the PR `"ci-off: checked locally"`). `changes` sends the task back to its implementer. |
+| Reviewer | `worker review --verdict approve\|changes --sha S [--lesson "…"]` | Approves head S with `t3/review` (CI off reruns checks and labels it `"ci-off: checked locally"`) or returns it for fixes. |
 | DevOps | `worker take` | Gives the oldest confirmed or CI-failed task of its plan, or nothing while another merge runs |
 | DevOps | `worker update` | Brings the PR up to date through GitHub. If the task's own change is unchanged, the approval carries to the new head (unless CI is off, where a new head needs a fresh reviewer local check); otherwise the task goes back to its implementer. |
 | DevOps | `worker protect` | Once CI passes on a bootstrap PR, enables default-branch protection or records the exact refusal reason once |
@@ -159,7 +156,15 @@ exactly as given, `mode` included.
 | Docs worker | `worker unchanged --why "…"` | Ends its task with no PR |
 | Lead | `worker submit --file F` | Checks the plan in F (each task needs `type` of `bug`, `feature` or `ask`), then asks the user |
 
-A refused command changes nothing. Its error says what to do.
+### Lessons
+
+A bug or rejection gets one top-level line in `docs/lessons.md`.
+
+`- <what went wrong>. Rule: <rule>. Enforced by: <test or check>.`
+
+Pass the text without the bullet (400 characters max). Repeat `--lesson` per bug. Required for `changes`.
+
+A refusal changes nothing and says what to do.
 
 ## The binding
 

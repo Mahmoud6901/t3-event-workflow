@@ -72,13 +72,15 @@ class PullTests(unittest.TestCase):
         fake.on("GET", f"repos/{REPO}/pulls/7", {**pull_body(), "body": "Fixes the typo.\n\n## Decisions\nNone"})
         page_one = [{"filename": f"src/f{i}.ts"} for i in range(100)]
         fake.on("GET", f"repos/{REPO}/pulls/7/files?per_page=100&page=1", page_one)
-        fake.on("GET", f"repos/{REPO}/pulls/7/files?per_page=100&page=2", [{"filename": "README.md"}])
+        fake.on("GET", f"repos/{REPO}/pulls/7/files?per_page=100&page=2",
+                [{"filename": "README.md", "previous_filename": "intro.md"}])
         pr = hub(fake).pull(7)
         self.assertEqual((pr["number"], pr["head"], pr["branch"], pr["base"], pr["state"]),
                          (7, "head1", "t3/fix-login", "main", "open"))
         self.assertEqual(pr["body"], "Fixes the typo.\n\n## Decisions\nNone")
         self.assertEqual(len(pr["files"]), 101)
         self.assertEqual(pr["files"][-1], "README.md")
+        self.assertEqual(pr["renamedFrom"], ["intro.md"])
 
     def test_a_pull_request_with_no_body_reads_as_an_empty_one(self):
         fake = FakeGh()

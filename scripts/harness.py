@@ -87,6 +87,7 @@ def parser():
     worker.add_argument("--why")
     worker.add_argument("--on", action="append", help="waits: a task whose code this one needs; repeat for several")
     worker.add_argument("--verdict", choices=["approve", "changes"])
+    worker.add_argument("--lesson", action="append", help="review: one lesson per bug; required for changes")
     worker.add_argument("--sha")
     worker.add_argument("--cause", choices=["task", "pipeline"])
     worker.add_argument("--detail")

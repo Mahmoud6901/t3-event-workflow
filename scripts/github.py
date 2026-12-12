@@ -69,16 +69,18 @@ class GitHub:
         """The PR as the workflow reads it: number, state, merged, head commit, branch, base, url, body, changed files,
         and its size: how many files it changes and the lines it adds and deletes."""
         pr = self.api("GET", f"repos/{self.repo}/pulls/{number}")
-        files, page = [], 1
+        files, renamed_from, page = [], [], 1
         while True:
             batch = self.api("GET", f"repos/{self.repo}/pulls/{number}/files?per_page=100&page={page}") or []
             files += [item["filename"] for item in batch]
+            renamed_from += [item["previous_filename"] for item in batch if item.get("previous_filename")]
             if len(batch) < 100:
                 break
             page += 1
         return {"number": pr["number"], "state": pr["state"], "merged": bool(pr.get("merged")), "head": pr["head"]["sha"],
                 "branch": pr["head"]["ref"], "base": pr["base"]["ref"], "url": pr.get("html_url"),
                 "mergeCommit": pr.get("merge_commit_sha"), "body": pr.get("body") or "", "files": files,
+                "renamedFrom": renamed_from,
                 "changedFiles": pr.get("changed_files"), "additions": pr.get("additions"), "deletions": pr.get("deletions")}
 
     def checks(self, sha, names):

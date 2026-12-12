@@ -71,6 +71,8 @@ SCORES = {"fetched": "2026-11-22", "boards": {"livebench": {
 ORCH = "thread-orch"
 PROJECT = "proj-1"
 REPO = "owner/app"
+LESSON = "Blank names passed. Rule: Reject blank names. Enforced by: the empty name test."
+LESSON_FILE = f"# Lessons\n\n- {LESSON}\n"
 
 
 def git(cwd, *args, check=True):
@@ -218,6 +220,8 @@ class FlowTests(unittest.TestCase):
         (self.workspace / ".github" / "workflows" / "ci.yml").write_text(
             "name: ci\non: [push, pull_request]\njobs:\n  acceptance:\n    runs-on: ubuntu-latest\n"
             "    steps:\n      - run: npm run check\n")
+        (self.workspace / "docs").mkdir()
+        (self.workspace / "docs/lessons.md").write_text("# Lessons\n")
         # Baseline self-checking setup so unrelated tests do not start with a bootstrap or AGENTS.md task first.
         (self.workspace / "AGENTS.md").write_text("# Agents\nRun npm run check before every commit; it must pass.\n")
         git(self.workspace, "add", ".")
@@ -894,7 +898,7 @@ class FlowTests(unittest.TestCase):
     def test_an_implementer_stopped_by_its_quota_mid_fix_tells_its_successor_why_the_pr_came_back(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST[:1])  # Opus runs here through Claude alone, Neon through Antigravity.
         _, review, tree = self.to_review()
-        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         (fix,) = self.start()
         self.jev_answer["implementer"] = "gpt-6.2-astra"
@@ -1148,13 +1152,16 @@ class FlowTests(unittest.TestCase):
         self.last_step = step
         return step["calls"]
 
-    def implement(self, call, content, number, files=("src/login.ts",)):
+    def implement(self, call, content, number, files=("src/login.ts",), lesson=False):
         """The implementer's work in its own worktree: commit, push, open the PR. Returns the worktree."""
         worker, token = worker_command(call)
         tree = Path(self.tmp.name) / f"wt-{worker}"
         if not tree.exists():
             git(self.workspace, "worktree", "add", "-b", f"t3/{worker}", str(tree), "origin/main")
         (tree / "src" / "login.ts").write_text(content)
+        if lesson:
+            (tree / "docs/lessons.md").write_text(LESSON_FILE)
+            files = [*files, "docs/lessons.md"]
         git(tree, "commit", "-am", f"work {number}")
         git(tree, "push", "-u", "origin", "HEAD")
         self.hub.open(number, f"t3/{worker}", list(files))
@@ -1375,10 +1382,56 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(self.hub.posted, [])
 
+    def test_new_reviews_require_a_short_single_line_lesson_for_changes(self):
+        _, review, tree = self.to_review()
+        self.assertIn("--verdict changes --lesson", review["arguments"]["task"])
+        args = ["review", *worker_command(review), "--verdict", "changes", "--sha", git(tree, "rev-parse", "HEAD")]
+        for extra, reason in (([], "--lesson"), (["--lesson", " "], "non-empty"),
+                              (["--lesson", "Be careful."], "Rule:"),
+                              (["--lesson", LESSON + "\n- extra"], "one line"),
+                              (["--lesson", LESSON + "x" * flow.LESSON_CHARS], "at most")):
+            refused = self.worker(*args, *extra)
+            self.assertFalse(refused["ok"])
+            self.assertIn(reason, refused["error"])
+        self.assertEqual(self.stored()["tasks"]["t1"]["state"], "reviewing")
+        self.assertEqual(self.hub.posted, [])
+
+    def test_a_review_already_in_flight_can_finish_with_its_old_command(self):
+        call, review, tree = self.to_review()
+        self.edited_state(lambda s: s["workers"][review["worker"]]["job"].pop("requiresLesson"))
+        result = self.worker("review", *worker_command(review), "--verdict", "changes",
+                             "--sha", git(tree, "rev-parse", "HEAD"))
+        self.assertTrue(result["ok"], result)
+        (fix,) = self.start()
+        self.assertNotIn("docs/lessons.md", fix["arguments"]["message"])
+        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (fresh,) = self.start()
+        self.assertIn("--lesson", fresh["arguments"]["task"])
+        self.approve(fresh, tree)
+
+    def test_a_fix_queued_with_a_lesson_owns_only_its_extra_file_and_preserves_guarded_paths(self):
+        self.bind(guarded=["docs/"])
+        self.queue({"task": "Reject blank names", "type": "bug", "lesson": LESSON}, "Other work")
+        call, other = self.start()
+        self.assertIn("Paths you may change: src/, docs/lessons.md.", call["arguments"]["task"])
+        self.assertIn(f"- {LESSON}", call["arguments"]["task"])
+        self.assertNotIn("docs/lessons.md", other["arguments"]["task"])
+        worker, token, tree = self.implement(call, "export const name = 2;\n", 7, lesson=True)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertIn(LESSON, review["arguments"]["task"])
+        self.approve(review, tree)
+        self.start()
+        question = self.last_step["ask"][0]["question"]
+        self.assertIn("changes guarded files: docs/lessons.md", question)
+        self.assertNotIn("outside", question)
+
     def test_requested_changes_go_back_to_the_same_implementer_and_its_next_push_gets_a_fresh_reviewer(self):
         call, review, tree = self.to_review()
         head = git(tree, "rev-parse", "HEAD")
-        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head)["ok"])
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head,
+                                    "--lesson", LESSON, "--lesson", LESSON)["ok"])
         self.assertEqual(self.hub.posted, [])
         (fix,) = self.start()
         implementer = worker_command(call)[0]
@@ -1386,19 +1439,32 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(fix["arguments"]["threadId"], f"child-{implementer}")
         self.assertIn("asked for changes", fix["arguments"]["message"])
         self.assertIn("worker pr", fix["arguments"]["message"])
-        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7)
+        self.assertIn("same PR", fix["arguments"]["message"])
+        self.assertIn("exactly once in docs/lessons.md", fix["arguments"]["message"])
+        self.assertEqual(fix["arguments"]["message"].count(LESSON), 1)
+        self.assertEqual(self.stored()["tasks"]["t1"]["owns"], ["src/", "docs/lessons.md"])
+        refused = self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
+        self.assertIn("exactly once", refused["error"])
+        (tree / "docs/lessons.md").write_text(LESSON_FILE + f"* {LESSON}\n")
+        worker, token, tree = self.implement(call, "export const name = 'retry';\n", 7)
+        self.assertIn("exactly once", self.worker("pr", worker, token, "--pr", "7", path=tree)["error"])
+        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7, lesson=True)
         self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
         (second,) = self.start()
         self.assertEqual(second["tool"], "delegate_task")
         self.assertNotEqual(worker_command(second)[0], worker_command(review)[0])
+        self.assertIn("Paths it may change: src/, docs/lessons.md.", second["arguments"]["task"])
+        self.assertIn("Confirm this PR includes", second["arguments"]["task"])
+        self.assertEqual(second["arguments"]["task"].count(LESSON), 1)
+        self.assertEqual(flow.flow_lessons(tree), {"count": 1, "latest": [LESSON]})
 
     def test_a_second_review_starts_from_the_first_one(self):
         call, review, tree = self.to_review()
         first = git(tree, "rev-parse", "HEAD")
         self.assertNotIn("reviewed before", review["arguments"]["task"])
-        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", first)["ok"])
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON, "--sha", first)["ok"])
         self.start()
-        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7)
+        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7, lesson=True)
         self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
         (second,) = self.start()
         brief = second["arguments"]["task"]
@@ -1844,13 +1910,13 @@ class FlowTests(unittest.TestCase):
         """count reviews in a row ask for changes; the implementer pushes a fix after each but the last. Returns the
         last reviewer call."""
         for round_ in range(1, count + 1):
-            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
             if round_ == count:
                 return review
             (fix,) = self.start()
             self.assertEqual(fix["tool"], "t3_thread_send")
-            worker, token, tree = self.implement(call, f"export const name = 'round {round_}';\n", number)
+            worker, token, tree = self.implement(call, f"export const name = 'round {round_}';\n", number, lesson=True)
             self.assertTrue(self.worker("pr", worker, token, "--pr", str(number), path=tree)["ok"])
             (review,) = self.start()
 
@@ -1934,7 +2000,7 @@ class FlowTests(unittest.TestCase):
     def pushed(self, call, content, number=7):
         """The implementer this call started pushes its work and opens (or updates) the PR; its reviewer starts. Returns
         (reviewer call, worktree)."""
-        worker, token, tree = self.implement(call, content, number)
+        worker, token, tree = self.implement(call, content, number, lesson=True)
         self.assertTrue(self.worker("pr", worker, token, "--pr", str(number), path=tree)["ok"])
         (review,) = self.start()
         return review, tree
@@ -1950,6 +2016,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual((cancel["tool"], cancel["worker"]), ("task_cancel", call["worker"]))
         self.assertEqual(fresh["tool"], "delegate_task")
         self.assertEqual(fresh["arguments"]["target"]["model"], other)
+        self.assertEqual(fresh["arguments"]["task"].count(LESSON), 1, "one copy across three reviews")
         self.assertEqual(self.last_step["ask"], [], "nobody is asked")
         self.assertIn(f"Fix the login typo (M30) came back from review 3 times, so {other} took PR #7 over from {first}.",
                       self.last_step["tell"])
@@ -2078,7 +2145,7 @@ class FlowTests(unittest.TestCase):
         (review,) = self.start()
         # Its first two reviews asked for changes already.
         self.edited_state(lambda state: [t.update(rounds=2) for t in state["tasks"].values() if t.get("kind") == "pipeline"])
-        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(fix_tree, "rev-parse", "HEAD"))["ok"])
         self.assertEqual(self.start(), [], "no takeover, and its DevOps worker is not cancelled")
         self.assertEqual(self.last_step["ask"], [])
@@ -2181,10 +2248,10 @@ class FlowTests(unittest.TestCase):
         cancel, fresh = self.start()
         self.assertEqual((cancel["tool"], fresh["arguments"]["role"]), ("task_cancel", "review"))
         self.assertIn("Review M30: Fix the login typo", fresh["arguments"]["title"])
-        self.assertTrue(self.worker("review", *worker_command(fresh), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(fresh), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         self.start()
-        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7)
+        worker, token, tree = self.implement(call, "export const name = 'fixed';\n", 7, lesson=True)
         self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
         (second,) = self.start()
         self.quiet(second)
@@ -2974,12 +3041,13 @@ class FlowTests(unittest.TestCase):
             self.hub.open(8, f"t3/{worker}", ["README.md"])
             self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
             (review,) = self.start()
-            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
             if round_ < 3:
                 (fix,) = self.start()
                 self.assertEqual(fix["tool"], "t3_thread_send")
                 (tree / "README.md").write_text(f"# App\nRound {round_}.\n")
+                (tree / "docs/lessons.md").write_text(LESSON_FILE)
                 git(tree, "commit", "-am", f"round {round_}")
                 git(tree, "push")
         step = self.orchestrator("next")
@@ -3006,7 +3074,7 @@ class FlowTests(unittest.TestCase):
                                     "question": "The reviewer asked for changes on PR #7 (Fix the login typo) 3 times. ..."}
             engine.move(task, "asking", "3 review rounds asked for changes")
         with patch.object(flow.Flow, "rounds_over", asked):
-            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Add a footer", "brief": "Add it."}])["ok"])
         self.assertTrue(self.orchestrator("queue_edit", drop="Add a footer")["ok"])
@@ -3042,15 +3110,15 @@ class FlowTests(unittest.TestCase):
                                     checks=[], noChecksReason="Test project", docs="yes")
         self.assertFalse(refused["ok"])
         self.bind(docs=["README.md", "site/"])
-        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "site/", "AGENTS.md"]})
+        self.assertEqual(self.status()["docs"], {"on": True, "paths": ["README.md", "site/", "AGENTS.md", "docs/lessons.md"]})
         self.queue("Fix the login typo")
         self.start()
         self.assertFalse(self.orchestrator("docs", on=False)["ok"], "it needs your own words")
         self.assertFalse(self.orchestrator("docs", paths=[], authorization="No paths.")["ok"])
         off = self.orchestrator("docs", on=False, paths=["README.md"], authorization="Turn the docs worker off.")
         self.assertTrue(off["ok"], off)
-        self.assertEqual((off["docs"], off["paths"], off["keep"]), (False, ["README.md", "AGENTS.md"], ["M30"]))
-        self.assertEqual(self.status()["docs"], {"on": False, "paths": ["README.md", "AGENTS.md"]})
+        self.assertEqual((off["docs"], off["paths"], off["keep"]), (False, ["README.md", "AGENTS.md", "docs/lessons.md"], ["M30"]))
+        self.assertEqual(self.status()["docs"], {"on": False, "paths": ["README.md", "AGENTS.md", "docs/lessons.md"]})
 
     def test_a_binding_an_earlier_version_made_has_docs_on_but_its_running_plans_get_no_docs_task(self):
         _, review, tree = self.to_review(devops=False, docs=True)
@@ -3064,7 +3132,7 @@ class FlowTests(unittest.TestCase):
 
     def test_a_docs_task_always_owns_agents_md_whatever_the_paths(self):
         self.assertEqual(flow.docs_owns({}), ["README.md", "CHANGELOG.md", "docs/", "AGENTS.md"])
-        self.assertEqual(flow.docs_owns({"docsPaths": ["README.md", "site/"]}), ["README.md", "site/", "AGENTS.md"])
+        self.assertEqual(flow.docs_owns({"docsPaths": ["README.md", "site/"]}), ["README.md", "site/", "AGENTS.md", "docs/lessons.md"])
         self.assertEqual(flow.docs_owns({"docsPaths": ["AGENTS.md", "docs/"]}), ["AGENTS.md", "docs/"], "not doubled")
         self.assertEqual(flow.docs_owns({"docsPaths": ["."]}), ["."], "a path that covers it already")
         self.bind(docs=["README.md", "site/"])
@@ -3077,11 +3145,44 @@ class FlowTests(unittest.TestCase):
             state["tasks"]["t1"] = {"id": "t1", "plan": "M30", "task": "A", "kind": "task", "state": "merged", "pr": 7}
             engine.finish_plan(state, "M30")
             docs = next(t for t in state["tasks"].values() if t.get("kind") == "docs")
-            self.assertEqual(docs["owns"], ["README.md", "site/", "AGENTS.md"])
+            self.assertEqual(docs["owns"], ["README.md", "site/", "AGENTS.md", "docs/lessons.md"])
             self.assertEqual(state["docsPaths"], ["README.md", "site/"], "the stored paths stay the user's")
             self.assertIn("create it if the project has none", docs["brief"])
         finally:
             engine.close()
+
+    def test_next_docs_task_creates_missing_lessons_and_syncs_agents_after_merge(self):
+        self.remove_from_main("docs/lessons.md")
+        (docs,) = self.to_docs(docs=["README.md"])
+        brief = docs["arguments"]["task"]
+        for words in ("Paths you may change: README.md, AGENTS.md, docs/lessons.md.", "# Lessons heading",
+                      "Sync a short ## Lessons section in AGENTS.md from docs/lessons.md", "Remove duplicates",
+                      "mark rules enforced only after verifying the test or lint rule"):
+            self.assertIn(words, brief)
+        refused = self.worker("unchanged", *worker_command(docs), "--why", "README is current.")
+        self.assertIn("main has no docs/lessons.md", refused["error"])
+        worker, token, tree = self.work(docs, {"docs/lessons.md": "# Lessons\n"})
+        self.hub.open(8, f"t3/{worker}", ["docs/lessons.md"])
+        self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "review_needed")
+        (review,) = self.start()
+        self.approve(review, tree)
+        self.start()
+        self.start()
+        self.assertEqual(git(self.origin, "show", "main:docs/lessons.md"), "# Lessons")
+        self.assertEqual(flow.flow_lessons(self.workspace), {"count": 0, "latest": []})
+
+    def test_a_pr_cannot_delete_the_lessons_file(self):
+        self.bind()
+        self.queue("Update docs", owns=("docs/",))
+        (call,) = self.start()
+        worker, token, tree = self.work(call, push=False)
+        git(tree, "rm", "docs/lessons.md")
+        git(tree, "commit", "-m", "Remove lessons")
+        git(tree, "push", "-u", "origin", "HEAD")
+        self.hub.open(7, f"t3/{worker}", ["docs/lessons.md"])
+        self.assertIn("Never delete docs/lessons.md", self.worker("pr", worker, token, "--pr", "7", path=tree)["error"])
+        self.hub.prs[7].update(files=["docs/archive.md"], renamedFrom=["docs/lessons.md"])
+        self.assertIn("Never delete docs/lessons.md", self.worker("pr", worker, token, "--pr", "7", path=tree)["error"])
 
     def test_worker_unchanged_is_refused_while_the_branch_has_no_agents_md(self):
         (docs,) = self.to_docs()
@@ -3096,9 +3197,13 @@ class FlowTests(unittest.TestCase):
 
     def test_a_docs_task_an_earlier_version_queued_ends_unchanged_without_agents_md(self):
         (docs,) = self.to_docs()
-        self.agents_md(False)
-        self.edited_state(lambda state: [t.update(owns=["README.md", "CHANGELOG.md", "docs/"])
-                                         for t in state["tasks"].values() if t.get("kind") == "docs"])
+        self.remove_from_main("AGENTS.md", "docs/lessons.md")
+
+        def old_docs(state):
+            task = state["tasks"][state["workers"][docs["worker"]]["task"]]
+            task["owns"] = ["README.md", "CHANGELOG.md", "docs/"]
+            task.pop("requiresLessons")
+        self.edited_state(old_docs)
         worker, token = worker_command(docs)
         ended = self.worker("unchanged", worker, token, "--why", "The README already matches.")
         self.assertEqual((ended["ok"], ended["state"]), (True, "unchanged"), "it could not create a file outside its paths")
@@ -3130,7 +3235,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]], [("Write AGENTS.md", "implementing")])
         self.assertIn("AGENTS.md", self.stored()["plans"])
         brief = guide["arguments"]["task"]
-        for words in ("docs.md", "Task: Write AGENTS.md.", "no pull request merged yet", "Paths you may change: AGENTS.md."):
+        for words in ("docs.md", "Task: Write AGENTS.md.", "no pull request merged yet", "Paths you may change: AGENTS.md, docs/lessons.md."):
             self.assertIn(words, brief)
         self.queue("Fix the login typo")  # The user's first queue goes in while the guide task is open.
         self.assertEqual(self.start(), [], "the queued plan waits for AGENTS.md")
@@ -3313,14 +3418,15 @@ class FlowTests(unittest.TestCase):
         call, review, tree = self.to_review()
         self.assertTrue(self.orchestrator("reviewer", on=False, authorization="Turn the reviewer off.")["ok"])
         head = git(tree, "rev-parse", "HEAD")
-        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head)
+        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON, "--sha", head)
         self.assertEqual((verdict["ok"], verdict["state"]), (True, "implementing"))
         (fix,) = self.start()
         self.assertEqual(fix["tool"], "t3_thread_send")
         (tree / "src" / "login.ts").write_text("export const name = 2;\n")
+        (tree / "docs/lessons.md").write_text(LESSON_FILE)
         git(tree, "commit", "-am", "fix")
         git(tree, "push")
-        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts"])
+        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts", "docs/lessons.md"])
         sent = self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
         self.assertEqual((sent["ok"], sent["state"]), (True, "approved"))
         # 2. Pipeline-fix PR when reviewer is off goes straight to approved.
@@ -3388,14 +3494,15 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.orchestrator("skip", task="Fix the login typo", role="reviewer", on=True,
                                           authorization="Skip reviewer from next round.")["ok"])
         head = git(tree, "rev-parse", "HEAD")
-        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", head)
+        verdict = self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON, "--sha", head)
         self.assertEqual((verdict["ok"], verdict["state"]), (True, "implementing"))
         (fix,) = self.start()
         self.assertEqual(fix["tool"], "t3_thread_send")
         (tree / "src" / "login.ts").write_text("export const name = 2;\n")
+        (tree / "docs/lessons.md").write_text(LESSON_FILE)
         git(tree, "commit", "-am", "fix")
         git(tree, "push")
-        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts"])
+        self.hub.open(7, f"t3/{worker_command(call)[0]}", ["src/login.ts", "docs/lessons.md"])
         sent = self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
         self.assertEqual((sent["ok"], sent["state"]), (True, "approved"))
 
@@ -3633,12 +3740,13 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.worker("pr", w1, tok1, "--pr", "7", path=tree1)["ok"])
         (rev,) = self.start()
         for r in range(1, 4):
-            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree1, "rev-parse", "HEAD"))["ok"])
             if r < 3:
                 (fix,) = self.start()
                 self.assertEqual(fix["tool"], "t3_thread_send")
                 (tree1 / "src" / "login.ts").write_text(f"export const name = {r + 1};\n")
+                (tree1 / "docs/lessons.md").write_text(LESSON_FILE)
                 git(tree1, "commit", "-am", f"r{r}")
                 git(tree1, "push")
                 self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
@@ -3653,11 +3761,12 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.worker("pr", w2, tok2, "--pr", "8", path=tree2)["ok"])
         (rev2,) = self.start()
         for r in range(1, 4):
-            self.assertTrue(self.worker("review", *worker_command(rev2), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(rev2), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree2, "rev-parse", "HEAD"))["ok"])
             if r < 3:
                 (fix,) = self.start()
                 (tree2 / "src" / "footer.ts").write_text(f"export const f = {r + 1};\n")
+                (tree2 / "docs/lessons.md").write_text(LESSON_FILE)
                 git(tree2, "commit", "-am", f"r{r}")
                 git(tree2, "push")
                 self.hub.open(8, f"t3/{w2}", ["src/footer.ts"])
@@ -3699,11 +3808,12 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.worker("pr", w, tok, "--pr", "7", path=tree)["ok"])
         (rev,) = self.start()
         for r in range(1, 4):
-            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+            self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes", "--lesson", LESSON,
                                         "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
             if r < 3:
                 (fix,) = self.start()
                 (tree / "src" / "login.ts").write_text(f"export const name = {r + 1};\n")
+                (tree / "docs/lessons.md").write_text(LESSON_FILE)
                 git(tree, "commit", "-am", f"r{r}")
                 git(tree, "push")
                 self.hub.open(7, f"t3/{w}", ["src/login.ts"])
@@ -3853,7 +3963,7 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(snap["fixed"]["requiredChecks"], ["acceptance"])
             self.assertEqual(snap["fixed"]["checks"][0]["name"], "tests")
             self.assertEqual(snap["switches"], {"lead": True, "reviewer": True, "devops": True, "docs": True, "ci": True})
-            self.assertEqual(snap["docsPaths"], ["README.md", "site/", "AGENTS.md"])
+            self.assertEqual(snap["docsPaths"], ["README.md", "site/", "AGENTS.md", "docs/lessons.md"])
             self.assertEqual(snap["guarded"], ["db/"])
             self.assertEqual(snap["quietMinutes"], 25)
             self.assertEqual(snap["models"]["implementer"]["pair"]["claude-opus-5-5"],
@@ -4131,7 +4241,7 @@ class FlowTests(unittest.TestCase):
         self.end(dev_impl_call)
         rev_for_pr, rev_for_rev, rev_for_dev = self.start()
         # Reviewer requests changes on PR task -> send_fix wakes PR task's implementer.
-        self.assertTrue(self.worker("review", *worker_command(rev_for_pr), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(rev_for_pr), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(tree_pr, "rev-parse", "HEAD"))["ok"])
         self.end(rev_for_pr)
         # Reviewer approves DevOps task -> DevOps starts and takes PR #9 into merging.
@@ -4265,7 +4375,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([c["tool"] for c in self.start()], ["task_cancel"])
         self.assertTrue(self.orchestrator("control", action="resume", authorization="Resume.")["ok"])
         (rev,) = self.start()
-        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         self.end(rev)
         # Cannot follow up to cancelled implementer: starts a new implementer carrying on from PR #7.
@@ -4297,7 +4407,7 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.worker("pr", wd, tokd, "--pr", "8", path=treed)["ok"])
         self.end(docs2)
         (rev,) = self.start()
-        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(treed, "rev-parse", "HEAD"))["ok"])
         self.end(rev)
         (fix,) = self.start()
@@ -4390,15 +4500,20 @@ class FlowTests(unittest.TestCase):
         for phrase in ("Every rule becomes a test", "regression test", "Never delete, skip, or weaken tests",
                        "Never loosen public types silently", "Delete dead code", "Store own copies of registered data"):
             self.assertIn(phrase, rules)
-        self.agents_md(False)
+        self.remove_from_main("AGENTS.md", "docs/lessons.md")
         self.bind(docs=True)
         (guide,) = self.start()
         brief = guide["arguments"]["task"]
         self.assertIn(flow.slash(flow.ENGINEERING_RULES), brief)
         self.assertIn("## Shared engineering rules", brief)
+        self.assertIn("Never delete docs/lessons.md", brief)
+        self.assertIn("# Lessons heading (empty list)", brief)
+        worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\n", "docs/lessons.md": "# Lessons\n"})
+        self.hub.open(8, f"t3/{worker}", ["AGENTS.md", "docs/lessons.md"])
+        self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "review_needed")
 
     def test_bootstrap_is_created_automatically_when_self_checking_pieces_are_missing_and_holds_plans(self):
-        self.remove_from_main("tests/login.test.ts", ".github/workflows/ci.yml")
+        self.remove_from_main("tests/login.test.ts", ".github/workflows/ci.yml", "docs/lessons.md")
         self.bind(devops=False)
         self.assertTrue(self.orchestrator("ci", on=False, authorization="Turn CI off.")["ok"])
         (boot,) = self.start()
@@ -4406,7 +4521,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]],
                          [("Bootstrap project checks and CI", "implementing")])
         brief = boot["arguments"]["task"]
-        for words in ("Bootstrap", "Task note:", ".github/workflows/ci.yml", flow.slash(flow.ENGINEERING_RULES)):
+        for words in ("Bootstrap", "Task note:", ".github/workflows/ci.yml", flow.slash(flow.ENGINEERING_RULES),
+                      "Never delete docs/lessons.md", "# Lessons heading (empty list)"):
             self.assertIn(words, brief)
         self.queue("Fix the login typo")  # Allowed while bootstrap runs, and waits for it.
         self.assertEqual(self.start(), [], "feature plan waits for bootstrap")
@@ -4415,12 +4531,20 @@ class FlowTests(unittest.TestCase):
             ".github/workflows/ci.yml": "name: ci\non: [push, pull_request]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run check\n",
         })
         self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts", ".github/workflows/ci.yml"])
+        self.assertIn("Commit docs/lessons.md", self.worker("pr", worker, token, "--pr", "8", path=tree)["error"])
+        (tree / "docs").mkdir()
+        (tree / "docs/lessons.md").write_text("# Lessons\n")
+        git(tree, "add", "docs/lessons.md")
+        git(tree, "commit", "-m", "Start the lessons file")
+        git(tree, "push")
+        self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts", ".github/workflows/ci.yml", "docs/lessons.md"])
         self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
         (review,) = self.start()
         self.approve(review, tree)
         self.start()  # confirm
         (implementer,) = self.start()  # harness merges bootstrap, then starts the queued feature plan
         self.assertEqual(self.hub.merged, [8])
+        self.assertEqual(git(self.origin, "show", "main:docs/lessons.md"), "# Lessons")
         self.assertIn("Fix the login typo", implementer["arguments"]["task"])
 
     def test_bootstrap_detects_missing_agents_check_line_and_incomplete_ci_workflow(self):
@@ -4511,7 +4635,7 @@ class FlowTests(unittest.TestCase):
         good_file.write_text(json.dumps({
             "owns": ["src/"],
             "tasks": [{
-                "task": "Fix typo", "type": "bug",
+                "task": "Fix typo", "type": "bug", "lesson": LESSON,
                 "note": {
                     "change": "Rename nmae to name in src/login.ts.",
                     "rules": ["Keep strict types"],
@@ -4523,15 +4647,17 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(self.worker("submit", *me, "--file", str(good_file))["ok"])
         self.end(lead)
         (ask,) = self.orchestrator("next")["ask"]
+        self.assertIn("paths: src/, docs/lessons.md", ask["question"])
         self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="approve")["ok"])
         (impl,) = self.start()
         impl_brief = impl["arguments"]["task"]
+        self.assertIn(LESSON, impl_brief)
         for phrase in ("Task note:", "What should change: Rename nmae to name in src/login.ts.",
                        "Rules it must keep: Keep strict types",
                        "Tests that prove it: Add regression test for login name",
                        "What must not change: Public LoginResult type; Existing passing tests"):
             self.assertIn(phrase, impl_brief)
-        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7)
+        worker, token, tree = self.implement(impl, "export const name = 1;\n", 7, lesson=True)
         self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
         (rev,) = self.start()
         self.assertIn("Task note:", rev["arguments"]["task"])
@@ -4931,7 +5057,7 @@ class FlowTests(unittest.TestCase):
         self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
         self.assertTrue(self.worker("pr", w2, tok2, "--pr", "7", path=tree)["ok"])
         (rev,) = self.start()
-        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes", "--lesson", LESSON,
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         (fix_call,) = self.start()
         self.assertEqual(fix_call["tool"], "t3_thread_send")

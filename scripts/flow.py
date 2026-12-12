@@ -94,6 +94,10 @@ OPEN = ("waiting", "ready", "implementing", "review_needed", "reviewing", "appro
 FINISHED = ("merged", "dropped", "unchanged")  # A docs task whose worker found nothing to update ends unchanged.
 DOCS_PATHS = ["README.md", "CHANGELOG.md", "docs/"]  # What a docs task may change, unless the user names other paths.
 AGENTS = "AGENTS.md"  # The docs worker keeps this file at the repo's root whatever its paths, and creates it when missing.
+LESSONS = "docs/lessons.md"
+LESSON_CHARS = 400
+LESSON_ITEM = re.compile(r"^(?:[-+*]|\d+\.)\s+(\S.*)")
+KEEP_LESSONS = f"Never delete {LESSONS}. If missing, create it with just a # Lessons heading (empty list)."
 ENGINEERING_RULES = ROOT / "assets" / "engineering-rules.md"
 CI_OFF_LABEL = "ci-off: checked locally"
 BOOTSTRAP_PLAN = "Bootstrap"
@@ -137,10 +141,11 @@ def command(*words):
     return " ".join([slash(sys.executable), slash(SCRIPTS / "harness.py"), *words])
 
 
-def git(cwd, *args, check=True):
+def git(cwd, *args, check=True, strip=True):
     done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     require(not check or done.returncode == 0, f"git {' '.join(args)} failed: {done.stderr.strip()[:400]}")
-    return done.stdout.strip() if check else (done.returncode, done.stdout.strip(), done.stderr.strip())
+    out = done.stdout.strip() if strip else done.stdout
+    return out if check else (done.returncode, out, done.stderr.strip())
 
 
 def provider_options(provider, effort=None, thinking=False):
@@ -661,10 +666,13 @@ def can_change_task_pick(state, task, role):
     return role == "reviewer"
 
 
+def with_paths(paths, *files):
+    """Extend this task's paths without widening the plan or another task."""
+    return [*paths, *(path for path in files if not owned(path, paths))]
+
+
 def docs_owns(state):
-    """The paths a docs task may change: the user's or the default ones, plus AGENTS.md when none of them covers it."""
-    paths = list(state.get("docsPaths") or DOCS_PATHS)
-    return paths if owned(AGENTS, paths) else [*paths, AGENTS]
+    return with_paths(state.get("docsPaths") or DOCS_PATHS, AGENTS, LESSONS)
 
 
 def guiding(state):
@@ -814,6 +822,50 @@ def uncount(item, role):
     """The role's quiet replacement on this work (a task, or a plan's DevOps entry) no longer counts."""
     if item and role in (item.get("quietReplaced") or []):
         item["quietReplaced"] = [r for r in item["quietReplaced"] if r != role]
+
+
+def validate_lesson(value):
+    line = text(value, "lesson").removeprefix("- ").strip()
+    require(len(line) <= LESSON_CHARS and len(line.splitlines()) == 1,
+            f"Each lesson needs one line of at most {LESSON_CHARS} characters")
+    problem, _, rest = line.partition(" Rule: ")
+    rule, _, check = rest.partition(" Enforced by: ")
+    require(problem.strip() and rule.strip() and check.strip(),
+            "A lesson needs what went wrong, Rule: <rule> and Enforced by: <test or check>")
+    return line
+
+
+def fix_lessons(task):
+    """A fix can arrive with a lesson or gain more across review rounds, including a takeover."""
+    lines = [task["lesson"]] if task.get("lesson") else []
+    for review in task.get("reviews") or []:
+        if review["verdict"] == "changes":
+            lines.extend(review.get("lessons", []))
+    return list(dict.fromkeys(lines))
+
+
+def lesson_lines(task, reviewing=False):
+    lessons = fix_lessons(task)
+    if not lessons:
+        return []
+    action = "Confirm this PR includes" if reviewing else "In this same PR include"
+    proof = "its check" if task.get("kind") == "docs" else "its test"
+    return [f"{action} the fix, {proof} and each line below exactly once in {LESSONS} (allowed for this task).",
+            *[f"- {line}" for line in lessons]]
+
+
+def check_lessons(tree, pr, task):
+    """Check the submitted commit, including renames away from the workflow path."""
+    lessons = fix_lessons(task)
+    if not (lessons or task.get("requiresLessons") or LESSONS in pr["files"] or LESSONS in pr.get("renamedFrom", [])):
+        return
+    entry = git(tree, "ls-tree", pr["head"], "--", LESSONS)
+    require(entry.startswith("100"), f"Commit {LESSONS} as a regular file. {KEEP_LESSONS}")
+    if lessons:
+        content = git(tree, "show", f"{pr['head']}:{LESSONS}", strip=False)
+        items = [m[1].strip() for line in content.removeprefix("\ufeff").splitlines() if (m := LESSON_ITEM.match(line))]
+        for lesson in lessons:
+            require(items.count(lesson) == 1, f"Include this line exactly once in {LESSONS}: - {lesson}")
 
 
 def review_fix(task):
@@ -1224,11 +1276,11 @@ def flow_lessons(workspace, private=()):
     count, latest = 0, []
     try:
         root = Path(workspace).resolve()
-        path = root / "docs" / "lessons.md"
+        path = root / LESSONS
         if path.resolve().is_relative_to(root) and path.is_file():
             with path.open(encoding="utf-8-sig", errors="replace") as source:
                 for line in source:
-                    item = re.match(r"^(?:[-+*]|\d+\.)\s+(\S.*)", line)
+                    item = LESSON_ITEM.match(line)
                     if item:
                         count += 1
                         latest = [item[1].strip(), *latest[:2]]
@@ -2483,11 +2535,13 @@ class Flow:
             require("type" not in item or item["type"] in TASK_TYPES, f"Task {task_name}: type is bug, feature or ask")
             after = [names[a] if a in names else self.task_id(state, a) for a in item.get("after") or []]
             note = validate_note(item["note"], task_name) if item.get("note") is not None else None
+            lesson = validate_lesson(item["lesson"]) if "lesson" in item else None
             task_id = next_id(state, "t")
             names[task_name] = task_id
             state["tasks"][task_id] = {"id": task_id, "plan": name, "task": task_name, "brief": item.get("brief") or "",
                                        **({"type": item["type"]} if "type" in item else {}),
                                        **({"note": note} if note else {}),
+                                       **({"lesson": lesson} if lesson else {}),
                                        "owns": item.get("owns") or state["plans"][name]["owns"], "after": after,
                                        "kind": "task", "state": "waiting", "rev": 0, "history": []}
         return list(names.values())
@@ -3588,6 +3642,10 @@ class Flow:
 
     def start_implementer(self, config, state, task, choice):
         plan = state["plans"][task["plan"]]
+        if task.get("kind") in ("docs", "bootstrap"):
+            task["requiresLessons"] = True  # Older workers already running never saw this instruction.
+        if task.get("requiresLessons") or task.get("lesson"):
+            task["owns"] = with_paths(task["owns"], LESSONS)
         if not plan["started"]:
             plan["started"], plan["devops"], plan["docs"] = True, state.get("devopsOn", True), state.get("docsOn", True)
             count = sum(1 for t in state["tasks"].values() if t["plan"] == plan["plan"])
@@ -3603,7 +3661,7 @@ class Flow:
     def start_reviewer(self, config, state, task, choice=None):
         worker = self.add_worker(config, state, "reviewer", task["plan"], task["id"], choice)
         self.other_family(config, state, task, worker)
-        worker["job"] = {"kind": "review", "reported": False, "nudged": 0}
+        worker["job"] = {"kind": "review", "reported": False, "nudged": 0, "requiresLesson": True}
         task["reviewer"] = worker["id"]
         self.move(task, "reviewing")
         self.delegate(config, state, worker, f"Review {task['plan']}: {task['task']}", "review", "shared",
@@ -3698,7 +3756,8 @@ class Flow:
                       + command("worker", "stuck", me, "--why", '"<what is broken>"') + " so the user decides, and end your turn.")
         number = str(task["pr"]) if task.get("pr") else "<number>"
         self.send(state, worker, "fix", "\n".join([line for line in [
-            fix["detail"], guide, "Then push (opening the PR as your brief says if there is none yet), and run: "
+            fix["detail"], guide, *lesson_lines(task),
+            "Then push (opening the PR as your brief says if there is none yet), and run: "
             + command("worker", "pr", me, "--pr", number), "When it succeeds, end your turn."] if line]))
 
     def call_devops(self, config, state, choice=None, held=lambda entry, name: False):
@@ -3859,7 +3918,7 @@ class Flow:
         require(not task.get("pr") or task["pr"] == args["pr"], f"This task's pull request is #{task.get('pr')}")
         rev = task["rev"]
         decisions = task.get("kind") != "pipeline"  # A pipeline fix's later rounds come here too, and need none.
-        pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions, attempt=rev)
+        pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions, attempt=rev, task=task)
         reason = unreviewed_reason(state, task, files=pr["files"])
         if reason:
             self.hub_for(config["github"]["repo"]).approve(pr["head"], unreviewed_status(reason))
@@ -3947,10 +4006,13 @@ class Flow:
         """The docs worker found nothing to update: its task ends with no PR, and its plan may finish."""
         why = text(args.get("why"), "--why (why nothing needs updating)")
         config, state = self.load(project)
-        owns = (state["tasks"].get(worker["task"]) or {}).get("owns") or []
+        task = state["tasks"].get(worker["task"]) or {}
+        files = self.workflow_files(config)
         # A docs task an earlier version queued does not own AGENTS.md, so it could not create it: it ends as before.
-        require(not owned(AGENTS, owns) or self.has_agents(config) is not False,
+        require(files is None or AGENTS in files or not owned(AGENTS, task.get("owns", [])),
                 f"{config['branch']} has no {AGENTS} at its root: create it as docs.md says and open the PR instead")
+        require(files is None or LESSONS in files or not task.get("requiresLessons"),
+                f"{config['branch']} has no {LESSONS}: create it as docs.md says and open the PR instead")
 
         def change(config, state):
             task = state["tasks"].get(worker["task"])
@@ -3964,16 +4026,15 @@ class Flow:
             return {"state": "unchanged", "next": "End your turn."}
         return self.transact(project, change, "unchanged")
 
-    def has_agents(self, config):
-        """Whether GitHub's copy of the project's branch has AGENTS.md at its root, as the project folder last fetched it
-        (it fetches first, best effort). None when git cannot tell."""
+    def workflow_files(self, config):
+        """Workflow files on the last fetched branch, or None when git cannot tell."""
         tree, branch = config["workspace"], config["branch"]
         try:
             git(tree, "fetch", "origin", branch, check=False)
-            code, found, _ = git(tree, "ls-tree", "--name-only", f"origin/{branch}", "--", AGENTS, check=False)
+            code, found, _ = git(tree, "ls-tree", "--name-only", f"origin/{branch}", "--", AGENTS, LESSONS, check=False)
         except OSError:  # No git, or no project folder.
             return None
-        return None if code else found == AGENTS
+        return None if code else found.splitlines()
 
     def waits(self, project, worker, args):
         """The implementer needs code another open task is still building. Its task waits for that task again, and the
@@ -4080,6 +4141,7 @@ class Flow:
             check(task.get("type") in TASK_TYPES, f"Task {task_name}: type is bug, feature or ask")
             normalized_tasks.append({"task": task_name, "brief": brief, "type": task["type"],
                                      **({"note": note} if note else {}),
+                                     **({"lesson": task["lesson"]} if "lesson" in task else {}),
                                      **({"owns": owns} if owns else {}), "after": task.get("after") or []})
         goal_raw = raw.get("goal")
         if single and not (isinstance(goal_raw, str) and goal_raw.strip()):
@@ -4105,7 +4167,7 @@ class Flow:
         return {"goal": goal, **found, "text": words, "owns": plan["owns"],
                 "dependsOn": plan["dependsOn"], "tasks": plan["tasks"]}
 
-    def submitted(self, config, project, name, args, decisions=False, attempt=None):
+    def submitted(self, config, project, name, args, decisions=False, attempt=None, task=None):
         """A worker's PR as it stands: open against the bound branch, with a Decisions section in its body when
         `decisions` asks, the worker's clean checkout at its head, and the binding's checks passing there. Returns (pr,
         checkout, evidence); a failed check refuses with its output."""
@@ -4117,6 +4179,7 @@ class Flow:
             f"each call your brief left open, what you chose and why, or \"None\" when there were none. Write the whole "
             f"new body to a file, run gh pr edit {args['pr']} --body-file <that file>, then run this again."))
         tree = self.checkout(config, args.get("path") or Path.cwd(), pr)
+        check_lessons(tree, pr, task or {})
         evidence = self.run_checks(config, project, name, tree, pr["head"], attempt)
         if not evidence["passed"]:
             raise Refused("Checks failed; fix them, push, and run this again:\n" + "\n".join(
@@ -4132,6 +4195,9 @@ class Flow:
         require(task and task.get("reviewer") == worker["id"] and task["state"] == "reviewing",
                 "This task is not waiting for your review")
         require(sha == task["head"], f"You were asked to review {task['head']}, not {sha}")
+        lessons = list(dict.fromkeys(validate_lesson(value) for value in args.get("lesson") or []))
+        if verdict == "changes" and (worker.get("job") or {}).get("requiresLesson"):
+            require(lessons, "A changes verdict requires --lesson with what went wrong, Rule: and Enforced by:")
         rev = task["rev"]
         gh = self.hub_for(config["github"]["repo"])
         head = gh.pull(task["pr"])["head"]
@@ -4160,7 +4226,8 @@ class Flow:
             task = state["tasks"][worker["task"]]
             require(task["rev"] == rev, "The task changed during your review; end your turn")
             self.reported(state, worker, task)
-            task.setdefault("reviews", []).append({"sha": sha, "verdict": verdict, "model": worker["model"]})
+            task.setdefault("reviews", []).append({"sha": sha, "verdict": verdict, "model": worker["model"],
+                                                   **({"lessons": lessons} if lessons else {})})
             task.pop("returned", None)
             if verdict == "approve":
                 task["approvedSha"] = sha
@@ -4174,6 +4241,8 @@ class Flow:
                     task["approvedWhileCiOn"] = True
                 self.move(task, "approved", f"t3/review on {sha[:12]}")
             else:
+                if lessons:
+                    task["owns"] = with_paths(task["owns"], LESSONS)
                 task["rounds"] = task.get("rounds", 0) + 1
                 if task["rounds"] >= REVIEW_ROUNDS:
                     self.rounds_over(config, state, task)  # With the question after the rounds back: ask_rounds.
@@ -4849,7 +4918,7 @@ class Flow:
         config, state = self.load(project)
         if state["control"] != "active" or not state.get("docsOn", True) or "guide" in state:
             return
-        found = self.has_agents(config)
+        found = self.workflow_files(config)
         if found is None:
             return
 
@@ -4857,19 +4926,19 @@ class Flow:
             if state["control"] != "active" or not state.get("docsOn", True) or "guide" in state:
                 return {}
             state["guide"] = None
-            if found:
+            if AGENTS in found:
                 return {}
             name, count = AGENTS, 1
             while name in state["plans"]:
                 count += 1
                 name = f"{AGENTS} ({count})"
-            state["plans"][name] = {"plan": name, "owns": [AGENTS], "dependsOn": [], "status": "open", "started": False}
+            state["plans"][name] = {"plan": name, "owns": [AGENTS, LESSONS], "dependsOn": [], "status": "open", "started": False}
             task_id = next_id(state, "t")
             state["tasks"][task_id] = {
                 "id": task_id, "plan": name, "task": f"Write {AGENTS}",
                 "brief": f"The project has no {AGENTS} and no pull request merged yet: write it as docs.md says, from the "
                          "project itself (its README, package files and CI workflow).",
-                "owns": [AGENTS], "after": [], "kind": "docs", "covers": [], "state": "waiting", "rev": 0, "history": []}
+                "owns": [AGENTS, LESSONS], "after": [], "kind": "docs", "covers": [], "state": "waiting", "rev": 0, "history": []}
             state["guide"] = task_id
             state["tell"].append(f"The project has no {AGENTS}: the docs worker writes it first, and plans that have not "
                                  "started wait for it.")
@@ -5064,6 +5133,8 @@ def implementer_brief(config, state, task, worker):
                  f"{AGENTS} at the repo's root is yours too: create it when the project has none. Always include "
                  f"{slash(ENGINEERING_RULES)} verbatim under \"## Shared engineering rules\" (project-specific rules go "
                  "below it, never remove or weaken the shared section).",
+                 f"Sync a short ## Lessons section in {AGENTS} from {LESSONS}. Remove duplicates and mark rules "
+                 "enforced only after verifying the test or lint rule.",
                  f"If nothing needs updating, run {command('worker', 'unchanged', me, '--why', WHY_UNCHANGED)} instead "
                  "of opening a PR, and end your turn."]
     else:
@@ -5078,6 +5149,8 @@ def implementer_brief(config, state, task, worker):
     return "\n".join([
         *about,
         f"Paths you may change: {', '.join(task['owns'])}.",
+        *([KEEP_LESSONS] if task.get("requiresLessons") else []),
+        *lesson_lines(task),
         *unlinked_lines(task, implementer=True),
         start[0],
         *saved_para,
@@ -5237,6 +5310,7 @@ def reviewer_brief(config, task, worker, spec=None, ci_on=True):
         *([f"The plan's spec, which this task serves; judge the change against it too:\n{spec['text']}"]
           if spec and task.get("kind") != "pipeline" else []),
         f"Paths it may change: {', '.join(task['owns'])}.",
+        *lesson_lines(task, reviewing=True),
         *([f"{AGENTS} needs no review: leave it out of your findings."]
           if task.get("kind") == "docs" and AGENTS in (task.get("files") or []) else []),
         *[f"This task waited for {n['name']} ({n['why']}). If the PR stubs, fakes or copies code that {n['name']} "
@@ -5257,7 +5331,8 @@ def reviewer_brief(config, task, worker, spec=None, ci_on=True):
         "Local checks at that commit:", *[f"- {line}" for line in evidence_lines(task)],
         f"Post your findings as one comment: gh pr comment {task['pr']} --repo {config['github']['repo']} --body \"...\"",
         f"Then run {command('worker', 'review', me, '--verdict', 'approve', '--sha', head)} "
-        f"or the same with --verdict changes, and end your turn.",
+        f'or the same with --verdict changes --lesson "<lesson>". Use the lesson format in '
+        f"{slash(ROOT / 'references' / 'protocol.md')} (Lessons). End your turn.",
     ])
 
 
@@ -5293,7 +5368,10 @@ def spec_question(spec):
     lines = [f"The lead's spec for plan {spec['plan']}.", f"Goal: {draft['goal']}", "Tasks:"]
     for number, task in enumerate(draft["tasks"], 1):
         waits = f"waits for {', '.join(task['after'])}" if task["after"] else "starts at once"
-        lines.append(f"{number}. {task['task']} (paths: {', '.join(task.get('owns') or draft['owns'])}; {waits})")
+        paths = task.get("owns") or draft["owns"]
+        if task.get("lesson"):
+            paths = with_paths(paths, LESSONS)
+        lines.append(f"{number}. {task['task']} (paths: {', '.join(paths)}; {waits})")
     if draft["dependsOn"]:
         lines.append(f"The plan waits for plan {', '.join(draft['dependsOn'])} to finish.")
     lines.append("Open questions: " + ("; ".join(draft["questions"]) if draft["questions"] else "none."))

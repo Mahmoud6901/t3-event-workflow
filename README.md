@@ -238,6 +238,12 @@ The dashboard opens on **Flow**, a read-only view of one project. It remembers y
 refreshes every five seconds while visible. Follow queued tasks, active workers and alerts, open
 the review gate for plans and pull requests waiting on you, and see daily merges and recent lessons.
 
+Flow reads the count and latest three lessons from the project's `docs/lessons.md` without keeping a
+copy. Bootstrap or the next docs task creates the file. Reviewers record a lesson for each rejection
+or bug. The fix PR includes the lesson and its regression test. After merges, the docs worker summarizes
+distinct rules under **Lessons** in `AGENTS.md` and marks those enforced by tests or lint. Every worker
+reads that section before starting work.
+
 To change settings, open one project under **Projects** or **Edit several projects** together (fields where chosen
 projects differ show **Mixed** and keep each project's own value unless you change them).
 
