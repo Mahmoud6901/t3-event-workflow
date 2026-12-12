@@ -101,6 +101,9 @@ LESSON_ITEM = re.compile(r"^(?:[-+*]|\d+\.)\s+(\S.*)")
 KEEP_LESSONS = f"Never delete {LESSONS}. If missing, create it with just a # Lessons heading (empty list)."
 ENGINEERING_RULES = ROOT / "assets" / "engineering-rules.md"
 CI_OFF_LABEL = "ci-off: checked locally"
+CI_WINDOW = timedelta(hours=4)
+LOCAL_ATTEMPTS = 3
+MAX_RECHECKS = 32
 BOOTSTRAP_PLAN = "Bootstrap"
 CHECK_LINE = re.compile(r"Run\s+`?[^`\r\n]+?`?\s+before every commit;\s*it must pass\.?", re.IGNORECASE)
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
@@ -1290,7 +1293,7 @@ def failure_report(config, state, outcome, sha):
     """Only short, scrubbed diagnostic lines and links to this repository enter a task."""
     private = {config["workspace"], str(Path.home()), tempfile.gettempdir(), dashboard.read_secret()}
     private.update(w.get("token") for w in state["workers"].values())
-    private.update(v for k, v in os.environ.items() if re.search("TOKEN|SECRET|PASSWORD|KEY", k, re.I))
+    private.update(v for k, v in os.environ.items() if len(v) >= 8 and re.search("TOKEN|SECRET|PASSWORD|KEY", k, re.I))
 
     def safe(line):
         if re.search(r"(?i)\\|(?<!\w)/\S|(?:token|secret|passw(?:or)?d|api.?key|credential|authorization|cookie|"
@@ -1304,14 +1307,46 @@ def failure_report(config, state, outcome, sha):
     if not re.fullmatch(re.escape(repo) + r"/actions/runs/\d+", url):
         url = f"{repo}/commit/{sha}" if sha else f"{repo}/actions"
     names = ", ".join(safe(n) for n in outcome.get("failed") or ["CI"])[:160]
-    lines = [safe(line) for line in (outcome.get("tail") or "").splitlines()[-8:] if line.strip()]
-    return {"url": url, "checks": names, "tail": "\n".join(lines)}
+    lines = [line for line in (outcome.get("tail") or "").splitlines() if line.strip()]
+    return {"url": url, "checks": names, "tail": "\n".join(safe(line) for line in lines[-8:])}
 
 
 def rechecks(state):
     """Earlier bindings kept just the check requested when CI was turned back on."""
     pending = state.get("ciRecheck") or []
     return [pending] if isinstance(pending, dict) else pending
+
+
+def unchecked(state, target, reason):
+    state["tell"].append(f"{target} went unchecked: {reason}. Check it manually.")
+    state["ciWake"] = state["version"] + 1
+
+
+def maintain_rechecks(state, stamp):
+    """Date legacy jobs once. Expiry and overflow are terminal, so each generates only one notice."""
+    pending = rechecks(state)
+    cutoff = instant(stamp) - CI_WINDOW
+    for job in pending[:]:
+        at = instant(job.get("at"))
+        if not at:
+            job["at"] = stamp
+        elif not job.get("local") and at <= cutoff:
+            pending.remove(job)
+            unchecked(state, job.get("sha", "")[:12] or job["branch"], "CI did not report a result in time")
+    while len(pending) > MAX_RECHECKS:
+        oldest = next(i for i, job in enumerate(pending) if not job.get("started"))
+        job = pending.pop(oldest)
+        unchecked(state, job.get("sha", "")[:12] or job["branch"], "the check queue was full")
+    if pending:
+        state["ciRecheck"] = pending
+    else:
+        state.pop("ciRecheck", None)
+
+
+def queue_recheck(state, branch, **fields):
+    stamp = now()
+    state["ciRecheck"] = [*rechecks(state), {"branch": branch, "at": stamp, **fields}]
+    maintain_rechecks(state, stamp)
 
 
 def flow_lessons(workspace, private=()):
@@ -2306,19 +2341,46 @@ class Flow:
         state["tell"].append(f"{what} ({report['checks']}), queued {task_id} ({name}) to fix it.")
         return task_id
 
+    def sweep_checks(self, project, workspace):
+        """Under the project's check lock, remove its leftovers and those from before checks had private folders."""
+        import sweep  # Reuse the worktree remover's handling of long paths and read-only Git files.
+        folder = self.path.parent / "checks" / places.segment(project)
+        clean = True
+        for parent in (folder, self.path.parent):
+            for path in parent.glob("t3-check-*"):
+                if parent == self.path.parent and not re.fullmatch(r"t3-check-[a-z0-9_]{8}", path.name):
+                    continue  # Only the old TemporaryDirectory names in the shared state directory.
+                if not path.is_dir() or path.is_symlink() or Path(workspace).is_relative_to(path):
+                    continue
+                try:
+                    if path.resolve() == path:
+                        sweep.rmtree(path)
+                except (OSError, RuntimeError):
+                    pass
+                if path.exists():
+                    clean = False
+                    health.failed(self.path.parent, "worktree", "Could not clean up an earlier merge checkout")
+        return clean
+
     def local_recheck(self, config, project, job):
         """Fetch only the merged commit into a disposable repository. Even its Git metadata is private."""
         sha, root = job["sha"], config["workspace"]
+        clean = self.sweep_checks(project, root)
         require(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha), "Invalid merge commit")
         # The watcher can inherit a hook's Git environment. Never let it redirect checkout or checks into that tree.
         env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_TERMINAL_PROMPT"] = "0"
-        with tempfile.TemporaryDirectory(prefix="t3-check-", dir=self.path.parent) as tree:
+        folder = self.path.parent / "checks" / places.segment(project)
+        folder.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(prefix="t3-check-", dir=folder)
+        tree = temporary.name
+        try:
             git(tree, "init", "-q", env=env, timeout=120)
             source = root
             if git(root, "cat-file", "-e", sha, check=False, env=env, timeout=120)[0]:
                 source = git(root, "remote", "get-url", "origin", env=env, timeout=120)
-            git(tree, "fetch", "--no-tags", "--depth=1", "--", source, sha, env=env, timeout=120)
+            if git(tree, "fetch", "--no-tags", "--depth=1", "--", source, sha, check=False, env=env, timeout=120)[0]:
+                raise OSError("Could not fetch merge commit")
             git(tree, "checkout", "--detach", sha, env=env, timeout=120)
             require(all(Path(tree, c["cwd"]).resolve().is_relative_to(Path(tree).resolve()) for c in config["checks"]),
                     "Check directory outside temporary checkout")
@@ -2333,9 +2395,19 @@ class Flow:
                 return None
             job["started"] = True
             evidence = self.run_checks(config, project, "merged", tree, sha, disposable_env=env)
+            if clean:
+                health.ok(self.path.parent, "worktree")
             failed = [r for r in evidence["results"] if not r["passed"]]
             return {"status": "failed" if failed else "passed", "local": True, "failed": [r["name"] for r in failed],
                     "tail": "\n".join(line for r in failed for line in (r["tail"], r["error"]) if line)}
+        finally:
+            try:
+                temporary.cleanup()
+            except OSError as error:
+                health.failed(self.path.parent, "worktree", f"Merge checkout cleanup: {type(error).__name__}")
+
+    # Watcher passes open fresh database connections. Keep their place in memory, never in the audit log.
+    _ci_cursor = {}
 
     def check_branch_ci(self, project, background=False):
         """Check one queued commit outside the transaction. Only the watcher's background job runs local checks."""
@@ -2343,22 +2415,38 @@ class Flow:
         jobs = rechecks(state)
         if state["control"] != "active" or not jobs:
             return
-        job = jobs[0]
-        if job.get("local") and not background:
+        stamp = now()
+        cutoff = instant(stamp) - CI_WINDOW
+        if len(jobs) > MAX_RECHECKS or any(not (at := instant(j.get("at"))) or
+                                           (not j.get("local") and at <= cutoff) for j in jobs):
+            self.transact(project, lambda c, s: maintain_rechecks(s, stamp), "ci_expire")
+            config, state = self.load(project)
+            jobs = rechecks(state)
+        if not background:
+            jobs = [job for job in jobs if not job.get("local")]
+        if not jobs or state["control"] != "active":
             return
+        key = self.path, project
+        index = self._ci_cursor.pop(key, 0) % len(jobs) if background else 0
+        job = jobs[index]
         sha = job.get("sha")
         if job.get("local"):
             if job.get("started"):  # The previous lock holder died after claiming it. Never execute it twice.
+                self.sweep_checks(project, config["workspace"])
                 outcome = {"status": "interrupted"}
             else:
                 try:
                     outcome = self.local_recheck(config, project, job)
                     if outcome is None:
                         return
-                    health.ok(self.path.parent, "worktree")
                 except (OSError, Refused, subprocess.SubprocessError) as error:
                     health.failed(self.path.parent, "worktree", f"Merge check: {type(error).__name__}")
-                    outcome = {"status": "interrupted" if job.get("started") else "pending"}
+                    if job.get("started"):
+                        outcome = {"status": "interrupted"}
+                    elif isinstance(error, Refused) or job.get("attempts", 0) + 1 >= LOCAL_ATTEMPTS:
+                        outcome = {"status": "unchecked"}
+                    else:
+                        outcome = {"status": "retry"}
         else:
             if not state.get("ciOn", True):
                 return
@@ -2369,7 +2457,9 @@ class Flow:
             except github.Failed as error:
                 health.failed(self.path.parent, "github", error)
                 outcome = {"status": "pending"}
-        if outcome["status"] == "pending" and len(jobs) == 1:
+        if outcome["status"] == "pending":
+            if background:
+                self._ci_cursor[key] = index + 1
             return
 
         def change(config, state):
@@ -2377,15 +2467,17 @@ class Flow:
             if job not in pending:
                 return {}
             pending.remove(job)
-            if outcome["status"] == "pending":
-                pending.append(job)  # A missing check must not hold up later merges.
+            if outcome["status"] == "retry":
+                pending.append(dict(job, attempts=job.get("attempts", 0) + 1))
             if pending:
                 state["ciRecheck"] = pending
             else:
                 state.pop("ciRecheck", None)
             if outcome["status"] == "failed":
                 return {"ciFailureTask": self.add_ci_failure_task(config, state, outcome, sha)}
-            if outcome["status"] == "interrupted":
+            if outcome["status"] == "unchecked":
+                unchecked(state, sha[:12], "the local checkout could not be prepared")
+            elif outcome["status"] == "interrupted":
                 state["tell"].append(f"Local checks on {sha[:12]} were interrupted. Check that commit manually.")
                 state["ciWake"] = state["version"] + 1
             elif not sha and outcome["status"] == "passed":
@@ -2439,8 +2531,7 @@ class Flow:
                 recheck_task = self.add_ci_failure_task(config, state, {
                     "failed": [ci_run.get("workflow") or "CI"], "url": ci_run.get("url"), "tail": ci_run.pop("tail", "")})
             elif status in {"dispatched", "rerun"}:
-                state["ciRecheck"] = [*rechecks(state), {"branch": config["branch"], "workflow": ci_run.get("workflow"),
-                                                         "at": now()}]
+                queue_recheck(state, config["branch"], workflow=ci_run.get("workflow"))
             elif status == "unavailable":
                 state["tell"].append(
                     f"Could not trigger CI on {config['branch']} after turning CI back on: {ci_run.get('reason')}")
@@ -4607,13 +4698,15 @@ class Flow:
 
     def landed(self, config, state, task, sha, moved):
         """A task's PR merged: the user is told, tasks waiting on it as a pipeline fix go on, and its plan may finish."""
-        if task.get("mergeCommit") == sha:
+        if task["state"] == "merged":
             return
         local = not state.get("ciOn", True)
-        if (not local or config["checks"]) and not any(t.get("mergeCommit") == sha for t in state["tasks"].values()):
-            state["ciRecheck"] = [*rechecks(state), {"branch": config["branch"], "sha": sha, "local": local}]
+        if sha and (not local or config["checks"]) and not any(t.get("mergeCommit") == sha for t in state["tasks"].values()):
+            queue_recheck(state, config["branch"], sha=sha, local=local)
         task["mergeCommit"] = sha
-        self.move(task, "merged", f"squash-merged as {sha[:12]}")
+        self.move(task, "merged", f"squash-merged as {sha[:12]}" if sha else "merged without a reported commit")
+        if not sha:
+            unchecked(state, f"PR #{task['pr']}", "GitHub returned no merge commit")
         state["tell"].append(f"Merged PR #{task['pr']}: {task['task']} ({task['plan']}).")
         if moved:
             state["tell"].append(moved)

@@ -350,6 +350,11 @@ class SelfCheckingGitHubTests(unittest.TestCase):
         self.assertEqual(result["tail"], "x" * 1994 + "failed")
         self.assertEqual(fake.calls[-1], ("run", "view", "52", "--repo", REPO, "--log-failed"))
 
+    def test_actions_run_links_with_a_query_or_fragment_keep_the_run_id(self):
+        url = f"https://github.com/{REPO}/actions/runs/52"
+        for suffix in ("?check=unit", "#summary"):
+            self.assertEqual(hub(FakeGh()).failure_details({"html_url": url + suffix}), {"url": url})
+
     def test_merge_without_named_checks_only_reads_workflows_for_that_commit(self):
         fake = FakeGh()
         fake.on("GET", f"repos/{REPO}/actions/runs?branch=main&head_sha=abc123&per_page=100", {"workflow_runs": [

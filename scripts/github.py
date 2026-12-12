@@ -260,7 +260,7 @@ class GitHub:
         for field in ("details_url", "html_url", "target_url", "url"):
             url = item.get(field) or ""
             if url.startswith(prefix):
-                run = url[len(prefix):].split("/")[0]
+                run = re.split(r"[/?#]", url[len(prefix):], maxsplit=1)[0]
                 break
         output = item.get("output") or {}
         tail = output.get("text") or output.get("summary") or item.get("description")

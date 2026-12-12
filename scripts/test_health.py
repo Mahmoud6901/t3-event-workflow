@@ -1,9 +1,11 @@
 """Each background part reports its own health; a problem shows only after three failures in a row."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 import json
 from unittest.mock import MagicMock, patch
@@ -32,6 +34,25 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(health.problems(self.state), [])
         health.failed(self.state, "scan", "again", NOW)  # The count starts over after a success.
         self.assertEqual(health.problems(self.state), [])
+
+    def test_concurrent_writes_to_one_part_use_distinct_temporary_files(self):
+        path = health.record(self.state, "worktree")
+        ready = threading.Barrier(2, timeout=10)
+        write_text = Path.write_text
+        sources = []
+
+        def finish(source, *args, **kwargs):
+            write_text(source, *args, **kwargs)
+            sources.append(source)
+            ready.wait()
+
+        with patch.object(Path, "write_text", finish), ThreadPoolExecutor(max_workers=2) as pool:
+            writes = [pool.submit(health.write, path, {"writer": i}) for i in range(2)]
+            for write in writes:
+                write.result()
+        self.assertEqual(len(set(sources)), 2)
+        self.assertIn(health.read(path), [{"writer": 0}, {"writer": 1}])
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_one_parts_failures_do_not_count_for_another(self):
         for _ in range(2):

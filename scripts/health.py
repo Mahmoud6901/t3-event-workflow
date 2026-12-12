@@ -7,10 +7,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import threading
 
 FAILURES_BEFORE_PROBLEM = 3
 SCAN_QUIET_SECONDS = 600  # Ten of the watcher's waits between scans (watch.INTERVAL, 60 s).
 ERROR_CHARS = 300
+_updates = threading.RLock()
 
 
 def record(state_dir, part):
@@ -26,10 +28,11 @@ def read(path):
 
 
 def write(path, value):
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary.write_text(json.dumps(value), encoding="utf-8")
-    os.replace(temporary, path)
+    with _updates:  # Windows can refuse two simultaneous replacements of the same destination.
+        os.replace(temporary, path)
 
 
 def stamp(now=None):
@@ -39,9 +42,10 @@ def stamp(now=None):
 def failed(state_dir, part, error, now=None):
     try:
         path = record(state_dir, part)
-        last = read(path)
-        write(path, {**last, "failures": last.get("failures", 0) + 1, "since": last.get("since") or stamp(now),
-                     "lastError": str(error)[:ERROR_CHARS]})
+        with _updates:
+            last = read(path)
+            write(path, {**last, "failures": last.get("failures", 0) + 1, "since": last.get("since") or stamp(now),
+                         "lastError": str(error)[:ERROR_CHARS]})
     except OSError:
         pass
 
@@ -51,10 +55,11 @@ def ok(state_dir, part, now=None, beat=False):
     unless a failure is on record, since a hook succeeds on every tool call."""
     try:
         path = record(state_dir, part)
-        last = read(path)
-        if beat or last.get("failures"):
-            write(path, {k: v for k, v in {**last, "lastOk": stamp(now) if beat else last.get("lastOk")}.items()
-                         if k not in {"failures", "since", "lastError"} and v})
+        with _updates:
+            last = read(path)
+            if beat or last.get("failures"):
+                write(path, {k: v for k, v in {**last, "lastOk": stamp(now) if beat else last.get("lastOk")}.items()
+                             if k not in {"failures", "since", "lastError"} and v})
     except OSError:
         pass
 

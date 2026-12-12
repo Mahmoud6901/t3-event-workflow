@@ -5017,13 +5017,121 @@ class FlowTests(unittest.TestCase):
         self.addCleanup(engine.close)
         self.edited_state(lambda s: s.update(ciRecheck=[{"branch": "main"}, {"branch": "main", "sha": "a" * 40}]))
         self.hub.branch_ci_reply = {"status": "pending"}
-        engine.check_branch_ci(PROJECT)
+        engine.check_branch_ci(PROJECT, background=True)
         self.hub.branch_ci_reply = {"status": "failed", "failed": ["unit"]}
-        engine.check_branch_ci(PROJECT)
-        self.assertEqual(self.stored()["ciRecheck"], [{"branch": "main"}])
+        engine.check_branch_ci(PROJECT, background=True)
+        (remaining,) = self.stored()["ciRecheck"]
+        self.assertTrue(flow.instant(remaining.pop("at")))
+        self.assertEqual(remaining, {"branch": "main"})
         (fix,) = self.stored()["tasks"].values()
         self.assertEqual(fix["failureUrl"], f"https://github.com/{REPO}/commit/" + "a" * 40)
         self.assertEqual(len(engine.flow_status(PROJECT)["queue"]), 1)
+
+    def test_pending_ci_jobs_expire_once_and_polling_does_not_write_versions_or_audit_rows(self):
+        self.bind()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub)
+        self.addCleanup(engine.close)
+        self.edited_state(lambda s: s.update(ciRecheck=[{"branch": "main", "sha": c * 40} for c in "ab"]))
+        self.hub.branch_ci_reply = {"status": "pending"}
+        start = datetime.now(timezone.utc)
+        with patch.object(flow, "now", return_value=start.isoformat()):
+            engine.check_branch_ci(PROJECT, background=True)
+        first = self.stored()
+        self.assertTrue(all(job["at"] == start.isoformat() for job in first["ciRecheck"]))
+        audit = engine.db.execute("SELECT COUNT(*) FROM audit").fetchone()
+        engine.check_branch_ci(PROJECT, background=True)
+        self.assertEqual(self.hub.checked_branch[-1], "b" * 40)
+        self.assertEqual(self.stored()["version"], first["version"])
+        self.assertEqual(engine.db.execute("SELECT COUNT(*) FROM audit").fetchone(), audit)
+        with patch.object(flow, "now", return_value=(start + flow.CI_WINDOW).isoformat()), \
+                patch.object(self.hub, "branch_ci") as poll:
+            engine.check_branch_ci(PROJECT)
+            engine.check_branch_ci(PROJECT)
+            poll.assert_not_called()
+        state = self.stored()
+        self.assertNotIn("ciRecheck", state)
+        self.assertEqual(sum("unchecked" in line for line in state["tell"]), 2)
+        self.assertTrue(engine.ci_wake(PROJECT)["send"])
+        self.assertFalse(state["tasks"])
+
+    def test_queue_cap_keeps_a_claimed_checkout_and_reports_the_oldest_unchecked_commit(self):
+        state = {"version": 1, "tell": []}
+        with patch.object(flow, "MAX_RECHECKS", 2):
+            flow.queue_recheck(state, "main", sha="a" * 40, local=True, started=True)
+            flow.queue_recheck(state, "main", sha="b" * 40)
+            flow.queue_recheck(state, "main", sha="c" * 40)
+        self.assertEqual([j["sha"] for j in state["ciRecheck"]], ["a" * 40, "c" * 40])
+        self.assertTrue(all(flow.instant(j["at"]) for j in state["ciRecheck"]))
+        self.assertIn("b" * 12, state["tell"][0])
+
+    def test_local_checkout_retries_are_bounded_and_a_refusal_is_permanent(self):
+        self.bind()
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        for error, tries in ((OSError("offline"), flow.LOCAL_ATTEMPTS), (flow.Refused("unsafe"), 1)):
+            self.edited_state(lambda s: s.update(ciOn=False, tell=[], ciRecheck=[
+                {"branch": "main", "sha": "a" * 40, "local": True}]))
+            with patch.object(engine, "local_recheck", side_effect=error) as run:
+                for _ in range(flow.LOCAL_ATTEMPTS + 1):
+                    engine.check_branch_ci(PROJECT, background=True)
+            self.assertEqual(run.call_count, tries)
+            self.assertNotIn("ciRecheck", self.stored())
+            self.assertEqual(sum("unchecked" in line for line in self.stored()["tell"]), 1)
+
+    def test_cleanup_error_preserves_the_failed_check_and_next_run_sweeps_only_its_own_leftovers(self):
+        self.bind(checks=[{"name": "unit", "argv": [sys.executable, "-c", "print('broken'); exit(1)"]}])
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        sha = git(self.workspace, "rev-parse", "HEAD")
+        job = {"branch": "main", "sha": sha, "local": True}
+        self.edited_state(lambda s: s.update(ciOn=False, ciRecheck=[job]))
+        legacy = self.db.parent / "t3-check-old12345"
+        other = self.db.parent / "checks" / "another" / "t3-check-active"
+        legacy.mkdir()
+        other.mkdir(parents=True)
+        with patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=PermissionError("busy")):
+            engine.check_branch_ci(PROJECT, background=True)
+        (fix,) = self.stored()["tasks"].values()
+        self.assertIn("broken", fix["brief"])
+        self.assertIn("cleanup", health.read(health.record(self.db.parent, "worktree"))["lastError"])
+        self.assertFalse(legacy.exists())
+        (stale,) = (self.db.parent / "checks" / PROJECT).glob("t3-check-*")
+        self.edited_state(lambda s: s.update(ciRecheck=[dict(job, started=True)]))
+        engine.check_branch_ci(PROJECT, background=True)
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.exists())
+
+    def test_late_merge_without_a_sha_finishes_once_and_does_not_queue_a_check(self):
+        _, devops, _ = self.to_devops()
+        self.worker("take", *devops)
+        self.hub.prs[7].update(state="closed", merged=True, mergeCommit=None)
+        self.assertTrue(self.worker("merge", *devops)["ok"])
+        state = self.stored()
+        (task,) = state["tasks"].values()
+        self.assertEqual(task["state"], "merged")
+        self.assertEqual(state["plans"][task["plan"]]["status"], "done")
+        self.assertNotIn("ciRecheck", state)
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        engine.landed({}, state, task, None, None)
+        self.assertEqual(sum("Merged PR #7" in line for line in state["tell"]), 1)
+
+    def test_next_checks_ci_after_reenable_even_while_a_local_job_waits_for_the_watcher(self):
+        self.bind(checks=[{"name": "unit", "argv": [sys.executable, "-V"]}])
+        self.orchestrator("ci", on=False, authorization="Off.")
+        local = {"branch": "main", "sha": "a" * 40, "local": True, "at": flow.now()}
+        self.edited_state(lambda s: s.update(ciRecheck=[local]))
+        self.orchestrator("ci", on=True, authorization="On.")
+        with patch.object(flow.Flow, "local_recheck") as run:
+            self.assertIn("CI passed on main after turning CI back on.", self.orchestrator("next")["tell"])
+            run.assert_not_called()
+        self.assertEqual(self.stored()["ciRecheck"], [local])
+
+    def test_short_environment_values_and_trailing_blanks_do_not_hide_the_error(self):
+        with patch.dict(os.environ, {"DEMO_KEY": "1", "DEMO_TOKEN": "sample-value"}):
+            report = flow.failure_report({"workspace": str(self.workspace), "github": {"repo": REPO}}, {"workers": {}},
+                                         {"tail": "1 error\nsample-value" + "\n   " * 10}, "a" * 40)
+        self.assertEqual(report["tail"], "1 error\n[redacted]")
 
     def test_legacy_branch_recheck_can_be_dropped_without_starting_a_fix(self):
         self.bind()
