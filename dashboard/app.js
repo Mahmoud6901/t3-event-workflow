@@ -1547,19 +1547,26 @@
       onchange: (event) => selectFlowProject(event.target.value),
     }, app.state.projects.map((p) => el("option", { value: p.id, text: p.name, dir: "auto" })));
     picker.value = preferredFlowProjectId();
+    const kept = { gate: $("flow-gate")?.open, daily: $("flow-daily")?.open };
     $("main").replaceChildren(
       el("div", { class: "page-head flow-head" }, [
         el("h1", { class: "page-title", text: t("flow.title") }),
         el("label", { class: "flow-picker" }, [t("source.project"), picker]),
       ]),
       el("p", { id: "flow-message", role: "status" }),
+      // Stays mounted across redraws so screen readers announce new merges.
+      el("p", { id: "flow-live", class: "sr-only", "aria-live": "polite" }),
       el("div", { id: "flow-content" })
     );
     if (!app.flow) {
       selectFlowProject(picker.value);
     } else {
       // Language changes redraw the same snapshot without replaying moves.
-      if (app.flow.data) drawFlow(app.flow.data, null);
+      if (app.flow.data) {
+        app.flowKept = kept;
+        drawFlow(app.flow.data, null);
+        app.flowKept = null;
+      }
       if (app.flow.unavailable) $("flow-message").textContent = t("flow.unavailable");
       else if (!app.flow.data) $("flow-message").textContent = t("nav.loading");
     }
@@ -1601,7 +1608,7 @@
     const type = { bug: t("flow.bug"), feature: t("flow.feature"), ask: t("flow.ask"), task: t("source.task") };
     const steps = {
       leadNote: t("flow.note"), implementer: t("flow.build"), reviewerChecks: t("flow.review"),
-      devops: t("role.devops"), docs: t("tasks.kindDocs"),
+      devops: t("role.devops"), docs: t("flow.docs"),
     };
     const body = el("div", { class: "flow-task-body" }, [
       el("div", { class: "flow-meta" }, [type[item.type], bdiLtr(item.id)]),
@@ -1655,7 +1662,7 @@
       ])));
     }
     const count = items.length;
-    return el("details", { id: "flow-gate", open: $("flow-gate")?.open }, [
+    return el("details", { id: "flow-gate", open: $("flow-gate")?.open ?? app.flowKept?.gate }, [
       el("summary", { "data-focus-id": "gate" }, [
         el("span", { class: "flow-diamond", "aria-hidden": "true", text: count }),
         el("span", { class: "sr-only", text: tp("flow.waiting", count) }),
@@ -1691,8 +1698,9 @@
       list.appendChild(el("li", null, [label, el("span", { text: tp("flow.merges", count) })]));
     });
     const changed = prev && shipped.total !== prev.shipped.total;
+    if (changed && $("flow-live")) $("flow-live").textContent = shipped.total.toLocaleString(app.lang) + " " + t("flow.total");
     return [
-      el("div", { class: "flow-total", "aria-live": "polite" }, [
+      el("div", { class: "flow-total" }, [
         el("strong", { id: "flow-total", class: changed ? "is-changed" : "", text: shipped.total.toLocaleString(app.lang) }),
         t("flow.total"),
       ]),
@@ -1701,7 +1709,7 @@
         chart,
         el("div", { class: "flow-dates" }, [days[0].label, el("span", { text: days[14].label }), days[29].label]),
       ]),
-      el("details", { id: "flow-daily", open: $("flow-daily")?.open }, [
+      el("details", { id: "flow-daily", open: $("flow-daily")?.open ?? app.flowKept?.daily }, [
         el("summary", { "data-focus-id": "daily", text: t("flow.daily") }), list,
       ]),
     ];

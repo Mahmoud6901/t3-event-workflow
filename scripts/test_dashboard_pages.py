@@ -682,7 +682,7 @@ class DashboardPagesTests(unittest.TestCase):
     def test_flow_page_in_chromium(self):
         chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
         if not chrome and sys.platform == "win32":
-            chrome = shutil.which(str(Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"))
+            chrome = shutil.which(str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe"))
         if not chrome and sys.platform == "darwin":
             chrome = shutil.which("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
         if not chrome:
@@ -706,16 +706,21 @@ class DashboardPagesTests(unittest.TestCase):
                         args = [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
                                 "--window-size=1440,900", "--virtual-time-budget=12000", "--dump-dom",
                                 f"--user-data-dir={root / str(reduced)}"]
+                        if sys.platform.startswith("linux"):
+                            # CI containers often lack user namespaces and a large /dev/shm.
+                            args += ["--no-sandbox", "--disable-dev-shm-usage"]
                         if reduced:
                             args.append("--force-prefers-reduced-motion")
-                        args.append(dashboard.unlock_url(srv.server_address[1], srv.secret))
+                        unlock = dashboard.unlock_url(srv.server_address[1], srv.secret)
+                        args.append(unlock)
                         try:
                             run = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
                         except subprocess.TimeoutExpired:
                             # Keep the one-use ticket out of unittest's traceback.
                             raise self.failureException("Headless Chrome timed out loading the demo") from None
                         title = re.search(r"<title>(.*?)</title>", run.stdout, re.S)
-                        self.assertIsNotNone(title, f"Browser exited with code {run.returncode}")
+                        detail = run.stderr.replace(unlock, "<unlock>").replace(srv.secret, "<secret>")[-2000:]
+                        self.assertIsNotNone(title, f"Browser exited with code {run.returncode}: {detail}")
                         self.assertEqual(title.group(1), "Flow passed " + ("reduced" if reduced else "normal"))
             finally:
                 srv.shutdown()
