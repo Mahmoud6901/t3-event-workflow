@@ -45,7 +45,7 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # Lessons in AGENTS.md, reviewer commands and fix PRs need 354 more for the orchestrator, 196 for the implementer,
 # 384 for the reviewer, 38 for DevOps, 41 for the lead and 311 for docs.
 BUDGET = {"orchestrator": 21214, "implementer": 3456, "reviewer": 3264, "devops": 3428, "lead": 2265,
-          "docs": 3361}
+          "docs": 3379}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.
 

@@ -39,7 +39,7 @@ show at a glance. Create it when it is missing, and keep it true after what merg
   - where secrets live, never their values
 
 Where the repo has a CLAUDE.md, link to it and repeat nothing from it. A first task with no merged PRs
-asks only for these two files, read from the project. State every rule a plan defines in the docs.
+asks only for `AGENTS.md` and `docs/lessons.md`, read from the project. State every rule a plan defines in the docs.
 
 Keep `docs/lessons.md` too. If absent, start with just `# Lessons`. Never delete it. After merges,
 sync a short `## Lessons` in AGENTS.md from it, deduplicate by rule and mark a rule enforced only
