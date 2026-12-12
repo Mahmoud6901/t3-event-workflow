@@ -474,8 +474,31 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(flow.flow_label(label), label)
         self.assertEqual(flow.flow_label("a" * 200), "a" * 160)
         for label in ("ghp_demo", "github_pat_demo", "sk-demo", "eyJdemo.demo", "Bearer demo", "token=test",
-                      "secret: test", "password = test", "api_key:demo", r"Z:\demo\app", "/Users/demo", "/home/demo"):
+                      "secret: test", "password = test", "api_key:demo", r"Z:\demo\app", "X:/demo/app",
+                      r"Open \\host\share\demo", "/Users/demo", "/home/demo"):
             self.assertEqual(flow.flow_label(label), "[redacted]", label)
+
+    def test_flow_hides_known_machine_roots_independently_of_the_host_temp_directory(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+        config, state = engine.load("proj-a")
+        home = Path("/root/demo")
+        temp = "/tmp/../private/var/folders/demo"
+        roots = [temp, str(Path(temp).resolve()), str(home), config["workspace"], str(engine.path.parent)]
+        for i, root in enumerate(roots):
+            key = f"t{i}"
+            state["tasks"][key] = {"id": key, "task": f"Open {root.upper()}/file", "plan": "A", "state": "waiting"}
+        with patch.object(engine, "load", return_value=(config, state)), \
+                patch.object(Path, "home", return_value=home), \
+                patch.object(tempfile, "gettempdir", return_value=temp):
+            rows = engine.flow_status("proj-a")["queue"]
+        self.assertEqual([r["title"] for r in rows], ["[redacted]"] * len(roots))
+        for root in ("/tmp", "/private/var/folders/demo", "/var", "/opt", "/root", "/Volumes"):
+            self.assertEqual(flow.flow_label(f"Open {root}/demo", [root]), "[redacted]")
+
+    def test_flow_matches_private_values_inside_other_text_regardless_of_case(self):
+        for private in (self.secret, dashboard.cookie_value(self.secret), "Worker-AbC_123"):
+            self.assertEqual(flow.flow_label(f"prefix{private.swapcase()}suffix", [private]), "[redacted]")
 
     def test_flow_spec_ids_keep_the_full_plan_key_even_when_display_labels_match(self):
         engine = flow.Flow(homes.database(self.home_a))
@@ -556,17 +579,17 @@ class ServerTests(unittest.TestCase):
                          [("implementer", "demo-1", "ask"), ("reviewerChecks", "demo-2", "ask"),
                           ("devops", "demo-3", "ask"), ("leadNote", "demo-4", "task")])
 
-    def test_flow_devops_has_only_one_task_even_while_repairing_the_pipeline(self):
+    def test_flow_only_shows_devops_on_the_task_it_holds(self):
         engine = flow.Flow(homes.database(self.home_a))
         self.addCleanup(engine.close)
 
         def seed(config, state):
             state["devops"]["A"] = {"worker": "w3", "state": "working"}
             state["workers"]["w3"] = {"state": "working", "role": "devops", "model": "demo"}
-            # A potential repair comes first, but an explicit merge holder takes priority.
             for i, status in enumerate(("pipeline_wait", "confirmed", "ci_failed", "pipeline_wait", "merging")):
                 key = f"t{i}"
                 state["tasks"][key] = {"id": key, "task": key, "plan": "A", "state": status}
+            state["tasks"]["t3"].update(waitingOn="t5", devops="w3")
             state["tasks"]["t4"]["devops"] = "w3"
 
         def models():
@@ -575,14 +598,25 @@ class ServerTests(unittest.TestCase):
         engine.transact("proj-a", seed, "seed")
         self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": None, "t4": "demo"})
 
-        def repair(config, state):
-            state["tasks"]["t4"]["state"] = "merged"
-            state["workers"]["w3"]["job"] = {"reported": True}
+        engine.transact("proj-a", lambda c, s: s["tasks"]["t4"].update(state="merged"), "merge")
+        self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": None})
+        engine.transact("proj-a", lambda c, s: s["workers"]["w3"].update(job={"reported": True}), "take")
+        self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": None})
 
-        engine.transact("proj-a", repair, "repair")
-        self.assertEqual(models(), {"t0": "demo", "t1": None, "t2": None, "t3": None})
-        engine.transact("proj-a", lambda c, s: s["tasks"]["t0"].update(waitingOn="t5"), "pipeline")
-        self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": "demo"})
+    def test_flow_pipeline_fix_sent_back_to_its_author_is_devops(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+
+        def seed(config, state):
+            state["workers"]["w3"] = {"state": "working", "role": "devops", "model": "demo"}
+            state["tasks"]["t1"] = {"id": "t1", "task": "Fix pipeline", "kind": "pipeline", "plan": "A",
+                                    "state": "implementing", "implementer": "w3"}
+
+        engine.transact("proj-a", seed, "seed")
+        (row,) = engine.flow_status("proj-a")["running"]
+        self.assertEqual((row["role"], row["step"], row["model"]), ("devops", "devops", "demo"))
+        engine.transact("proj-a", lambda c, s: s["workers"]["w3"].update(job={"reported": True}), "report")
+        self.assertIsNone(engine.flow_status("proj-a")["running"][0]["model"])
 
     def test_flow_alerts_only_for_current_ci_failures_and_tolerates_old_state(self):
         engine = flow.Flow(homes.database(self.home_a))

@@ -4585,6 +4585,19 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.hub.posted, [])
         self.assertEqual(self.hub.labels, {})
 
+        # Only this head and review attempt can show the failure, and only while CI is off.
+        config, snapshot = engine.load(PROJECT)
+        (task,) = snapshot["tasks"].values()
+        task["head"] = "other-head"
+        with patch.object(engine, "load", return_value=(config, snapshot)):
+            self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
+        self.edited_state(lambda state: state.update(ciOn=True))
+        self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
+        self.edited_state(lambda state: state.update(ciOn=False))
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", authorization="Restart the review.")["ok"])
+        (review,) = [c for c in self.start() if c["tool"] == "delegate_task"]
+        self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
+
         # Once the check passes, reviewer approval succeeds, labels PR "ci-off: checked locally", and DevOps merges.
         sentinel.write_text("pass", encoding="utf-8")
         approved = self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)

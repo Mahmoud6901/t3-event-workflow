@@ -14,6 +14,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import zoneinfo
 
 import dashboard
@@ -1208,12 +1209,12 @@ def flow_shipped(tasks):
 
 def flow_label(value, private=()):
     """Short display text, with credential values and machine paths kept out."""
-    if re.search(r"(?i)\b[a-z]:[\\/]|(?<![\w./])/(?:users|home)/|\bbearer\s+\S+|"
+    if re.search(r"(?i)\b[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<![\w./])/(?:users|home)/|\bbearer\s+\S+|"
                  r"\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*\S+|"
                  r"\b(?:ghp_|github_pat_|sk-|eyJ)[\w.-]+", value):
         return "[redacted]"
-    # The workflow generates hex secrets. A long identifier alone is not a credential.
-    if any(part in private for part in re.findall(r"[0-9a-f]{32,}", value)):
+    folded = value.casefold()
+    if any(part and part.casefold() in folded for part in private):
         return "[redacted]"
     return value[:160]
 
@@ -1230,10 +1231,10 @@ def flow_lessons(workspace, private=()):
                     item = re.match(r"^(?:[-+*]|\d+\.)\s+(\S.*)", line)
                     if item:
                         count += 1
-                        latest = [flow_label(item[1].strip(), private), *latest[:2]]
+                        latest = [item[1].strip(), *latest[:2]]
     except (OSError, RuntimeError):
         pass
-    return {"count": count, "latest": latest}
+    return {"count": count, "latest": [flow_label(item, private) for item in latest]}
 
 
 class Flow:
@@ -1446,7 +1447,7 @@ class Flow:
         Reviewer checks apply only to the reviewed commit."""
         folder = self.path.parent / "harness-artifacts" / places.segment(project) / places.segment(name)
         if name.endswith("-review"):
-            return folder / places.segment(head) / "failed"
+            folder /= places.segment(head)
         return folder / ("failed" if attempt is None else f"failed-{places.segment(attempt)}")
 
     def flow_status(self, project):
@@ -1454,13 +1455,12 @@ class Flow:
         config, state = self.load(project)
         queue, running, alerts, waiting = [], [], [], []
         repo = config["github"]["repo"]
-        private = {w.get("token") for w in state["workers"].values()}
+        temp = tempfile.gettempdir()
+        private = {str(Path.home()), temp, str(Path(temp).resolve()), config["workspace"], str(self.path.parent)}
+        private.update(w.get("token") for w in state["workers"].values())
         secret = dashboard.read_secret()
         if secret:
             private.update((secret, dashboard.cookie_value(secret)))
-        # A pipeline repair has no task pointer until its PR arrives. Explicit holders take priority.
-        held = {t.get("devops") for t in state["tasks"].values() if t["state"] == "merging"}
-        held.update(t.get("implementer") for t in state["tasks"].values() if t["state"] == "implementing")
         for task in (*state["tasks"].values(), *(state.get("specs") or {}).values()):
             spec = task.get("kind") == "spec"
             status = task["state"]
@@ -1483,26 +1483,21 @@ class Flow:
             if (status in ("ci_failed", "pipeline_wait") or task.get("ciFailure")
                     or (not spec and (task.get("fix") or {}).get("kind") == "ci")):
                 alerts.append({**item, "kind": "ci"})
-            if status in ("implementing", "reviewing"):
+            if status == "implementing" or (status == "reviewing" and state.get("ciOn", True) is False):
                 name = task["id"] + ("-review" if status == "reviewing" else "")
                 if self.check_failure_file(project, name, task.get("head"), task.get("rev")).is_file():
                     alerts.append({**item, "kind": "checks"})
             if status in ("waiting", "ready"):
                 queue.append(item)
                 continue
-            role = {"writing": "lead", "implementing": maker(task), "review_needed": "reviewer",
+            author = "devops" if task.get("kind") == "pipeline" else maker(task)
+            role = {"writing": "lead", "implementing": author, "review_needed": "reviewer",
                     "reviewing": "reviewer", "approved": "reviewer"}.get(status, "devops")
             pointer = {"writing": "lead", "implementing": "implementer", "reviewing": "reviewer",
                        "merging": "devops"}.get(status)
             worker_id = task.get(pointer) if pointer else None
-            repairing = status == "pipeline_wait" and not task.get("waitingOn")
-            if repairing:
-                entry = (state.get("devops") or {}).get(task["plan"]) or {}
-                if entry.get("worker") not in held:
-                    worker_id = entry.get("worker")
-                    held.add(worker_id)
             worker = state["workers"].get(worker_id) or {}
-            active = worker.get("state") == "working" and (repairing or not (worker.get("job") or {}).get("reported"))
+            active = worker.get("state") == "working" and not (worker.get("job") or {}).get("reported")
             model = worker.get("model") if active else None
             step = {"lead": "leadNote", "reviewer": "reviewerChecks"}.get(role, role)
             start = next((m["at"] for m in reversed(history) if m.get("at") and m.get("from") != status), None)
@@ -4148,7 +4143,7 @@ class Flow:
             if not ci_on:
                 tree = self.checkout(config, args.get("path") or task.get("worktree") or Path.cwd(),
                                      {"number": task["pr"], "head": sha})
-                review_evidence = self.run_checks(config, project, f"{task['id']}-review", tree, sha)
+                review_evidence = self.run_checks(config, project, f"{task['id']}-review", tree, sha, attempt=rev)
                 if not review_evidence["passed"]:
                     raise Refused(
                         "CI is off and local checks failed on this commit; request changes with --verdict changes instead:\n"
