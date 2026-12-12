@@ -193,6 +193,22 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         error = dashboard.sanitize(res.get("error") if isinstance(res, dict) else "No answer", self.server.secret)
         self._send_json(502, {"ok": False, "error": error or "The project's own workflow did not answer"})
 
+    def _handle_flow(self, query):
+        ids = parse.parse_qs(query, keep_blank_values=True).get("project", [])
+        if len(ids) != 1 or not ids[0].strip():
+            self._send_json(400, {"ok": False, "error": "Specify one project"})
+            return
+        home = homes.for_project(ids[0], self.server.homes_root)
+        if not home:
+            self._send_json(404, {"ok": False, "error": "Unknown project"})
+            return
+        result = self.server.call_copy_fn(home, {"key": self.server.secret, "do": "flow", "projectId": ids[0]})
+        # A failed or older copy can include command lines and paths in its error.
+        if not isinstance(result, dict) or not result.get("ok") or result.get("projectId") != ids[0]:
+            self._send_json(502, {"ok": False, "error": "Project flow is unavailable"})
+            return
+        self._send_json(200, result)
+
     def _handle_catalog(self):
         data = self.server.catalog_fn()
         self._send_json(200, {"ok": True, **data})
@@ -392,6 +408,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     return
                 if path == "/api/state":
                     self._handle_state()
+                elif path == "/api/flow":
+                    self._handle_flow(parts.query)
                 elif path == "/api/catalog":
                     self._handle_catalog()
                 elif path.startswith("/api/projects/") and path.endswith("/settings"):
@@ -409,7 +427,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             health.failed(self.server.state_dir, dashboard.HEALTH_PART, detail)
             dashboard.log(self.server.state_dir, f"request error: {detail}", self.server.secret)
             if self._is_api(path):
-                self._send_json(500, {"ok": False, "error": detail})
+                self._send_json(500, {"ok": False, "error": "Project flow is unavailable" if path == "/api/flow" else detail})
             else:
                 self._send_bytes(500, b"Internal server error\n", "text/plain; charset=utf-8", no_store=True)
 

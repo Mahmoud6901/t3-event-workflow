@@ -101,6 +101,7 @@ TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
 TEST_FILE = re.compile(
     r"(^test_.*\.py$|_test\.(?:py|go|rs|dart)$|\.(?:test|spec)\.[^./]+$|(?:Test|Tests)\.(?:cs|java|kt|swift|rb|php)$)"
 )
+TASK_TYPES = ("bug", "feature", "ask")
 # A spec waits for its lead to start, is being written, asks the user, or is blocked; then it is approved or dropped.
 SPEC_OPEN = ("waiting", "writing", "asking", "blocked")
 SPEC_OPTIONS = ["approve", "drop"]
@@ -1187,6 +1188,51 @@ def waits_forever(state):
     return loops({name: set(p["dependsOn"]) for name, p in state["plans"].items()}) or loops(tasks)
 
 
+def flow_shipped(tasks):
+    """Lifetime merges and a sparse histogram for today and the preceding 29 UTC days."""
+    today = datetime.now(timezone.utc).date()
+    daily, total = {}, 0
+    for task in tasks:
+        for move in task.get("history", []):
+            if move["to"] != "merged":
+                continue
+            total += 1
+            at = instant(move["at"])
+            if at:
+                day = at.astimezone(timezone.utc).date()
+                if 0 <= (today - day).days < 30:
+                    key = day.isoformat()
+                    daily[key] = daily.get(key, 0) + 1
+    return {"daily": dict(sorted(daily.items())), "total": total}
+
+
+def flow_label(value):
+    """Only short display text. Suppress paths, credentials and opaque token-like strings in free text."""
+    if re.search(r"(?i)[a-z]:[\\/]|\\|(?:^|[^\w.])/(?!\s)|"
+                 r"(?:bearer|cookie|token|secret|password|api[_-]?key)\s*[:= ]|"
+                 r"\b(?:gh[pousr]_|github_pat_|sk-|eyJ)[\w.-]+|[a-z0-9_]{32,}", value):
+        return "[redacted]"
+    return value[:160]
+
+
+def flow_lessons(workspace):
+    """Top-level Markdown list items, appended in order. Never follow a link outside the checkout."""
+    count, latest = 0, []
+    try:
+        root = Path(workspace).resolve()
+        path = root / "docs" / "lessons.md"
+        if path.resolve().is_relative_to(root) and path.is_file():
+            with path.open(encoding="utf-8-sig", errors="replace") as source:
+                for line in source:
+                    item = re.match(r"^(?:[-+*]|\d+\.)\s+(\S.*)", line)
+                    if item:
+                        count += 1
+                        latest = [flow_label(item[1].strip()), *latest[:2]]
+    except (OSError, RuntimeError):
+        pass
+    return {"count": count, "latest": latest}
+
+
 class Flow:
     def __init__(self, db_path=DEFAULT_DB, hub=None, jev=None, record_path=None):
         self.path = Path(db_path).resolve()
@@ -1391,6 +1437,66 @@ class Flow:
                                 "approved": roles is not None, "roles": list(roles or [])})
         return {"known": True, "providers": {name: why.get(p, "ready") for p, (name, _) in PROVIDERS.items()},
                 "models": entries}
+
+    def check_failure_file(self, project, name, head):
+        """Implementers retry on a new commit. Reviewer checks only apply to the reviewed head."""
+        folder = self.path.parent / "harness-artifacts" / places.segment(project) / places.segment(name)
+        if name.endswith("-review"):
+            folder /= places.segment(head)
+        return folder / "failed"
+
+    def flow_status(self, project):
+        """One read-only snapshot. Never send worker records, notes, logs or raw questions to the browser."""
+        config, state = self.load(project)
+        queue, running, alerts, waiting = [], [], [], []
+        repo = config["github"]["repo"]
+        for task in (*state["tasks"].values(), *state.get("specs", {}).values()):
+            spec = task.get("kind") == "spec"
+            status = task["state"]
+            history = task.get("history", [])
+            if status in FINISHED or (spec and status not in SPEC_OPEN):
+                continue
+            plan = flow_label(task["plan"])
+            item = {"id": "spec:" + plan if spec else task["id"], "title": plan if spec else flow_label(task["task"]),
+                    "type": task.get("type", "task"), "plan": plan}
+            if status == "asking":
+                pr = task.get("pr")
+                link = (f"https://github.com/{repo}/pull/{pr}"
+                        if isinstance(pr, int) and flow_label(repo) == repo else None)
+                waiting.append({**item, "kind": "plan" if spec else "pr", "link": link})
+                continue
+            if status == "blocked":
+                alerts.append({**item, "kind": "blocked"})
+                continue
+            last = history[-1] if history else {}
+            if (status in ("ci_failed", "pipeline_wait") or task.get("ciFailure")
+                    or (status == "merging" and task.get("job") == "triage")
+                    or (status == "implementing" and ((task.get("fix") or {}).get("kind") == "ci"
+                                                      or task.get("returned", "").startswith("CI failed")
+                                                      or last.get("note", "").startswith("CI failed")))):
+                alerts.append({**item, "kind": "ci"})
+            if status in ("implementing", "reviewing"):
+                name = task["id"] + ("-review" if status == "reviewing" else "")
+                if self.check_failure_file(project, name, task.get("head")).is_file():
+                    alerts.append({**item, "kind": "checks"})
+            if status in ("waiting", "ready"):
+                queue.append(item)
+                continue
+            role = {"writing": "lead", "implementing": maker(task), "review_needed": "reviewer",
+                    "reviewing": "reviewer", "approved": "reviewer"}.get(status, "devops")
+            pointer = "implementer" if role == "docs" else role
+            worker_id = task.get(pointer)
+            if not worker_id and status in ("confirmed", "ci_failed", "pipeline_wait"):
+                worker_id = state.get("devops", {}).get(task["plan"], {}).get("worker")
+            worker = state["workers"].get(worker_id) or {}
+            active = worker.get("state") == "working" and not (worker.get("job") or {}).get("reported")
+            step = {"lead": "leadNote", "reviewer": "reviewerChecks"}.get(role, role)
+            start = next((m["at"] for m in reversed(history) if m.get("from") != status), None)
+            running.append({**item, "state": status, "step": step, "role": role,
+                            "model": flow_label(worker["model"]) if active else None, "startedAt": start})
+        return {"projectId": flow_label(project), "queue": queue, "running": running, "alerts": alerts,
+                "waitingOnUser": waiting, "shipped": flow_shipped(state["tasks"].values()),
+                "lessons": flow_lessons(config["workspace"])}
 
     def settings(self, project):
         """Everything a settings page shows, read-only."""
@@ -2067,7 +2173,7 @@ class Flow:
         state["plans"][name] = {"plan": name, "owns": ["."], "dependsOn": [], "status": "open", "started": False}
         task_id = next_id(state, "t")
         state["tasks"][task_id] = {
-            "id": task_id, "plan": name, "task": f"Fix CI on {branch}",
+            "id": task_id, "plan": name, "task": f"Fix CI on {branch}", "type": "bug", "ciFailure": True,
             "brief": f"CI failed on {branch} after turning CI back on: {detail}. Reproduce the failure, fix it, "
                      "add a regression test, and make sure the check command passes.",
             "note": {
@@ -2365,11 +2471,13 @@ class Flow:
         names = {}
         for item in tasks:
             task_name = text(item.get("task"), "task")
+            require("type" not in item or item["type"] in TASK_TYPES, f"Task {task_name}: type is bug, feature or ask")
             after = [names[a] if a in names else self.task_id(state, a) for a in item.get("after") or []]
             note = validate_note(item["note"], task_name) if item.get("note") is not None else None
             task_id = next_id(state, "t")
             names[task_name] = task_id
             state["tasks"][task_id] = {"id": task_id, "plan": name, "task": task_name, "brief": item.get("brief") or "",
+                                       **({"type": item["type"]} if "type" in item else {}),
                                        **({"note": note} if note else {}),
                                        "owns": item.get("owns") or state["plans"][name]["owns"], "after": after,
                                        "kind": "task", "state": "waiting", "rev": 0, "history": []}
@@ -3707,7 +3815,14 @@ class Flow:
             if restored:
                 git(tree, "checkout", "--", ".")
                 git(tree, "clean", "-fdq")
-        return {"head": head, "passed": all(r["passed"] for r in results), "results": results,
+        passed = all(r["passed"] for r in results)
+        # Refused submissions leave no task transition. Keep just the latest outcome beside the logs.
+        failure = self.check_failure_file(project, name, head)
+        if passed:
+            failure.unlink(missing_ok=True)
+        else:
+            failure.touch()
+        return {"head": head, "passed": passed, "results": results,
                 "noChecksReason": None if results else config.get("noChecksReason"),
                 **({"restored": restored} if restored else {})}
 
@@ -3953,7 +4068,9 @@ class Flow:
             check(owns is None or (isinstance(owns, list) and owns and all(isinstance(o, str) and o for o in owns)),
                   f"Task {task_name}: owns lists the paths it may change")
             check(isinstance(task.get("after") or [], list), f"Task {task_name}: after lists the tasks it waits for")
-            normalized_tasks.append({"task": task_name, "brief": brief, **({"note": note} if note else {}),
+            check(task.get("type") in TASK_TYPES, f"Task {task_name}: type is bug, feature or ask")
+            normalized_tasks.append({"task": task_name, "brief": brief, "type": task["type"],
+                                     **({"note": note} if note else {}),
                                      **({"owns": owns} if owns else {}), "after": task.get("after") or []})
         goal_raw = raw.get("goal")
         if single and not (isinstance(goal_raw, str) and goal_raw.strip()):
@@ -5145,11 +5262,11 @@ NOTE_EXAMPLE = {
 SPEC_EXAMPLE = json.dumps({
     "goal": "What the work is for, in a few sentences", "inScope": ["What it does"], "outOfScope": ["What it leaves"],
     "questions": ["What the user must decide; [] for none"], "owns": ["src/"], "dependsOn": [],
-    "tasks": [{"task": "Add the table", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["db/"]},
-              {"task": "Show it", "brief": "...", "note": NOTE_EXAMPLE, "owns": ["src/ui/"], "after": ["Add the table"]}]})
+    "tasks": [{"task": "Add the table", "type": "feature", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["db/"]},
+              {"task": "Show it", "type": "feature", "brief": "...", "note": NOTE_EXAMPLE, "owns": ["src/ui/"], "after": ["Add the table"]}]})
 SINGLE_NOTE_EXAMPLE = json.dumps({
     "owns": ["src/"], "dependsOn": [],
-    "tasks": [{"task": "Fix the bug", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["src/"]}]})
+    "tasks": [{"task": "Fix the bug", "type": "bug", "brief": "What to change and how to tell it is done", "note": NOTE_EXAMPLE, "owns": ["src/"]}]})
 
 
 def spec_text(goal, found):

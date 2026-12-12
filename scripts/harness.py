@@ -122,8 +122,8 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
             action = request.get("do")
             if action == "catalog":
                 return {"ok": True, **flow.Flow.catalog()}
-            if action not in {"settings", "apply"}:
-                raise flow.Refused("do is settings, catalog or apply")
+            if action not in {"settings", "flow", "apply"}:
+                raise flow.Refused("do is settings, flow, catalog or apply")
             project = flow.text(request.get("projectId"), "projectId")
             if homes_root:
                 passed = forward(args, request, Path(homes_root))
@@ -132,6 +132,8 @@ def run(argv, stdin_text=None, hub=None, jev=None, homes_root=None):
             engine = flow.Flow(Path(args.db), hub=hub, jev=jev)
             if action == "settings":
                 result = engine.settings(project)
+            elif action == "flow":
+                result = engine.flow_status(project)
             else:
                 body = {k: v for k, v in request.items() if k not in {"key", "do", "projectId"}}
                 result = engine.dashboard(project, body)

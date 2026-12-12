@@ -157,7 +157,7 @@ exactly as given, `mode` included.
 | DevOps | `worker failed --cause task\|pipeline --detail "…"` | `task` sends the failure to the implementer. `pipeline` holds the task until DevOps's own fix merges. |
 | DevOps | `worker pipeline --pr N` | Registers DevOps's pipeline-fix PR as a task, which a reviewer then reads |
 | Docs worker | `worker unchanged --why "…"` | Ends its task with no PR |
-| Lead | `worker submit --file F` | Checks the spec and plan in JSON file F as `queue_set` checks a plan, then asks the user |
+| Lead | `worker submit --file F` | Checks the plan in F (each task needs `type` of `bug`, `feature` or `ask`), then asks the user |
 
 A refused command changes nothing. Its error says what to do.
 

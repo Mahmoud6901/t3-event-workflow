@@ -1267,6 +1267,9 @@ class FlowTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("unit", result["error"])
         self.assertIn("2 failed", result["error"])
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        self.assertEqual([a["kind"] for a in engine.flow_status(PROJECT)["alerts"]], ["checks"])
         self.assertEqual(self.orchestrator("next")["calls"], [])
 
     def test_a_pull_request_without_a_decisions_section_is_refused_with_how_to_add_one(self):
@@ -2543,8 +2546,8 @@ class FlowTests(unittest.TestCase):
         """The lead's JSON file, in its temporary folder."""
         plan = {"goal": "Let users sign in with a name.", "inScope": ["The login form"], "outOfScope": ["Sign-up"],
                 "questions": [], "owns": ["src/"], "tasks": [
-                    {"task": "Fix the login typo", "brief": "Rename nmae to name in src/login.ts.", "owns": ["src/"]},
-                    {"task": "Use the name", "brief": "Show the name.", "after": ["Fix the login typo"]}]}
+                    {"task": "Fix the login typo", "type": "bug", "brief": "Rename nmae to name in src/login.ts.", "owns": ["src/"]},
+                    {"task": "Use the name", "type": "feature", "brief": "Show the name.", "after": ["Fix the login typo"]}]}
         self.files = getattr(self, "files", 0) + 1
         path = Path(self.tmp.name) / f"spec-{self.files}.json"
         path.write_text(json.dumps({**plan, **changes}), encoding="utf-8")
@@ -2591,9 +2594,12 @@ class FlowTests(unittest.TestCase):
     def test_the_leads_plan_is_checked_as_queue_set_checks_one_and_nothing_starts_before_you_approve_it(self):
         lead = self.to_spec()
         me = worker_command(lead)
-        for changes, words in (({"tasks": [{"task": "A", "brief": "Do A.", "after": ["Nope"]}]}, "No single task is named Nope"),
+        for changes, words in (({"tasks": [{"task": "A", "brief": "Do A.", "type": "ask", "after": ["Nope"]}]},
+                                "No single task is named Nope"),
+                               ({"tasks": [{"task": "A", "brief": "Do A."}]}, "type is bug, feature or ask"),
+                               ({"tasks": [{"task": "A", "brief": "Do A.", "type": "other"}]}, "type is bug, feature or ask"),
                                ({"tasks": [{"task": "A"}]}, "Task A needs a brief"),
-                               ({"owns": [], "tasks": [{"task": "A", "brief": "Do A."}]}, "owns lists the paths"),
+                               ({"owns": [], "tasks": [{"task": "A", "type": "ask", "brief": "Do A."}]}, "owns lists the paths"),
                                ({"questions": ["x" * flow.SPEC_CHARS]}, f"keep it within {flow.SPEC_CHARS}")):
             refused = self.worker("submit", *me, "--file", self.spec_file(**changes))
             self.assertFalse(refused["ok"], changes)
@@ -2621,6 +2627,7 @@ class FlowTests(unittest.TestCase):
         _, ask = self.submitted_spec()
         answered = self.orchestrator("answer", ask=ask["id"], answer="approve")
         self.assertEqual((answered["spec"], answered["state"]), ("M31", "approved"))
+        self.assertEqual([t["type"] for t in self.stored()["tasks"].values()], ["bug", "feature"])
         (call,) = self.start()
         self.assertIn("Plan M31 is queued from its approved spec: 2 tasks.", self.last_step["tell"])
         self.assertEqual([(t["task"], t["state"]) for t in self.status()["tasks"]],
@@ -4493,7 +4500,7 @@ class FlowTests(unittest.TestCase):
         good_file.write_text(json.dumps({
             "owns": ["src/"],
             "tasks": [{
-                "task": "Fix typo",
+                "task": "Fix typo", "type": "bug",
                 "note": {
                     "change": "Rename nmae to name in src/login.ts.",
                     "rules": ["Keep strict types"],
@@ -4561,6 +4568,9 @@ class FlowTests(unittest.TestCase):
         refused = self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)
         self.assertFalse(refused["ok"])
         self.assertIn("CI is off and local checks failed", refused["error"])
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        self.assertEqual([a["kind"] for a in engine.flow_status(PROJECT)["alerts"]], ["checks"])
         self.assertEqual(self.hub.posted, [])
         self.assertEqual(self.hub.labels, {})
 
@@ -4569,6 +4579,7 @@ class FlowTests(unittest.TestCase):
         approved = self.worker("review", *worker_command(review), "--verdict", "approve", "--sha", head)
         self.assertTrue(approved["ok"], approved)
         self.assertEqual(self.hub.labels.get(7), [flow.CI_OFF_LABEL])
+        self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
         (devops_call,) = self.start()
         devops = worker_command(devops_call)
         self.assertEqual(self.worker("take", *devops)["job"], "merge")
@@ -4660,6 +4671,7 @@ class FlowTests(unittest.TestCase):
         self.hub.ci_trigger_reply = {"status": "failed", "workflow": "ci.yml", "conclusion": "failure"}
         on2 = self.orchestrator("ci", on=True, authorization="Turn CI on again.")
         self.assertTrue(on2.get("ciFailureTask"))
+        self.assertEqual(self.stored()["tasks"][on2["ciFailureTask"]]["type"], "bug")
         self.assertTrue(any(t["id"] == on2["ciFailureTask"] and t["task"] == "Fix CI on main"
                             for t in self.status()["tasks"]))
 
@@ -5024,7 +5036,7 @@ class FlowTests(unittest.TestCase):
         spec_file.write_text(json.dumps({
             "goal": "Add billing page", "inScope": ["UI"], "outOfScope": [], "questions": [],
             "owns": ["src/"], "dependsOn": [],
-            "tasks": [{"task": "Build billing", "brief": "Build it.", "note": {
+            "tasks": [{"task": "Build billing", "type": "feature", "brief": "Build it.", "note": {
                 "change": "Add billing.", "rules": ["Keep it simple"], "tests": ["Test billing"],
                 "mustNotChange": ["Login"],
             }}],

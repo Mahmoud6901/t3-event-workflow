@@ -446,6 +446,110 @@ class ServerTests(unittest.TestCase):
                                    headers={**good_origin, "Content-Type": "application/json"}, body="[1, 2]")
         self.assertEqual(status, 400)
 
+    def test_flow_requires_unlock_and_exactly_one_known_project(self):
+        port = self.server.server_address[1]
+        path = "/api/flow?project=proj-a"
+        self.assertEqual(raw_request(port, "GET", path)[0], 403)
+        headers = {"Cookie": self.unlock()}
+        for query, expected in (("", 400), ("?project=a&project=b", 400), ("?project=missing", 404)):
+            status, _, body = raw_request(port, "GET", "/api/flow" + query, headers)
+            self.assertEqual(status, expected)
+            self.assertTrue(json.loads(body)["error"])
+        self.server.call_copy_fn = lambda home, payload: {"ok": False, "error": str(self.root) + self.secret}
+        status, _, body = raw_request(port, "GET", path, headers)
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(body)["error"], "Project flow is unavailable")
+
+    def test_flow_reads_only_the_selected_copy_and_only_display_fields(self):
+        port = self.server.server_address[1]
+        cookie = self.unlock()
+        headers = {"Cookie": cookie}
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+        at = "2026-01-01T01:02:03+00:00"
+
+        def seed(config, state):
+            state["workers"]["w1"] = {"role": "docs", "state": "working", "model": "demo",
+                                      "token": "worker-private", "path": str(self.root)}
+            for i, status in enumerate(("waiting", "implementing", "asking", "ci_failed", "blocked", "dropped")):
+                key = f"t{i}"
+                state["tasks"][key] = {"id": key, "task": "Update guide", "plan": "Guide", "state": status,
+                                       "history": [{"to": status, "at": at, "note": "private detail"}]}
+            state["tasks"]["t1"].update(kind="docs", implementer="w1")
+            state["tasks"]["t2"].update(pr=7, url="https://example.invalid/?token=private")
+            state["tasks"]["t4"]["task"] = str(self.root)
+            state["specs"] = {"Draft": {"id": "Draft", "kind": "spec", "plan": "Draft", "state": "asking",
+                                        "request": "private request"}}
+
+        engine.transact("proj-a", seed, "seed")
+        before = engine.load("proj-a")
+        status, response, body = raw_request(port, "GET", "/api/flow?project=proj-a", headers)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(response["Content-Security-Policy"], dashboard.CSP)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        data = json.loads(body)
+        self.assertEqual(data["projectId"], "proj-a")
+        self.assertEqual(data["queue"], [{"id": "t0", "title": "Update guide", "type": "task", "plan": "Guide"}])
+        self.assertEqual(data["running"][0], {**data["queue"][0], "id": "t1", "state": "implementing",
+                                             "step": "docs", "role": "docs", "model": "demo", "startedAt": at})
+        self.assertEqual([a["kind"] for a in data["alerts"]], ["ci", "blocked"])
+        self.assertEqual([(a["kind"], a["link"]) for a in data["waitingOnUser"]],
+                         [("pr", "https://github.com/owner/alpha-app/pull/7"), ("plan", None)])
+        for hidden in (self.secret, dashboard.cookie_value(self.secret), "private", self.root.name, "t5", "beta-app"):
+            self.assertNotIn(hidden, body.decode())
+        self.assertEqual(engine.load("proj-a"), before)
+        status, _, body = raw_request(port, "GET", "/api/flow?project=mcp%3Abeta-2", headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "projectId": "mcp:beta-2", "queue": [], "running": [],
+                                           "waitingOnUser": [], "alerts": [], "shipped": {"daily": {}, "total": 0},
+                                           "lessons": {"count": 0, "latest": []}})
+
+    def test_flow_maps_current_steps_and_keeps_the_active_model(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+
+        def seed(config, state):
+            state["specs"] = {"Plan": {"kind": "spec", "plan": "Plan", "state": "writing", "lead": "w4"}}
+            for i, role in enumerate(("implementer", "reviewer", "devops", "lead"), 1):
+                worker = f"w{i}"
+                state["workers"][worker] = {"state": "working", "role": role, "model": f"demo-{i}"}
+                if role != "lead":
+                    key = f"t{i}"
+                    status = ("implementing", "reviewing", "merging")[i - 1]
+                    state["tasks"][key] = {"id": key, "task": "Design", "plan": "A", "type": "ask",
+                                           "state": status, role: worker, "head": "abc"}
+
+        engine.transact("proj-a", seed, "seed")
+        rows = engine.flow_status("proj-a")["running"]
+        self.assertEqual([(r["step"], r["model"], r["type"]) for r in rows],
+                         [("implementer", "demo-1", "ask"), ("reviewerChecks", "demo-2", "ask"),
+                          ("devops", "demo-3", "ask"), ("leadNote", "demo-4", "task")])
+
+    def test_flow_counts_merge_moves_in_utc_and_reads_latest_lessons(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+        today = flow.datetime.now(flow.timezone.utc).date()
+
+        def seed(config, state):
+            for i, age in enumerate((0, 0, 29, 30)):
+                key = f"t{i}"
+                day = today - flow.timedelta(days=age)
+                state["tasks"][key] = {"id": key, "state": "merged", "history": [
+                    {"to": "approved", "at": flow.now()}, {"to": "merged", "at": f"{day}T12:00:00Z"}]}
+
+        engine.transact("proj-a", seed, "seed")
+        path = Path(homes.info(self.home_a)["workspace"]) / "docs" / "lessons.md"
+        path.parent.mkdir()
+        path.write_text("# Lessons\n- First\n  - detail\n* Second\n1. Third\n- Verify task-level picks\n", encoding="utf-8")
+        data = engine.flow_status("proj-a")
+        self.assertEqual(data["shipped"], {"daily": {str(today): 2, str(today - flow.timedelta(days=29)): 1},
+                                           "total": 4})
+        self.assertEqual(data["lessons"], {"count": 4, "latest": ["Verify task-level picks", "Third", "Second"]})
+        path.write_text(f"- {self.secret}\n- {dashboard.cookie_value(self.secret)}\n- token=private\n", encoding="utf-8")
+        self.assertEqual(engine.flow_status("proj-a")["lessons"]["latest"], ["[redacted]"] * 3)
+        path.unlink()
+        self.assertEqual(engine.flow_status("proj-a")["lessons"], {"count": 0, "latest": []})
+
     def test_api_state_settings_and_catalog(self):
         port = self.server.server_address[1]
         cookie = self.unlock(port)
