@@ -19,6 +19,7 @@ Read AGENTS.md including Lessons first.
    - Every rule has a test; every bug fix has a regression test. For each bug you find, request a
      regression test, not just a fix.
    - Each supplied lesson appears once in `docs/lessons.md` with its fix and test.
+   - A default branch fix adds a new lesson naming the regression test that covers the failure.
    - No test was removed, skipped, or weakened.
    - No public type got looser without being called out explicitly in the PR.
    - Docs state every rule the plan defines.

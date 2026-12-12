@@ -142,7 +142,8 @@ class FakeHub:
         self.ci_triggers.append((branch, workflow))
         return dict(self.ci_trigger_reply)
 
-    def branch_ci(self, branch, required=()):
+    def branch_ci(self, branch, required=(), sha=None):
+        self.checked_branch = (branch, list(required), sha)
         return dict(self.branch_ci_reply)
 
     def drop_ci_checks(self, branch):
@@ -4877,6 +4878,162 @@ class FlowTests(unittest.TestCase):
         self.worker("update", *devops)
         self.assertTrue(self.worker("merge", *devops)["ok"])
         self.assertEqual(self.hub.merged, [7])
+
+    def test_red_merge_uses_one_approved_note_and_requires_a_new_lesson_even_with_the_harness_merging(self):
+        _, review, tree = self.to_review(devops=False)
+        self.green(self.approve(review, tree))
+        self.start()
+        url = f"https://github.com/{REPO}/actions/runs/42"
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["acceptance"], "url": url,
+                                    "tail": "token=hidden\n/opt/private/test\nAssertion failed"}
+        (lead,) = self.start()
+        sha = self.hub.prs[7]["mergeCommit"]
+        self.assertEqual(self.hub.checked_branch, ("main", ["acceptance"], sha))
+        self.assertIn("single-task change", lead["arguments"]["task"])
+        (fix,) = [t for t in self.stored()["tasks"].values() if t.get("ciFailure")]
+        self.assertEqual((fix["type"], fix["state"], fix["failureUrl"]), ("bug", "waiting", url))
+        self.assertIn("Assertion failed", fix["brief"])
+        self.assertNotIn("hidden", fix["brief"])
+        self.assertNotIn("private", fix["brief"])
+        self.assertTrue(any("queued " + fix["id"] in line for line in self.last_step["tell"]))
+        note = self.spec_file(tasks=[{"task": "Fix login", "type": "bug", "note": fix["note"]}])
+        self.assertTrue(self.worker("submit", *worker_command(lead), "--file", note)["ok"])
+        self.end(lead)
+        self.assertEqual(self.start(), [])
+        (ask,) = self.last_step["ask"]
+        self.assertIn("src/, docs/lessons.md", ask["question"])
+        self.assertEqual(self.stored()["specs"][fix["plan"]]["state"], "asking")
+
+        # Another merge fails while approval is pending. The same task keeps the evidence.
+        self.edited_state(lambda s: s.update(ciRecheck=[{"branch": "main", "sha": "b" * 40}]))
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["lint"]}
+        self.assertEqual(self.start(), [])
+        self.assertTrue(any("added to " + fix["id"] in line for line in self.last_step["tell"]))
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="approve")["ok"])
+        (impl,) = self.start()
+        self.assertIn(url, impl["arguments"]["task"])
+        self.assertIn("lint", impl["arguments"]["task"])
+        self.assertEqual(len(self.status()["tasks"]), 2)
+        worker, token, tree = self.implement(impl, "export const name = 2;\n", 8)
+        refused = self.worker("pr", worker, token, "--pr", "8", path=tree)
+        self.assertIn("new lesson", refused["error"])
+        self.implement(impl, "export const name = 2;\n", 8, lesson=True)
+        self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "review_needed")
+        (review,) = self.start()
+        self.green(self.approve(review, tree))
+        self.start()
+        (new_lead,) = self.start()
+        self.assertEqual(self.hub.merged, [7, 8])
+        self.assertIn("single-task change", new_lead["arguments"]["task"])
+        self.assertEqual(sorted(t["state"] for t in self.stored()["tasks"].values() if t.get("ciFailure")),
+                         ["merged", "waiting"])
+
+    def test_red_devops_merge_with_lead_off_starts_the_implementer_and_keeps_the_guarded_gate(self):
+        _, devops, _ = self.to_devops()
+        self.orchestrator("lead", on=False, authorization="Turn off the lead.")
+        self.orchestrator("guarded", paths=["docs/"], authorization="Ask about docs.")
+        self.green(self.worker("take", *devops)["head"])
+        sha = self.worker("merge", *devops)["merged"]
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["unit"]}
+        (impl,) = self.start()
+        self.assertIn(f"/commit/{sha}", impl["arguments"]["task"])
+        worker, token, tree = self.implement(impl, "export const name = 2;\n", 8, lesson=True)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
+        (review,) = self.start()
+        self.approve(review, tree)
+        self.start()
+        (ask,) = self.last_step["ask"]
+        self.assertEqual(ask["guarded"], [flow.LESSONS])
+        self.assertEqual(self.hub.merged, [7])
+
+    def test_local_merge_check_uses_the_exact_commit_once_and_removes_its_checkout(self):
+        record = Path(self.tmp.name) / "check.txt"
+        script = ("import pathlib, subprocess; p = pathlib.Path; "
+                  "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+                  "branch = subprocess.check_output(['git', 'branch', '--show-current'], text=True).strip(); "
+                  "branch and exit(0); "
+                  f"p({str(record)!r}).open('a').write(str(p.cwd()) + '\\n' + head + '\\n'); "
+                  "p('src/login.ts').write_text('side effect'); print(p.cwd()); print('Broken assertion'); exit(1)")
+        _, review, tree = self.to_review(devops=False, checks=[{"name": "unit", "argv": [sys.executable, "-c", script]}])
+        self.orchestrator("ci", on=False, authorization="Turn off CI.")
+        self.approve(review, tree)
+        self.start()
+        self.start()
+        sha = self.hub.prs[7]["mergeCommit"]
+        self.assertFalse(record.exists(), "next never waits for local checks")
+        (self.workspace / "src/login.ts").write_text("uncommitted")
+        before = git(self.workspace, "worktree", "list")
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        for action in ("pause", "stop"):
+            self.assertTrue(self.orchestrator("control", action=action, authorization="Hold work.")["ok"])
+            engine.check_branch_ci(PROJECT, background=True)
+            self.assertFalse(record.exists())
+        self.assertTrue(self.orchestrator("control", action="activate", authorization="Continue.")["ok"])
+        with patch.dict(os.environ, {"GIT_DIR": str(self.workspace / ".git"), "GIT_WORK_TREE": str(self.workspace)}):
+            engine.check_branch_ci(PROJECT, background=True)
+        engine.check_branch_ci(PROJECT, background=True)
+        folder, head = record.read_text().splitlines()
+        self.assertEqual(head, sha)
+        self.assertFalse(Path(folder).exists())
+        self.assertEqual((self.workspace / "src/login.ts").read_text(), "uncommitted")
+        self.assertEqual(git(self.workspace, "worktree", "list"), before)
+        (fix,) = [t for t in self.stored()["tasks"].values() if t.get("ciFailure")]
+        self.assertIn("Broken assertion", fix["brief"])
+        self.assertIn("unit", fix["brief"])
+        self.assertIn(f"/commit/{sha}", fix["brief"])
+        self.assertNotIn(folder, fix["brief"])
+        self.assertNotIn("ciRecheck", self.stored())
+
+    def test_default_branch_fix_needs_more_than_reformatting_an_existing_lesson(self):
+        path = self.workspace / flow.LESSONS
+        path.write_text(LESSON_FILE)
+        git(self.workspace, "commit", "-am", "Record the existing rule")
+        git(self.workspace, "push", "origin", "main")
+        path.write_text(LESSON_FILE.replace("- ", "1. "))
+        git(self.workspace, "commit", "-am", "Renumber the lesson")
+        pr = {"base": "main", "head": git(self.workspace, "rev-parse", "HEAD"), "files": [flow.LESSONS]}
+        with self.assertRaisesRegex(flow.Refused, "new lesson"):
+            flow.check_lessons(self.workspace, pr, {"ciFailure": True, "requiresLessons": True})
+
+    def test_interrupted_check_cleans_up_and_is_not_run_again(self):
+        self.bind(checks=[{"name": "unit", "argv": [sys.executable, "-V"]}])
+        sha = git(self.workspace, "rev-parse", "HEAD")
+        job = {"branch": "main", "sha": sha, "local": True}
+        self.edited_state(lambda s: s.update(ciOn=False, ciRecheck=[job]))
+        engine = flow.Flow(self.db)
+        self.addCleanup(engine.close)
+        with patch.object(engine, "run_checks", side_effect=OSError("interrupted")) as run:
+            engine.check_branch_ci(PROJECT, background=True)
+            self.assertFalse(Path(run.call_args.args[3]).exists())
+            engine.check_branch_ci(PROJECT, background=True)
+            run.assert_called_once()
+        self.assertNotIn("ciRecheck", self.stored())
+        self.assertTrue(any("interrupted" in line for line in self.stored()["tell"]))
+
+    def test_pending_merge_does_not_hide_a_later_failure_or_overwrite_an_older_recheck(self):
+        self.bind()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub)
+        self.addCleanup(engine.close)
+        self.edited_state(lambda s: s.update(ciRecheck=[{"branch": "main"}, {"branch": "main", "sha": "a" * 40}]))
+        self.hub.branch_ci_reply = {"status": "pending"}
+        engine.check_branch_ci(PROJECT)
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["unit"]}
+        engine.check_branch_ci(PROJECT)
+        self.assertEqual(self.stored()["ciRecheck"], [{"branch": "main"}])
+        (fix,) = self.stored()["tasks"].values()
+        self.assertEqual(fix["failureUrl"], f"https://github.com/{REPO}/commit/" + "a" * 40)
+        self.assertEqual(len(engine.flow_status(PROJECT)["queue"]), 1)
+
+    def test_legacy_branch_recheck_can_be_dropped_without_starting_a_fix(self):
+        self.bind()
+        self.edited_state(lambda s: s.update(ciRecheck={"branch": "main", "workflow": "ci.yml"}))
+        self.hub.branch_ci_reply = {"status": "failed", "failed": ["acceptance"]}
+        (lead,) = self.start()
+        (fix,) = self.status()["tasks"]
+        self.assertTrue(self.orchestrator("spec", plan=fix["plan"], drop=True)["ok"])
+        self.assertEqual(self.status()["tasks"][0]["state"], "dropped")
+        self.assertNotIn("ciRecheck", self.stored())
 
     def test_turning_ci_back_on_triggers_ci_on_default_branch_and_reports_failure_as_a_new_task(self):
         self.bind()

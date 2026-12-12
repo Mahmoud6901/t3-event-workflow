@@ -27,6 +27,8 @@ out of commits, PRs and comments.
 ## Fix rounds
 
 Include each supplied lesson once in `docs/lessons.md` in the same PR as its fix and test.
+For a default branch failure, write a new line yourself with the regression test (400 characters max).
+`- <what went wrong>. Rule: <rule>. Enforced by: <test or check>.`
 If missing, start the file with `# Lessons`. Never delete it.
 
 A follow-up wakes you with what to fix. Fix it on the same branch, push, run `worker pr` again with the

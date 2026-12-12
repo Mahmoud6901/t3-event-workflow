@@ -94,6 +94,9 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   passes on that exact head commit (labeled `"ci-off: checked locally"`), main requires only `t3/review`,
   and `freed` tasks go on. Turning CI back on restores required checks, triggers CI once on the default
   branch, and queues a new task if that run fails.
+  Each merge checks that commit too, in a temporary checkout with CI off. Failures on the same
+  default branch share one open bug until merged or dropped, even if different checks fail.
+  With the lead on, its single-task note waits for approval. The usual PR gates apply.
 - **guarded** replaces the guarded paths, written as in `owns`; `[]` for none.
 
 The hook runs `ended` for each "Delegated task …" notice; you never do.

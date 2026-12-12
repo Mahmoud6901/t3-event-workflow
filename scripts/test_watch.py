@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -60,6 +61,42 @@ class WatchTests(unittest.TestCase):
                              hub=lambda repo: None, jev=lambda config, context, role: {})
         self.assertTrue(result["ok"], result)
         return result
+
+    def test_branch_checks_leave_the_watcher_free_and_retry_the_wake_without_repeating_the_check(self):
+        started, release = threading.Event(), threading.Event()
+        workers = []
+
+        def check(branch, required, sha):
+            workers.append(threading.current_thread())
+            started.set()
+            release.wait(10)
+            return {"status": "failed", "failed": ["acceptance"]}
+
+        hub = MagicMock()
+        hub.branch_ci.side_effect = check
+        send = MagicMock(side_effect=[OSError("offline"), None])
+        with closing(flow.Flow(self.db, hub=lambda repo: hub)) as engine:
+            engine.transact(PROJECT, lambda c, s: s.update(ciRecheck=[{"branch": "main", "sha": "abc"}]), "merge")
+            self.op("control", action="pause")
+            with patch.object(watch.threading, "Thread") as thread:
+                self.assertEqual(watch.branch_checks(engine, send), [])
+                thread.assert_not_called()
+            self.op("control", action="resume", authorization="Go.")
+            try:
+                self.assertEqual(watch.branch_checks(engine, send), [])
+                self.assertTrue(started.wait(5))
+                self.assertEqual(watch.branch_checks(engine, send), [])
+                self.assertTrue(workers[0].is_alive())
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(10)
+            self.assertEqual(watch.branch_checks(engine, send), [])
+            self.assertEqual(watch.branch_checks(engine, send), [PROJECT])
+            self.assertEqual(watch.branch_checks(engine, send), [])
+            hub.branch_ci.assert_called_once_with("main", ["acceptance"], sha="abc")
+            self.assertEqual(send.call_args.args[0], ORCH)
+            self.assertIn("use t3 workflow", send.call_args.args[1])
 
     def moved(self, minutes):
         """The child thread did something (a tool call, say) at START + minutes."""

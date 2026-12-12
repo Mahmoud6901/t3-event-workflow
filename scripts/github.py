@@ -83,18 +83,22 @@ class GitHub:
                 "renamedFrom": renamed_from,
                 "changedFiles": pr.get("changed_files"), "additions": pr.get("additions"), "deletions": pr.get("deletions")}
 
-    def checks(self, sha, names):
+    def checks(self, sha, names, details=None):
         """{name: success | failure | pending | missing} for each named check run or commit status on this commit.
         A check run that ran again reads by its latest run."""
         runs = (self.api("GET", f"repos/{self.repo}/commits/{sha}/check-runs?per_page=100") or {}).get("check_runs") or []
         statuses = (self.api("GET", f"repos/{self.repo}/commits/{sha}/status") or {}).get("statuses") or []
         found = {}
         for item in sorted(runs, key=lambda r: r.get("started_at") or ""):
+            if details is not None:
+                details[item["name"]] = item
             if item.get("status") != "completed":
                 found[item["name"]] = "pending"
             else:
                 found[item["name"]] = "success" if item.get("conclusion") in {"success", "neutral", "skipped"} else "failure"
         for item in statuses:  # The combined status already holds the latest per context.
+            if details is not None:
+                details[item["context"]] = item
             found[item["context"]] = {"success": "success", "pending": "pending"}.get(item.get("state"), "failure")
         return {name: found.get(name, "missing") for name in names}
 
@@ -249,22 +253,60 @@ class GitHub:
             except Failed as rerun_error:
                 return {"status": "unavailable", "reason": str(rerun_error)}
 
-    def branch_ci(self, branch, required=()):
-        """Current CI status on branch: {status: passed|failed|pending, failed: [...]}."""
+    def failure_details(self, item):
+        """Use a GitHub Actions run when known. A missing log never hides the failure."""
+        prefix = f"https://github.com/{self.repo}/actions/runs/"
+        run = item.get("runId")
+        for field in ("details_url", "html_url", "target_url", "url"):
+            url = item.get(field) or ""
+            if url.startswith(prefix):
+                run = url[len(prefix):].split("/")[0]
+                break
+        output = item.get("output") or {}
+        tail = output.get("text") or output.get("summary") or item.get("description")
+        result = {}
+        if str(run).isdigit():
+            result["url"] = prefix + str(run)
+            code, log, _ = self.run(["gh", "run", "view", str(run), "--repo", self.repo, "--log-failed"])
+            if not code and log.strip():
+                tail = log
+        if tail:
+            result["tail"] = tail[-2000:]
+        return result
+
+    def branch_ci(self, branch, required=(), sha=None):
+        """Check the merge commit, or the branch for a CI restart without a known commit."""
         if required:
-            found = self.checks(branch, required)
+            details = {}
+            found = self.checks(sha or branch, required, details)
             failed = [name for name, state in found.items() if state == "failure"]
             if failed:
-                return {"status": "failed", "failed": failed}
+                evidence = {}
+                for name in failed:
+                    evidence.update(self.failure_details(details[name]))
+                    if evidence.get("url"):
+                        break
+                return {"status": "failed", "failed": failed, **evidence}
             if any(state in {"pending", "missing"} for state in found.values()):
                 return {"status": "pending", "failed": []}
             return {"status": "passed", "failed": []}
-        runs = (self.api("GET", f"repos/{self.repo}/actions/runs?branch={branch}&per_page=5") or {}).get("workflow_runs") or []
-        if not runs:
+        query = "branch=" + parse.quote(branch, safe="") + (f"&head_sha={sha}" if sha else "")
+        limit = 100 if sha else 5
+        runs = (self.api("GET", f"repos/{self.repo}/actions/runs?{query}&per_page={limit}") or {}).get("workflow_runs") or []
+        if sha:
+            # A second workflow can pass while the first fails. Keep the latest run of each, newest first.
+            latest = {}
+            for run in runs:
+                if run.get("head_sha") == sha:
+                    latest.setdefault(run.get("workflow_id") or run.get("name"), run)
+            runs = list(latest.values())
+        else:
+            runs = runs[:1]
+        failed = [run for run in runs if run.get("status") == "completed"
+                  and run.get("conclusion") not in {"success", "neutral", "skipped"}]
+        if failed:
+            return {"status": "failed", "failed": [run.get("name") or "ci" for run in failed],
+                    **self.failure_details({"runId": failed[0].get("id"), **failed[0]})}
+        if not runs or any(run.get("status") != "completed" for run in runs):
             return {"status": "pending", "failed": []}
-        latest = runs[0]
-        if latest.get("status") != "completed":
-            return {"status": "pending", "failed": []}
-        if latest.get("conclusion") in {"success", "neutral", "skipped"}:
-            return {"status": "passed", "failed": []}
-        return {"status": "failed", "failed": [latest.get("name") or "ci"]}
+        return {"status": "passed", "failed": []}

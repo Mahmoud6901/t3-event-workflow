@@ -14,6 +14,7 @@ hook missed (T3 reworded its notice, say) is recorded once its notice is LATE ol
 for it (Flow.late_wake). An orchestrator whose own turn stopped at its usage limit is woken once that limit resets,
 when work waits for it (Flow.stall_wake). For a plan without DevOps it also wakes the orchestrator once per merge step
 the harness can take (see Flow.merge_wake), and once when a quota some work waits for resets (Flow.reset_wake).
+It checks merged commits in the background for active bindings and wakes the orchestrator for failures (Flow.ci_wake).
 At most once every sweep.SWEEP_MINUTES per binding, whatever its control state, it removes the worktrees of the
 binding's workers that nobody uses any more and that hold nothing that would be lost (sweep.py): it writes down what it removed
 and what it keeps and why, for status, and tells nobody. Nothing else is sent or changed.
@@ -31,6 +32,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -231,6 +233,26 @@ def merges(engine, send):
     return wake(engine, send, engine.merge_wake, engine.merge_woken, "github")
 
 
+def branch_checks(engine, send):
+    """Never hold up other wakes for checks. A non-daemon thread finishes cleanup even on a watcher upgrade."""
+    def check(project, lock):
+        with lock:
+            background = flow.Flow(engine.path, hub=engine.hub_for)
+            try:
+                background.check_branch_ci(project, background=True)
+            except Exception as error:
+                health.failed(engine.path.parent, "scan", f"Branch check: {type(error).__name__}")
+            finally:
+                background.close()
+
+    for project, _, state in engine.projects():
+        if state["control"] == "active" and state.get("ciRecheck"):
+            lock = watcher.hold(engine.path.parent, f"ci-{places.segment(project)}.lock")
+            if lock:
+                threading.Thread(target=check, args=(project, lock), daemon=False).start()
+    return wake(engine, send, engine.ci_wake, engine.ci_woken, "github")
+
+
 def resets(engine, send):
     """Work that waits for a quota a worker's run stopped at: the orchestrator is woken once that quota resets, so its
     `next` starts it. Returns the projects woken."""
@@ -358,6 +380,8 @@ def main():
                             log(f"woke {project}'s orchestrator: the usage limit its own turn stopped at has reset")
                         for project in merges(engine, t3_send):
                             log(f"woke {project}'s orchestrator for a merge step")
+                        for project in branch_checks(engine, t3_send):
+                            log(f"woke {project}'s orchestrator for default branch checks")
                         for project in resets(engine, t3_send):
                             log(f"woke {project}'s orchestrator: a usage limit its work waits for has reset")
                         for project in saves(engine, t3_send):

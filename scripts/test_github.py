@@ -338,6 +338,27 @@ class SelfCheckingGitHubTests(unittest.TestCase):
                  {"workflow_runs": [{"id": 9, "name": "CI", "status": "completed", "conclusion": "success"}]})
         self.assertEqual(hub(fake2).branch_ci("main", []), {"status": "passed", "failed": []})
 
+    def test_merge_checks_use_the_sha_and_keep_the_actions_run_and_failed_log_tail(self):
+        fake = FakeGh()
+        url = f"https://github.com/{REPO}/actions/runs/52"
+        fake.on("GET", f"repos/{REPO}/commits/abc123/check-runs?per_page=100", {"check_runs": [
+            {**run("unit", conclusion="failure"), "details_url": url + "/job/72"}]})
+        fake.on("GET", f"repos/{REPO}/commits/abc123/status", {"statuses": []})
+        fake.on("run", "view", "x" * 3000 + "failed")
+        result = hub(fake).branch_ci("main", ["unit"], sha="abc123")
+        self.assertEqual(result["url"], url)
+        self.assertEqual(result["tail"], "x" * 1994 + "failed")
+        self.assertEqual(fake.calls[-1], ("run", "view", "52", "--repo", REPO, "--log-failed"))
+
+    def test_merge_without_named_checks_only_reads_workflows_for_that_commit(self):
+        fake = FakeGh()
+        fake.on("GET", f"repos/{REPO}/actions/runs?branch=main&head_sha=abc123&per_page=100", {"workflow_runs": [
+            {"head_sha": "other", "name": "CI", "status": "completed", "conclusion": "success"},
+            {"head_sha": "abc123", "name": "Docs", "status": "completed", "conclusion": "success"},
+            {"head_sha": "abc123", "id": 12, "name": "CI", "status": "completed", "conclusion": "failure"}]})
+        self.assertEqual(hub(fake).branch_ci("main", sha="abc123"), {
+            "status": "failed", "failed": ["CI"], "url": f"https://github.com/{REPO}/actions/runs/12"})
+
     def test_branch_exists_returns_true_on_200_false_on_404_and_raises_on_other_errors(self):
         fake = FakeGh()
         fake.on("GET", f"repos/{REPO}/branches/t3/w1", {"name": "t3/w1"})

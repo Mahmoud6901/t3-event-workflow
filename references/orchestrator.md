@@ -92,5 +92,7 @@ with it, what waits for them first: they may read only the end, on a phone.
   task is blocked.
 - **CI or GitHub trouble:** DevOps, or with it off the implementer, handles it and you wait. Its failures reach you as blocked tasks
   or problems.
+- Relay `tell` for new and repeated default branch failures. The fix is already queued. Ask about
+  its lead note as usual.
 - **Anything you cannot fix from here** (a missing tool, a refused call you do not understand):
   tell the user what happened and stop. Do not work around the hook.

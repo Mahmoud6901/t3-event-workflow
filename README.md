@@ -244,6 +244,11 @@ or bug. The fix PR includes the lesson and its regression test. After merges, th
 distinct rules under **Lessons** in `AGENTS.md` and marks those enforced by tests or lint. Every worker
 reads that section before starting work.
 
+After each merge the workflow checks CI on that commit. With CI off, the watcher runs local checks
+in a clean temporary checkout. Failures on the same default branch share one open bug in Flow.
+You hear about each failure and approve the lead's task note when the lead is on. The fix goes
+through the usual review and merge rules and includes a regression test and a new lesson.
+
 To change settings, open one project under **Projects** or **Edit several projects** together (fields where chosen
 projects differ show **Mixed** and keep each project's own value unless you change them).
 
