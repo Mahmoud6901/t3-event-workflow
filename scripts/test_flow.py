@@ -4670,6 +4670,158 @@ class FlowTests(unittest.TestCase):
         self.assertIn("CI passed on main after turning CI back on.", step["tell"])
         self.assertEqual(len(self.status()["tasks"]), before)
 
+    def test_orchestrator_pick_queues_t3_thread_configure_replaces_unmade_and_done_records_it(self):
+        self.assertNotIn("orchestrator", flow.ROLES)
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+
+        # Before any pick, status and settings both show "set in T3" with no effort.
+        self.assertEqual(self.status()["models"]["orchestrator"],
+                         {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"})
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        self.addCleanup(engine.close)
+        self.assertEqual(engine.settings(PROJECT)["models"]["orchestrator"],
+                         {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"})
+
+        # Pick Claude with effort -> queues one t3_thread_configure call with worker=None and provider options.
+        picked = self.orchestrator("pick", role="orchestrator", model="claude-opus-5-5", effort="ultrathink",
+                                   authorization="Switch orchestrator to opus ultrathink.")
+        self.assertTrue(picked["ok"], picked)
+        self.assertEqual(picked["model"], "claude-opus-5-5")
+        self.assertEqual(picked["effort"], "ultrathink")
+        self.assertEqual(picked["warn"], [])
+        (first_call,) = self.orchestrator("next")["calls"]
+        self.assertEqual(first_call["call"], "orchestrator-model")
+        self.assertIsNone(first_call["worker"])
+        self.assertEqual(first_call["tool"], "t3_thread_configure")
+        self.assertEqual(first_call["arguments"]["threadId"], ORCH)
+        self.assertEqual(first_call["arguments"]["modelSelection"], {
+            "instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "ultrathink"},
+        })
+        first_req_id = first_call["arguments"]["clientRequestId"]
+        self.assertTrue(first_req_id)
+
+        # A newer change before done replaces the older unmade call with a fresh clientRequestId.
+        second = self.orchestrator("pick", role="orchestrator", model="gpt-6.2-astra", effort="xhigh",
+                                   authorization="Actually use astra xhigh.")
+        self.assertTrue(second["ok"], second)
+        (second_call,) = self.orchestrator("next")["calls"]
+        self.assertEqual(second_call["call"], "orchestrator-model")
+        self.assertEqual(second_call["arguments"]["modelSelection"], {
+            "instanceId": "codex", "model": "gpt-6.2-astra",
+            "options": {"serviceTier": "default", "reasoningEffort": "xhigh"},
+        })
+        self.assertNotEqual(second_call["arguments"]["clientRequestId"], first_req_id)
+
+        # done records the worker=None call cleanly and status/settings show the pick.
+        done = self.orchestrator("done", results=[{"call": "orchestrator-model"}])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(done["recorded"], ["orchestrator-model"])
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+        self.assertEqual(self.status()["models"]["orchestrator"],
+                         {"model": "gpt-6.2-astra", "modelSource": "pick", "effort": "xhigh", "effortSource": "pick"})
+        self.assertEqual(engine.settings(PROJECT)["models"]["orchestrator"],
+                         {"model": "gpt-6.2-astra", "modelSource": "pick", "effort": "xhigh", "effortSource": "pick"})
+
+        # Antigravity (thought_level) and goose (thinking vs non-thinking) reuse selection()'s provider options.
+        self.assertTrue(self.orchestrator("pick", role="orchestrator", model="gemini-4-neon", effort="xhigh",
+                                          authorization="Use neon.")["ok"])
+        (ag_call,) = self.orchestrator("next")["calls"]
+        self.assertEqual(ag_call["arguments"]["modelSelection"], {
+            "instanceId": "antigravity", "model": "gemini-4-neon", "options": {"thought_level": "xhigh"},
+        })
+        self.assertTrue(self.orchestrator("pick", role="orchestrator", model="anthropic/claude-sonnet-4", effort="high",
+                                          authorization="Use goose sonnet.")["ok"])
+        (goose_think,) = self.orchestrator("next")["calls"]
+        self.assertEqual(goose_think["arguments"]["modelSelection"], {
+            "instanceId": "acpRegistry_goose", "model": "anthropic/claude-sonnet-4",
+            "options": {"provider": "openrouter", "thinking_effort": "high"},
+        })
+        self.assertTrue(self.orchestrator("pick", role="orchestrator", model="qwen/qwen3.8-max",
+                                          authorization="Use qwen max.")["ok"])
+        (goose_plain,) = self.orchestrator("next")["calls"]
+        self.assertEqual(goose_plain["arguments"]["modelSelection"], {
+            "instanceId": "acpRegistry_goose", "model": "qwen/qwen3.8-max",
+            "options": {"provider": "openrouter"},
+        })
+        self.assertFalse(self.orchestrator("pick", role="orchestrator", effort="high",
+                                           authorization="High effort on qwen.")["ok"])
+
+        # Clearing removes any unmade call, queues nothing, and says the thread keeps whatever model it has.
+        cleared = self.orchestrator("pick", role="orchestrator", model="default",
+                                    authorization="Clear orchestrator pick.")
+        self.assertTrue(cleared["ok"], cleared)
+        self.assertEqual(cleared["model"], "set in T3")
+        self.assertEqual(cleared["modelSource"], "default")
+        self.assertIsNone(cleared["effort"])
+        self.assertIn("keeps whatever model", cleared["note"])
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+        self.assertFalse(self.orchestrator("pick", role="orchestrator", effort="high",
+                                           authorization="Effort without model.")["ok"])
+
+        # Dashboard apply wakes when orchestrator is set, and does not wake when cleared.
+        dash_set = engine.dashboard(PROJECT, {"op": "pick", "role": "orchestrator", "model": "claude-opus-5-5", "effort": "high"})
+        self.assertTrue(dash_set["wake"])
+        self.assertEqual(dash_set["model"], "claude-opus-5-5")
+        self.assertEqual(len(self.orchestrator("next")["calls"]), 1)
+        dash_clear = engine.dashboard(PROJECT, {"op": "pick", "role": "orchestrator", "model": "default"})
+        self.assertFalse(dash_clear["wake"])
+        step = self.orchestrator("next")
+        self.assertEqual(step["calls"], [])
+        self.assertTrue(any("keeps whatever model" in line for line in step["tell"]), step["tell"])
+
+        # Workers are completely unaffected by an orchestrator pick.
+        self.assertTrue(self.orchestrator("pick", role="orchestrator", model="claude-opus-5-5", effort="high",
+                                          authorization="Set orchestrator again.")["ok"])
+        self.assertTrue(self.orchestrator("done", results=[{"call": "orchestrator-model"}])["ok"])
+        self.assertTrue(self.orchestrator("queue_set", plans=[{
+            "plan": "M1", "owns": ["src/"], "dependsOn": [],
+            "tasks": [{"task": "Fix login", "brief": "Fix login."}],
+        }])["ok"])
+        (worker_call,) = self.orchestrator("next")["calls"]
+        self.assertEqual(worker_call["tool"], "delegate_task")
+        self.assertIn(worker_call["arguments"]["target"]["model"], flow.PAIR)
+
+    def test_new_project_seeds_picks_from_shared_model_defaults_and_ignores_broken_file(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        defaults_path = self.db.parent / "model-defaults.json"
+        defaults_path.write_text(json.dumps({
+            "orchestrator": {"model": "claude-opus-5-5", "provider": "claudeAgent", "thinking": True,
+                             "efforts": CLAUDE_EFFORTS, "effort": "high"},
+            "reviewer": {"model": "claude-sonnet-5-5", "provider": "claudeAgent", "thinking": True,
+                         "efforts": CLAUDE_EFFORTS, "effort": "medium"},
+            "implementer": {"pairEfforts": {"gemini-4-neon": "high"}},
+        }), encoding="utf-8")
+
+        self.bind()
+        models = self.status()["models"]
+        self.assertEqual(models["orchestrator"],
+                         {"model": "claude-opus-5-5", "modelSource": "pick", "effort": "high", "effortSource": "pick"})
+        self.assertEqual(models["reviewer"],
+                         {"model": "claude-sonnet-5-5", "modelSource": "pick", "effort": "medium", "effortSource": "pick"})
+        self.assertEqual(models["implementer"]["efforts"]["gemini-4-neon"], "high")
+        (call,) = self.orchestrator("next")["calls"]
+        self.assertEqual(call["tool"], "t3_thread_configure")
+        self.assertEqual(call["arguments"]["modelSelection"]["model"], "claude-opus-5-5")
+
+        # Updating model-defaults.json later does not change an existing project's model resolution.
+        defaults_path.write_text(json.dumps({
+            "reviewer": {"model": "gemini-4-neon", "provider": "antigravity", "thinking": True,
+                         "efforts": ["low", "medium", "high", "xhigh"], "effort": "low"},
+        }), encoding="utf-8")
+        self.assertEqual(self.status()["models"]["reviewer"]["model"], "claude-sonnet-5-5")
+
+        # A broken model-defaults.json is tolerated cleanly on init for a new project.
+        defaults_path.write_text("{broken json", encoding="utf-8")
+        res = self.call({"op": "init", "projectId": "proj-2", "threadId": "orch-2",
+                         "workspace": str(self.workspace), "repo": REPO, "requiredChecks": ["acceptance"],
+                         "noChecksReason": "Test", "docs": False})
+        self.assertTrue(res["ok"], res)
+        st2 = self.call({"op": "status", "projectId": "proj-2", "threadId": "orch-2"})
+        self.assertEqual(st2["models"]["orchestrator"]["model"], "set in T3")
+        self.assertEqual(st2["models"]["reviewer"]["modelSource"], "default")
+
 
 class QuotaTests(unittest.TestCase):
     """How the end of a failed run, as T3's wake notice gives it, tells a quota from any other failure, and its reset."""

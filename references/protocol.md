@@ -20,7 +20,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems, `dashboard` address |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
-| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn` |
+| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (or `role:"orchestrator"`, optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn` |
 | lead | `{"op":"lead","on":false,"authorization":"<the user's words>"}` | `lead` |
 | reviewer | `{"op":"reviewer","on":false,"authorization":"<the user's words>"}` | `reviewer` |
 | devops | `{"op":"devops","on":false,"authorization":"<the user's words>"}` | `devops`, `keep` |
@@ -31,8 +31,8 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | guarded | `{"op":"guarded","paths":["db/migrations/"],"authorization":"<the user's words>"}` | `guarded` |
 
 - **next** returns:
-  - `calls`: each one has `call` (its id), `worker`, `tool` (`delegate_task`, `t3_thread_send` or
-    `task_cancel`) and `arguments`. Each carries a `clientRequestId`, so making a call again is safe.
+  - `calls`: each one has `call` (its id), `worker`, `tool` (`delegate_task`, `t3_thread_send`,
+    `task_cancel` or `t3_thread_configure`) and `arguments`. Each carries a `clientRequestId`, so making a call again is safe.
     A call stays in `calls` until `done` records it.
   - `tell`: lines for the user.
   - `ask`: questions for the user, each with an `id`, a `question` and, if it has them, `options`.
@@ -69,8 +69,9 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 - **pick** sets a role's model (from `models`), its effort, or both; the other stays. An effort is one of
   the model's `efforts`, or low to max alone. `"default"` puts one back. With `task`, it sets one task's
   `implementer` or `reviewer` (task, then project, then default; no `implementer` on a docs task). With
-  `efforts` on `implementer`, it sets each pair model's effort. `warn` names a reviewer of another family
-  that will run instead of a same-family pick. Running workers keep theirs.
+  `efforts` on `implementer`, it sets each pair model's effort. With `role:"orchestrator"`, it queues
+  `t3_thread_configure` for your next turn; `"default"` clears the pick and keeps your current model.
+  `warn` names a reviewer of another family that will run instead of a same-family pick. Running workers keep theirs.
 - **lead** off lets `queue_set` and `queue_edit` add several tasks without `noSpec` and refuses new
   `spec` calls; an open spec carries on.
 - **reviewer** off approves accepted PRs (pipeline fixes included) with `t3/review` and no review

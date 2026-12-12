@@ -38,6 +38,7 @@ DEFAULT_PORT = 47319
 LOCK = "dashboard.lock"
 OFF_FILE = "dashboard.off"  # Left by uninstall: the watcher, which runs on until logoff, starts no server after it.
 STATE_FILE = "dashboard.json"
+MODEL_DEFAULTS_FILE = "model-defaults.json"
 PID_FILE = "dashboard.pid"
 LOG_FILE = "dashboard.log"
 HEALTH_PART = "dashboard"
@@ -190,6 +191,40 @@ def save_port(state_dir, port):
         state = {"key": state["key"], "port": int(port)}
         _write_private(folder / STATE_FILE, json.dumps(state, indent=1) + "\n")
     return state
+
+
+def read_model_defaults(state_dir=None):
+    """Shared workflow model defaults ({role: pick}) from model-defaults.json; {} if missing or damaged."""
+    path = _folder(state_dir) / MODEL_DEFAULTS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {role: dict(pick) for role, pick in data.items()
+            if isinstance(role, str) and isinstance(pick, dict) and pick}
+
+
+def write_model_defaults(defaults, state_dir=None):
+    """Atomically save shared workflow model defaults ({role: pick}) to model-defaults.json."""
+    clean = {role: dict(pick) for role, pick in (defaults or {}).items()
+             if isinstance(role, str) and isinstance(pick, dict) and pick}
+    _write_private(_folder(state_dir) / MODEL_DEFAULTS_FILE, json.dumps(clean, indent=1, ensure_ascii=False) + "\n")
+    return clean
+
+
+def update_model_defaults(updates, state_dir=None):
+    """Merge {role: pick_or_empty} into shared model-defaults.json, dropping empty entries."""
+    current = read_model_defaults(state_dir)
+    for role, pick in (updates or {}).items():
+        if not isinstance(role, str):
+            continue
+        if isinstance(pick, dict) and pick:
+            current[role] = dict(pick)
+        else:
+            current.pop(role, None)
+    return write_model_defaults(current, state_dir)
 
 
 def cookie_value(secret):

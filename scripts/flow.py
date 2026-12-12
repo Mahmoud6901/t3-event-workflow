@@ -140,18 +140,37 @@ def git(cwd, *args, check=True):
     return done.stdout.strip() if check else (done.returncode, done.stdout.strip(), done.stderr.strip())
 
 
+def provider_options(provider, effort=None, thinking=False):
+    """Each provider's effort options for T3. A goose model gets `thinking_effort` only when it declares one
+    (`thinking` is True), and that option has no xhigh."""
+    if provider == "claudeAgent":
+        return {"effort": effort} if effort else {}
+    if provider == GOOSE:
+        opts = {"provider": "openrouter"}
+        if thinking and effort:
+            opts["thinking_effort"] = sent(GOOSE, effort)
+        return opts
+    if provider == ANTIGRAVITY:
+        return {"thought_level": sent(ANTIGRAVITY, effort)} if effort else {}
+    opts = {"serviceTier": "default"}
+    if effort:
+        opts["reasoningEffort"] = effort
+    return opts
+
+
 def selection(config, model_id, effort, item=None):
     """The T3 target for a model at an effort: each provider names its effort option its own way. A goose model gets
     `thinking_effort` only when it declares one (its entry says "thinking": true), and that option has no xhigh. A
     worker's entry names its route: the provider, and the model's id there when it differs."""
     item = item or config["models"][model_id]
-    options = {"claudeAgent": {"effort": effort},
-               GOOSE: {"provider": "openrouter"},
-               ANTIGRAVITY: {"thought_level": sent(ANTIGRAVITY, effort)}}.get(
-        item["provider"], {"reasoningEffort": effort, "serviceTier": "default"})
-    if item["provider"] == GOOSE and item.get("thinking"):
-        options["thinking_effort"] = sent(GOOSE, effort)
-    return {"providerInstanceId": item["provider"], "model": item.get("model") or model_id, "options": options}
+    opts = provider_options(item["provider"], effort, thinking=bool(item.get("thinking")))
+    return {"providerInstanceId": item["provider"], "model": item.get("model") or model_id, "options": opts}
+
+
+def orchestrator_selection(pick):
+    """The T3 modelSelection for t3_thread_configure, reusing selection()'s per-provider option naming."""
+    opts = provider_options(pick["provider"], pick.get("effort"), thinking=bool(pick.get("thinking")))
+    return {"instanceId": pick["provider"], "model": pick["model"], "options": opts}
 
 
 def routes(item, model):
@@ -866,7 +885,115 @@ def task_role_model(config, state, task, role):
     return {**model, **efforts, "modelSource": model_source, "effort": effort, "effortSource": effort_source}
 
 
+ORCHESTRATOR_CALL = "orchestrator-model"
 CLEAR = (None, "", "default")
+
+
+def orchestrator_model(state):
+    """The orchestrator's picked model and effort, or 'set in T3' when no pick is set."""
+    pick = (state.get("picks") or {}).get("orchestrator") or {}
+    if pick.get("model"):
+        return {"model": pick["model"], "modelSource": "pick",
+                "effort": pick.get("effort"), "effortSource": "pick" if pick.get("effort") else "default"}
+    return {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"}
+
+
+def settle_orchestrator_pick(current, raw, lists):
+    """The orchestrator's setting after the user's choice: any model T3 lists and an effort it offers, or {} when
+    cleared. Kept apart from worker picks (ROLES)."""
+    raw = raw if isinstance(raw, dict) else {"model": raw}
+    require("model" in raw or "effort" in raw, "picks.orchestrator names a model, an effort or both")
+    pick = dict(current or {})
+    if "model" in raw:
+        for key in ("model", "provider", "thinking", "efforts"):
+            pick.pop(key, None)
+        if raw["model"] in CLEAR:
+            pick.clear()
+        else:
+            model = text(raw["model"], "picks.orchestrator.model")
+            require(lists is not None, "T3's model lists are not on this computer, so no model can be picked")
+            provider = next((p for p in PROVIDERS if model in lists.get(p, {})), None)
+            require(provider, f"T3 cannot run {model}; search what it can with the models operation")
+            efforts = list(lists[provider][model])
+            pick.update(model=model, provider=provider, thinking=bool(efforts), efforts=efforts)
+            if "effort" not in raw and pick.get("effort") and pick["effort"] not in efforts:
+                pick.pop("effort", None)
+    if "effort" in raw:
+        pick.pop("effort", None)
+        if raw["effort"] not in CLEAR:
+            effort = text(raw["effort"], "picks.orchestrator.effort")
+            require(pick.get("model"), "Pick a model for the orchestrator before setting its effort")
+            offered = pick.get("efforts") or []
+            require(offered, f"{pick['model']} takes no effort setting")
+            require(effort in offered, f"{pick['model']} takes the effort {', '.join(offered)}, not {effort}")
+            pick["effort"] = effort
+    return pick if pick.get("model") else {}
+
+
+def queue_orchestrator_model(config, state, pick):
+    """Queue one t3_thread_configure call for the orchestrator's thread, replacing any older unmade one."""
+    req_id = f"{ORCHESTRATOR_CALL}-{next_id(state, 'c')}"
+    state["calls"][ORCHESTRATOR_CALL] = {
+        "call": ORCHESTRATOR_CALL, "worker": None, "tool": "t3_thread_configure",
+        "arguments": {"threadId": config["orchestrator"], "modelSelection": orchestrator_selection(pick),
+                      "clientRequestId": req_id},
+    }
+
+
+def _copy_stored_model_pick(saved):
+    """Validate and copy a model pick saved without live T3 lists; returns {} when malformed."""
+    model, provider = saved.get("model"), saved.get("provider")
+    if not (isinstance(model, str) and model.strip() and provider in PROVIDERS):
+        return {}
+    efforts = saved.get("efforts")
+    if efforts is not None and not (isinstance(efforts, list) and all(isinstance(e, str) and e for e in efforts)):
+        return {}
+    efforts = list(efforts) if efforts is not None else []
+    thinking = saved.get("thinking") if isinstance(saved.get("thinking"), bool) else bool(efforts)
+    pick = {"model": model.strip(), "provider": provider, "thinking": thinking, "efforts": efforts}
+    if "effort" in saved and saved["effort"] not in CLEAR:
+        if not (isinstance(saved["effort"], str) and saved["effort"].strip()):
+            return {}
+        if efforts and saved["effort"].strip() not in efforts:
+            return {}
+        pick["effort"] = saved["effort"].strip()
+    return pick
+
+
+def seed_pick_from_default(role, saved, defaults, lists):
+    """Copy a role's saved workflow default into a new project's picks; broken or unrunnable entries return {}."""
+    if not isinstance(saved, dict):
+        return {}
+    try:
+        if role == "orchestrator":
+            if lists is not None:
+                raw = {k: saved[k] for k in ("model", "effort") if k in saved}
+                return settle_orchestrator_pick({}, raw, lists) if raw else {}
+            return _copy_stored_model_pick(saved)
+        if role not in ROLES:
+            return {}
+        raw = {k: saved[k] for k in ("model", "effort") if k in saved}
+        pair = saved.get("pairEfforts") if role == "implementer" else None
+        pick = {}
+        if lists is not None:
+            if raw:
+                pick = settle_pick(role, {}, raw, defaults, lists)
+            if isinstance(pair, dict) and pair:
+                settled_pair = settle_pair_efforts({}, pair, lists)
+                if settled_pair:
+                    pick["pairEfforts"] = settled_pair
+        else:
+            if "model" in raw and raw["model"] not in CLEAR:
+                pick = _copy_stored_model_pick(saved)
+            elif "effort" in raw and raw["effort"] not in CLEAR:
+                pick = settle_pick(role, {}, {"effort": raw["effort"]}, defaults, None)
+            if isinstance(pair, dict) and pair:
+                settled_pair = settle_pair_efforts({}, pair, None)
+                if settled_pair:
+                    pick["pairEfforts"] = settled_pair
+        return pick
+    except Refused:
+        return {}
 
 
 def settle_pick(role, current, raw, defaults, lists, fallback_offered=None):
@@ -990,6 +1117,16 @@ def pick_warnings(config, state, role, task=None, lists=None, spent=None):
 def dashboard_pick_note(req, result):
     """One human-readable 'From the dashboard:' line describing a pick change."""
     role = req.get("role")
+    if role == "orchestrator":
+        if result.get("modelSource") == "default":
+            return "From the dashboard: cleared the orchestrator pick; the thread keeps whatever model it has."
+        parts = []
+        if "model" in req and req["model"] not in CLEAR:
+            parts.append(f"model {req['model']}")
+        if "effort" in req:
+            parts.append("default effort" if req["effort"] in CLEAR else f"effort {req['effort']}")
+        detail = ", ".join(parts) or f"model {result['model']}"
+        return f"From the dashboard: set orchestrator to {detail} (takes effect on the next turn)."
     parts = []
     if "model" in req:
         parts.append("default model" if req["model"] in CLEAR else f"model {req['model']}")
@@ -1059,6 +1196,10 @@ class Flow:
         # its record beside it.
         self.record = Path(record_path or (record.FILE if self.path.parent == Path(places.STATE).resolve()
                                            else self.path.parent / "record.sqlite3"))
+        # Shared workflow model defaults live in the shared state folder when serving this copy's own database; any
+        # other database (a test's) reads beside itself.
+        self.model_defaults_dir = (dashboard.shared_state() if self.path.parent == Path(places.STATE).resolve()
+                                   else self.path.parent)
         self.finished = []  # Tasks the current transaction merged or dropped, for the record.
 
     def close(self):
@@ -1174,8 +1315,21 @@ class Flow:
         state["guarded"] = guarded
         state["docsOn"] = docs is not False
         state["docsPaths"] = docs_paths(docs) if isinstance(docs, list) else list(DOCS_PATHS)
-        state["picks"] = {role: pick for role, raw in picks.items()
-                          if (pick := settle_pick(role, {}, raw, config["defaults"], lists))}
+        state["picks"] = {}
+        for role, saved in dashboard.read_model_defaults(self.model_defaults_dir).items():
+            if role not in picks:
+                seeded = seed_pick_from_default(role, saved, config["defaults"], lists)
+                if seeded:
+                    state["picks"][role] = seeded
+        for role, raw in picks.items():
+            pick = (settle_orchestrator_pick({}, raw, lists) if role == "orchestrator"
+                    else settle_pick(role, {}, raw, config["defaults"], lists))
+            if pick:
+                state["picks"][role] = pick
+            else:
+                state["picks"].pop(role, None)
+        if state["picks"].get("orchestrator", {}).get("model"):
+            queue_orchestrator_model(config, state, state["picks"]["orchestrator"])
         state["devopsOn"] = devops
         if lists is not None:  # Every role must start on something this T3 runs, and Jev advises only among those.
             models = {**config, "models": approved()}
@@ -1240,7 +1394,7 @@ class Flow:
     def settings(self, project):
         """Everything a settings page shows, read-only."""
         config, state = self.load(project)
-        models = {}
+        models = {"orchestrator": orchestrator_model(state)}
         for role in ROLES:
             info = role_model(config, state, role)
             if role == "implementer":
@@ -1360,7 +1514,10 @@ class Flow:
                 note = f"From the dashboard: {verb} {result['role']} for {result['name']} ({result['plan']})."
         elif op == "pick":
             result = self.apply_pick(config, state, item, lists)
+            wake = item.get("role") == "orchestrator" and result.get("modelSource") == "pick"
             note = dashboard_pick_note(item, result)
+            if item.get("task") is None:
+                result = {**result, "settledPick": copy.deepcopy((state.get("picks") or {}).get(item.get("role")) or {})}
         else:  # ci
             result = self.apply_ci(config, state, item, ci_result)
             note = f"From the dashboard: turned CI {'on' if result['ci'] else 'off'}."
@@ -1446,7 +1603,22 @@ class Flow:
             warns = pick_warnings(config, state, role, task=task, lists=lists)
             return {"task": task["id"], "name": task["task"], "plan": task["plan"], "role": role,
                     **task_role_model(config, state, task, role), "warn": warns}
-        require(role in ROLES, f"role is one of {', '.join(ROLES)}")
+        if role == "orchestrator":
+            require("efforts" not in req, "efforts is only for the implementer pair")
+            raw = {key: req[key] for key in ("model", "effort") if key in req}
+            require(raw, "Name a model, an effort or both")
+            picks = state.setdefault("picks", {})
+            pick = settle_orchestrator_pick(picks.get("orchestrator"), raw, lists)
+            if pick:
+                picks["orchestrator"] = pick
+                queue_orchestrator_model(config, state, pick)
+                note = "The orchestrator switches to this model on its next turn."
+            else:
+                picks.pop("orchestrator", None)
+                state["calls"].pop(ORCHESTRATOR_CALL, None)
+                note = "Cleared the orchestrator pick; the thread keeps whatever model it has."
+            return {"role": "orchestrator", **orchestrator_model(state), "warn": [], "note": note}
+        require(role in ROLES, f"role is one of {', '.join(ROLES)}, or orchestrator")
         raw = {key: req[key] for key in ("model", "effort") if key in req}
         has_efforts = "efforts" in req
         require(raw or has_efforts, "Name a model, an effort or both")
@@ -2235,25 +2407,27 @@ class Flow:
                 if not call:
                     unknown.append(item.get("call") if isinstance(item, dict) else item)
                     continue
-                worker = state["workers"][call["worker"]]
-                if call["tool"] == "delegate_task":
-                    worker["childThreadId"] = text(item.get("childThreadId"), "childThreadId")
-                    worker["state"] = "working"
-                    line = started_line(state, worker)
-                    if line not in told:
-                        told.append(line)
-                if call["tool"] in {"delegate_task", "t3_thread_send"} and item.get("taskId"):
-                    worker["taskIds"].append(item["taskId"])
-                    worker["state"] = "working" if worker["state"] != "cancelled" else "cancelled"
-                    early = [e for e in state.get("unmatched", []) if e["taskId"] == item["taskId"]]
-                    worker["ended"] = {**early[0], "seen": False} if early else None
-                    if early and early[0].get("quota"):
-                        learn(config, state, worker, early[0]["quota"], early[0].get("account", False))
-                    state["unmatched"] = [e for e in state.get("unmatched", []) if e["taskId"] != item["taskId"]]
-                if call["tool"] == "task_cancel":
-                    worker["state"] = "cancelled"
-                if (worker.get("movedOn") or {}).get("call") == call["call"]:
-                    self.interrupted(worker, bool(item.get("taskId")))
+                worker_id = call.get("worker")
+                worker = state["workers"][worker_id] if worker_id is not None else None
+                if worker is not None:
+                    if call["tool"] == "delegate_task":
+                        worker["childThreadId"] = text(item.get("childThreadId"), "childThreadId")
+                        worker["state"] = "working"
+                        line = started_line(state, worker)
+                        if line not in told:
+                            told.append(line)
+                    if call["tool"] in {"delegate_task", "t3_thread_send"} and item.get("taskId"):
+                        worker["taskIds"].append(item["taskId"])
+                        worker["state"] = "working" if worker["state"] != "cancelled" else "cancelled"
+                        early = [e for e in state.get("unmatched", []) if e["taskId"] == item["taskId"]]
+                        worker["ended"] = {**early[0], "seen": False} if early else None
+                        if early and early[0].get("quota"):
+                            learn(config, state, worker, early[0]["quota"], early[0].get("account", False))
+                        state["unmatched"] = [e for e in state.get("unmatched", []) if e["taskId"] != item["taskId"]]
+                    if call["tool"] == "task_cancel":
+                        worker["state"] = "cancelled"
+                    if (worker.get("movedOn") or {}).get("call") == call["call"]:
+                        self.interrupted(worker, bool(item.get("taskId")))
                 recorded.append(call["call"])
             summary = self.stop_summary(state)
             told += [summary] if summary else []
@@ -2382,7 +2556,7 @@ class Flow:
         """The worker is done for: its unmade calls are withdrawn and a run still going is cancelled. With let_finish,
         a run that already reported is left to end on its own."""
         for call_id, call in list(state["calls"].items()):
-            if call["worker"] == worker["id"]:
+            if call.get("worker") == worker["id"]:
                 del state["calls"][call_id]
         if worker["state"] == "working" and not (let_finish and worker["job"].get("reported")):
             self.cancel(state, worker, reason)
@@ -2862,7 +3036,8 @@ class Flow:
                            "goal": (s.get("draft") or {}).get("goal"), **({"held": s["held"]} if s.get("held") else {})}
                           for s in (state.get("specs") or {}).values()],
                 "working": sorted(w["id"] for w in state["workers"].values() if w["state"] == "working"),
-                "models": {role: role_model(config, state, role) for role in ROLES},
+                "models": {"orchestrator": orchestrator_model(state),
+                           **{role: role_model(config, state, role) for role in ROLES}},
                 "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
                 "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [],
@@ -3110,7 +3285,7 @@ class Flow:
     def send(self, state, worker, kind, message, mode="queue"):
         """A follow-up to a worker's child thread; it starts a new run there, which wakes the orchestrator when it ends.
         Queued after a turn still going, or with mode "restart" interrupting it. Returns the call's id."""
-        count = sum(1 for c in state["calls"].values() if c["worker"] == worker["id"])
+        count = sum(1 for c in state["calls"].values() if c.get("worker") == worker["id"])
         call_id = f"{worker['id']}-{kind}-{state['version']}-{count}"
         state["calls"][call_id] = {"call": call_id, "worker": worker["id"], "tool": "t3_thread_send", "arguments": {
             "threadId": worker["childThreadId"], "message": message, "mode": mode, "clientRequestId": call_id}}
