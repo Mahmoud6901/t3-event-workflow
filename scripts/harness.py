@@ -80,7 +80,7 @@ def parser():
     sub = top.add_subparsers(dest="mode")
     worker = sub.add_parser("worker")
     worker.add_argument("command", choices=["pr", "stuck", "waits", "review", "take", "update", "merge", "failed",
-                                            "pipeline", "protect", "submit", "unchanged"])
+                                            "pipeline", "protect", "submit", "unchanged", "saved"])
     worker.add_argument("--worker", required=True)
     worker.add_argument("--token", required=True)
     worker.add_argument("--pr", type=int)
@@ -92,6 +92,7 @@ def parser():
     worker.add_argument("--detail")
     worker.add_argument("--path", help="The worker's checkout; the folder the command runs in by default")
     worker.add_argument("--file", help="submit: the lead's JSON file with the spec and the plan")
+    worker.add_argument("--branch", help="saved: the pushed branch holding your work")
     sub.add_parser("dashboard")
     return top
 

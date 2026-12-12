@@ -336,6 +336,16 @@ class SelfCheckingGitHubTests(unittest.TestCase):
                  {"workflow_runs": [{"id": 9, "name": "CI", "status": "completed", "conclusion": "success"}]})
         self.assertEqual(hub(fake2).branch_ci("main", []), {"status": "passed", "failed": []})
 
+    def test_branch_exists_returns_true_on_200_false_on_404_and_raises_on_other_errors(self):
+        fake = FakeGh()
+        fake.on("GET", f"repos/{REPO}/branches/t3/w1", {"name": "t3/w1"})
+        self.assertTrue(hub(fake).branch_exists("t3/w1"))
+        self.assertFalse(hub(fake).branch_exists("t3/missing"))
+        fake.on("GET", f"repos/{REPO}/branches/t3/broken", (500, {"message": "Internal Server Error"}))
+        with self.assertRaises(github.Failed) as caught:
+            hub(fake).branch_exists("t3/broken")
+        self.assertEqual(caught.exception.status, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

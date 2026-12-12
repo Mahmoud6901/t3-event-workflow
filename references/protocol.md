@@ -20,7 +20,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems, `dashboard` address |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
-| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (or `role:"orchestrator"`, optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn` |
+| pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (or `role:"orchestrator"`, optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn`, `restarting` |
 | lead | `{"op":"lead","on":false,"authorization":"<the user's words>"}` | `lead` |
 | reviewer | `{"op":"reviewer","on":false,"authorization":"<the user's words>"}` | `reviewer` |
 | devops | `{"op":"devops","on":false,"authorization":"<the user's words>"}` | `devops`, `keep` |
@@ -71,7 +71,10 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   `implementer` or `reviewer` (task, then project, then default; no `implementer` on a docs task). With
   `efforts` on `implementer`, it sets each pair model's effort. With `role:"orchestrator"`, it queues
   `t3_thread_configure` for your next turn; `"default"` clears the pick and keeps your current model.
-  `warn` names a reviewer of another family that will run instead of a same-family pick. Running workers keep theirs.
+  `warn` names a reviewer of another family that will run instead of a same-family pick. Any working worker
+  whose effective model or effort changed is listed in `restarting` and replaced: branch-writing roles
+  (implementer, docs, DevOps) save via `worker saved` (or after 10 minutes / turn end), and reviewers and
+  leads replace at once.
 - **lead** off lets `queue_set` and `queue_edit` add several tasks without `noSpec` and refuses new
   `spec` calls; an open spec carries on.
 - **reviewer** off approves accepted PRs (pipeline fixes included) with `t3/review` and no review
@@ -145,6 +148,7 @@ exactly as given, `mode` included.
 | Implementer | `worker pr --pr N` | Checks PR N, its Decisions section and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success it goes to review, unless a docs PR changes only `AGENTS.md`. |
 | Implementer | `worker stuck --why "…"` | Blocks the task with a question for the user |
 | Implementer | `worker waits --on "<task>" --why "…"` | Waits for that task's code; the same implementer carries on once it merges |
+| Implementer, Docs, DevOps | `worker saved [--branch B]` | After a model-change save prompt, checks B on GitHub (optional for DevOps with no branch), records it, and hands over |
 | Reviewer | `worker review --verdict approve\|changes --sha S` | `approve` posts `t3/review` on S, which must still be the PR's head (when CI is off, re-runs local checks on S first and labels the PR `"ci-off: checked locally"`). `changes` sends the task back to its implementer. |
 | DevOps | `worker take` | Gives the oldest confirmed or CI-failed task of its plan, or nothing while another merge runs |
 | DevOps | `worker update` | Brings the PR up to date through GitHub. If the task's own change is unchanged, the approval carries to the new head (unless CI is off, where a new head needs a fresh reviewer local check); otherwise the task goes back to its implementer. |

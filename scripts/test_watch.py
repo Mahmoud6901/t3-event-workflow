@@ -513,6 +513,34 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(self.stalls(101), [])
         self.assertEqual(self.sent, [])
 
+    def test_watcher_wakes_once_when_model_change_save_times_out_and_skips_quiet_or_wait(self):
+        # Change implementer effort so the working worker is asked to save for a model change.
+        with patch.object(flow, "now", return_value=START.isoformat(timespec="seconds")):
+            picked = self.op("pick", role="implementer", effort="medium", authorization="Medium effort.")
+            self.assertEqual(len(picked["restarting"]), 1)
+            (save_call,) = self.op("next")["calls"]
+            self.assertEqual(save_call["arguments"]["mode"], "restart")
+            self.op("done", results=[{"call": save_call["call"], "taskId": "task-save"}])
+        # While saving, watcher neither flags the worker quiet nor moves it on past an approval.
+        self.asked(2)
+        self.assertEqual(self.scan(40), [])
+        self.assertEqual(self.waits(20), [])
+        engine = flow.Flow(self.db)
+        try:
+            self.assertEqual(watch.saves(engine, lambda t, m: self.sent.append((t, m)),
+                                         now=START + timedelta(minutes=flow.SAVE_MINUTES - 1)), [])
+            self.assertEqual(watch.saves(engine, lambda t, m: self.sent.append((t, m)),
+                                         now=START + timedelta(minutes=flow.SAVE_MINUTES)), [PROJECT])
+            self.assertEqual(watch.saves(engine, lambda t, m: self.sent.append((t, m)),
+                                         now=START + timedelta(minutes=flow.SAVE_MINUTES + 5)), [],
+                             "wakes once per timeout set")
+        finally:
+            engine.close()
+        ((thread, text),) = self.sent
+        self.assertEqual(thread, ORCH)
+        self.assertIn("10 minutes", text)
+        self.assertIn('{"op":"next"}', text)
+
 
 if __name__ == "__main__":
     unittest.main()

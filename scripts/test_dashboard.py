@@ -706,6 +706,67 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("orchestrator", defaults_after)
         self.assertIn("reviewer", defaults_after)
 
+    def test_dashboard_dry_run_and_save_report_restarting_workers_and_wake_orchestrator(self):
+        caches = self.root / "t3" / "caches"
+        caches.mkdir(parents=True, exist_ok=True)
+        efforts = [{"id": e, "label": e.title()} for e in ("low", "medium", "high", "xhigh", "max")]
+        (caches / "claudeAgent.json").write_text(json.dumps({
+            "enabled": True, "installed": True, "status": "ready", "auth": {"status": "authenticated"},
+            "models": [
+                {"slug": "claude-opus-5-5", "capabilities": {"optionDescriptors": [{"id": "effort", "options": efforts}]}},
+                {"slug": "claude-sonnet-5-5", "capabilities": {"optionDescriptors": [{"id": "effort", "options": efforts}]}},
+            ],
+        }), encoding="utf-8")
+
+        # Activate proj-a, queue a task, and mark its implementer working (proj-b stays paused).
+        for req in (
+            {"op": "control", "action": "activate", "authorization": "Go.", "projectId": "proj-a", "threadId": "orch-a"},
+            {"op": "queue_set", "projectId": "proj-a", "threadId": "orch-a",
+             "plans": [{"plan": "M1", "owns": ["src/"], "dependsOn": [], "tasks": [{"task": "Build widget"}]}]},
+        ):
+            self.assertTrue(homes.run(self.home_a, [], stdin_text=json.dumps(req))["ok"])
+        (call,) = homes.run(self.home_a, [], stdin_text=json.dumps({"op": "next", "projectId": "proj-a", "threadId": "orch-a"}))["calls"]
+        self.assertTrue(homes.run(self.home_a, [], stdin_text=json.dumps({
+            "op": "done", "projectId": "proj-a", "threadId": "orch-a",
+            "results": [{"call": call["call"], "taskId": "run-1", "childThreadId": "child-1"}],
+        }))["ok"])
+
+        port = self.server.server_address[1]
+        cookie = self.unlock(port)
+        hdrs = {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+                "Cookie": cookie, "Content-Type": "application/json"}
+
+        # Dry run via allProjects reports 1 restarting worker on active proj-a and 0 on paused mcp:beta-2, without waking.
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": True,
+            "requests": [{"allProjects": True, "changes": [
+                {"op": "pick", "role": "implementer", "model": "claude-sonnet-5-5", "effort": "high"},
+            ]}],
+        }))
+        self.assertEqual(status, 200)
+        dry = {e["projectId"]: e for e in json.loads(body)["results"]}
+        self.assertTrue(dry["proj-a"]["ok"])
+        self.assertTrue(dry["proj-a"]["wake"])
+        self.assertEqual(len(dry["proj-a"]["results"][0]["restarting"]), 1)
+        self.assertEqual(dry["proj-a"]["results"][0]["restarting"][0]["newModel"], "claude-sonnet-5-5")
+        self.assertEqual(dry["mcp:beta-2"]["results"][0]["restarting"], [])
+        self.assertFalse(dry["mcp:beta-2"]["wake"])
+        self.assertEqual(self.wakes, [], "dryRun never wakes")
+
+        # Real save queues the save message on proj-a and wakes orch-a (not orch-b).
+        status, _, body = raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+            "dryRun": False,
+            "requests": [{"allProjects": True, "changes": [
+                {"op": "pick", "role": "implementer", "model": "claude-sonnet-5-5", "effort": "high"},
+            ]}],
+        }))
+        self.assertEqual(status, 200)
+        applied = {e["projectId"]: e for e in json.loads(body)["results"]}
+        self.assertTrue(applied["proj-a"]["woken"])
+        self.assertEqual([t for t, _ in self.wakes], ["orch-a"])
+        nxt = homes.run(self.home_a, [], stdin_text=json.dumps({"op": "next", "projectId": "proj-a", "threadId": "orch-a"}))
+        self.assertEqual([(c["tool"], c["arguments"]["mode"]) for c in nxt["calls"]], [("t3_thread_send", "restart")])
+
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self):

@@ -255,6 +255,10 @@
     "save.willRefuse": "Refused",
     "save.willApply": "Ready",
     "save.warningsTitle": "Warnings",
+    "save.restartingWorkers": {
+      "one": "1 running worker will save its work and restart.",
+      "other": "{n} running workers will save their work and restart."
+    },
     "save.refusalsNote": "Refused changes stay on the page so you can correct them.",
     "save.noneApplicable": "Every change was refused. Close this window to correct them.",
 
@@ -596,6 +600,14 @@
     "save.willRefuse": "مرفوض",
     "save.willApply": "جاهز",
     "save.warningsTitle": "تنبيهات",
+    "save.restartingWorkers": {
+      "zero": "لن يعيد أي عامل قيد العمل تشغيله.",
+      "one": "سيحفظ عامل واحد قيد العمل عمله ويعيد التشغيل.",
+      "two": "سيحفظ عاملان قيد العمل عملهما ويعيدان التشغيل.",
+      "few": "سيحفظ {n} عمّال قيد العمل عملهم ويعيدون التشغيل.",
+      "many": "سيحفظ {n} عاملًا قيد العمل عملهم ويعيدون التشغيل.",
+      "other": "سيحفظ {n} عامل قيد العمل عملهم ويعيدون التشغيل."
+    },
     "save.refusalsNote": "تبقى التغييرات المرفوضة في الصفحة لتتمكّن من تصحيحها.",
     "save.noneApplicable": "رُفضت كل التغييرات. أغلق هذه النافذة لتصحيحها.",
 

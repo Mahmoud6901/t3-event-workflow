@@ -40,7 +40,8 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # (implementer +234, reviewer +447), and CI-off local check enforcement/labeling/recheck (orchestrator +1287).
 # Raised on 2026-12-12: the orchestrator's by 240 for picking the orchestrator's model and t3_thread_configure in
 # protocol.md and orchestrator.md.
-BUDGET = {"orchestrator": 20460, "implementer": 3260, "reviewer": 2880, "devops": 3390, "lead": 2190,
+# Raised on 2026-12-12: the orchestrator's by 400 for pick restarting working workers and worker saved in protocol.md.
+BUDGET = {"orchestrator": 20860, "implementer": 3260, "reviewer": 2880, "devops": 3390, "lead": 2190,
           "docs": 3050}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.

@@ -391,7 +391,10 @@ class DemoBackend:
 
         if op == "pick":
             res = self._apply_pick(snap, item)
-            wake = bool(res.get("ok")) and item.get("role") == "orchestrator" and res.get("modelSource") == "pick"
+            wake = bool(res.get("ok")) and (
+                (item.get("role") == "orchestrator" and res.get("modelSource") == "pick")
+                or bool(res.get("restarting"))
+            )
             return res, wake
 
         return {"ok": False, "error": f"The dashboard cannot run {op}"}, False
@@ -407,6 +410,38 @@ class DemoBackend:
             if p.startswith("/") or re.match(r"[A-Za-z]:", p) or ".." in p.split("/"):
                 return f"A {name} path is inside the project, relative to its root"
         return None
+
+    def _restarting_for_pick(self, snap, role, task_id=None):
+        if snap.get("control") != "active" or role == "orchestrator":
+            return []
+        restarting = []
+        role_info = snap["models"].get(role) or {}
+        for t in snap.get("tasks") or []:
+            w = t.get("worker")
+            if not w or w.get("role") != role:
+                continue
+            if task_id is not None and t["id"] != task_id:
+                continue
+            tp = (t.get("picks") or {}).get(role) or {}
+            if role == "implementer" and not tp.get("model") and role_info.get("modelSource") == "default":
+                pair = role_info.get("pair") or {}
+                pair_models = role_info.get("models") or list(pair.keys())
+                if w["model"] in pair_models:
+                    new_model = w["model"]
+                    new_effort = tp.get("effort") or (pair.get(w["model"]) or {}).get("effort") or role_info.get("effort")
+                else:
+                    new_model = pair_models[0]
+                    new_effort = tp.get("effort") or (pair.get(new_model) or {}).get("effort") or role_info.get("effort")
+            else:
+                new_model = tp.get("model") or role_info.get("model")
+                new_effort = tp.get("effort") or role_info.get("effort")
+            if (new_model, new_effort) != (w.get("model"), w.get("effort")):
+                restarting.append({
+                    "id": f"w-{t['id']}", "role": role, "task": t["name"],
+                    "oldModel": w.get("model"), "oldEffort": w.get("effort"),
+                    "newModel": new_model, "newEffort": new_effort,
+                })
+        return restarting
 
     def _apply_pick(self, snap, item):
         role = item.get("role")
@@ -450,7 +485,8 @@ class DemoBackend:
                 if im and rev_model and self._family(im) == self._family(rev_model):
                     alt = "gpt-6.2-astra" if self._family(im) != "OpenAI" else "gemini-4-neon"
                     warns.append(f"{task['name']} ({task['plan']}): {rev_model} is the same family ({self._family(rev_model)}) as its implementer ({im}), so {alt} will review it instead.")
-            return {"ok": True, "task": task["id"], "name": task["name"], "plan": task["plan"], "role": role, "warn": warns}
+            return {"ok": True, "task": task["id"], "name": task["name"], "plan": task["plan"], "role": role,
+                    "warn": warns, "restarting": self._restarting_for_pick(snap, role, task_id=task["id"])}
 
         if role == "orchestrator":
             info = snap["models"].setdefault(
@@ -460,7 +496,7 @@ class DemoBackend:
             if "model" in item:
                 if item["model"] in (None, "", "default"):
                     info.update({"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"})
-                    return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": []}
+                    return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": [], "restarting": []}
                 entry = self._catalog_model(item["model"])
                 if not entry:
                     return {"ok": False, "error": f"T3 cannot run {item['model']}"}
@@ -484,7 +520,7 @@ class DemoBackend:
                         return {"ok": False, "error": f"{info['model']} takes the effort {', '.join(offered)}, not {item['effort']}"}
                     info["effort"] = item["effort"]
                     info["effortSource"] = "pick"
-            return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": []}
+            return {"ok": True, "role": "orchestrator", **copy.deepcopy(info), "warn": [], "restarting": []}
 
         if role not in self.DEFAULTS:
             return {"ok": False, "error": f"Unknown role: {role}"}
@@ -536,7 +572,8 @@ class DemoBackend:
                 if im and rev_model and self._family(im) == self._family(rev_model):
                     alt = "gpt-6.2-astra" if self._family(im) != "OpenAI" else "gemini-4-neon"
                     warns.append(f"{rev_model} is the same family ({self._family(rev_model)}) as {im}, so {alt} will review its PRs instead.")
-        return {"ok": True, "role": role, **copy.deepcopy(info), "warn": warns}
+        return {"ok": True, "role": role, **copy.deepcopy(info), "warn": warns,
+                "restarting": self._restarting_for_pick(snap, role)}
 
 
 def create_demo_server(state_dir, backend, port=0):
@@ -702,6 +739,21 @@ class DashboardPagesTests(unittest.TestCase):
                 self.assertTrue(by_id["proj-app"]["wake"])
                 self.assertTrue(by_id["proj-shop"]["ok"])
                 self.assertFalse(by_id["proj-docs-site"]["ok"])
+
+                # Changing implementer model in dryRun reports restarting running workers per project.
+                status, _, body = test_dashboard.raw_request(port, "POST", "/api/apply", headers=hdrs, body=json.dumps({
+                    "dryRun": True,
+                    "requests": [
+                        {"allProjects": True, "changes": [
+                            {"op": "pick", "role": "implementer", "model": "gpt-6.2-sol", "effort": "high"},
+                        ]},
+                    ],
+                }))
+                self.assertEqual(status, 200)
+                fan_restart = {e["projectId"]: e for e in json.loads(body)["results"]}
+                self.assertEqual(len(fan_restart["proj-app"]["results"][0]["restarting"]), 1)
+                self.assertTrue(fan_restart["proj-app"]["wake"])
+                self.assertEqual(fan_restart["proj-shop"]["results"][0]["restarting"], [], "paused project restarts nothing")
             finally:
                 srv.shutdown()
                 srv.server_close()

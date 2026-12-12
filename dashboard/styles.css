@@ -2292,6 +2292,12 @@ html[data-theme="light"] .save-bar {
   font-weight: 500;
 }
 
+.preview-restart-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--st-amber-ink);
+}
+
 .picker-group {
   display: flex;
   flex-direction: column;

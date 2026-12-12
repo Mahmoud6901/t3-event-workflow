@@ -85,8 +85,9 @@ def scan(engine, native, send, now=None):
     for project, config, state in engine.projects():
         minutes = config.get("quietMinutes", flow.QUIET_MINUTES)
         for worker in state["workers"].values():
-            if worker["state"] != "working" or not worker.get("childThreadId") or flow.Flow.wait_due(worker):
-                continue  # A worker due to be moved on past an approval is not also quiet: next moves it on.
+            if worker["state"] != "working" or not worker.get("childThreadId") or flow.Flow.wait_due(worker) \
+                    or worker.get("modelChange"):
+                continue  # A worker due to be moved on or saving for a model change is not also quiet.
             running, since = activity(native, worker["childThreadId"])
             if not running or not since or now - instant(since) < timedelta(minutes=minutes):
                 continue
@@ -127,7 +128,7 @@ def waits(engine, native, send, now=None):
     told = []
     for project, config, state in engine.projects():
         for worker in state["workers"].values():
-            if worker["state"] != "working" or not worker.get("childThreadId"):
+            if worker["state"] != "working" or not worker.get("childThreadId") or worker.get("modelChange"):
                 continue
             pending = approvals(native, worker["childThreadId"])
             if pending is None:
@@ -183,8 +184,11 @@ def repair(engine, native, now=None):
             if worker["state"] != "working" or not task or (worker.get("ended") or {}).get("taskId") == task \
                     or not config.get("orchestrator"):
                 continue
-            mark = worker.get("movedOn") or {}  # The end of a turn the workflow interrupted is not the worker's.
-            found = notice(native, config["orchestrator"], task, mark.get("ended") if mark.get("taskId") == task else None)
+            # The end of a turn the workflow interrupted (move-on or model-change save) is not the worker's.
+            marks = [m.get("ended") for m in (worker.get("movedOn"), worker.get("modelChange"))
+                     if isinstance(m, dict) and m.get("taskId") == task and m.get("ended")]
+            after = max(marks, key=instant) if marks else None
+            found = notice(native, config["orchestrator"], task, after)
             if not found or now - instant(found[2]) < LATE:
                 continue
             status, words, written = found
@@ -231,6 +235,12 @@ def resets(engine, send):
     """Work that waits for a quota a worker's run stopped at: the orchestrator is woken once that quota resets, so its
     `next` starts it. Returns the projects woken."""
     return wake(engine, send, engine.reset_wake, engine.reset_woken, "scan")
+
+
+def saves(engine, send, now=None):
+    """Workers asked to save for a model change whose 10-minute deadline passed: the orchestrator is woken once so
+    `next` replaces them anyway. Returns the projects woken."""
+    return wake(engine, send, lambda project: engine.save_wake(project, now=now), engine.save_woken, "scan")
 
 
 def sweeps(engine, native, swept, now=None):
@@ -350,6 +360,8 @@ def main():
                             log(f"woke {project}'s orchestrator for a merge step")
                         for project in resets(engine, t3_send):
                             log(f"woke {project}'s orchestrator: a usage limit its work waits for has reset")
+                        for project in saves(engine, t3_send):
+                            log(f"woke {project}'s orchestrator: a worker did not save within {flow.SAVE_MINUTES} minutes")
                         for project, folder in sweeps(engine, native, swept):
                             log(f"removed {project}'s unused worktree {folder}")
                     finally:

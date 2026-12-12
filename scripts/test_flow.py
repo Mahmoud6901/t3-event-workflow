@@ -132,6 +132,9 @@ class FakeHub:
         if name not in labels:
             labels.append(name)
 
+    def branch_exists(self, branch):
+        return git(self.origin, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)[0] == 0
+
     def trigger_ci(self, branch, workflow="ci.yml"):
         self.ci_triggers.append((branch, workflow))
         return dict(self.ci_trigger_reply)
@@ -4821,6 +4824,328 @@ class FlowTests(unittest.TestCase):
         st2 = self.call({"op": "status", "projectId": "proj-2", "threadId": "orch-2"})
         self.assertEqual(st2["models"]["orchestrator"]["model"], "set in T3")
         self.assertEqual(st2["models"]["reviewer"]["modelSource"], "default")
+
+    # Restarting working workers on model or effort pick changes.
+
+    def test_implementer_pick_sends_restart_save_and_worker_saved_replaces_with_branch_in_brief(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fix login")
+        (impl,) = self.start()
+        w1, tok1 = worker_command(impl)
+        self.assertEqual(impl["arguments"]["target"]["model"], "claude-opus-5-5")
+
+        picked = self.orchestrator("pick", role="implementer", model="gpt-6.2-sol", effort="high",
+                                   authorization="Switch implementer to Sol high.")
+        self.assertTrue(picked["ok"], picked)
+        self.assertEqual(picked["restarting"], [{
+            "id": w1, "role": "implementer", "task": "Fix login",
+            "oldModel": "claude-opus-5-5", "oldEffort": "xhigh",
+            "newModel": "gpt-6.2-sol", "newEffort": "high",
+        }])
+        step = self.orchestrator("next")
+        (save_call,) = step["calls"]
+        self.assertEqual(save_call["tool"], "t3_thread_send")
+        self.assertEqual(save_call["arguments"]["mode"], "restart")
+        self.assertIn("worker saved", save_call["arguments"]["message"])
+        self.assertIn("--branch", save_call["arguments"]["message"])
+        self.assertTrue(any("Restarting the implementer of Fix login (M30) on gpt-6.2-sol (high) after it saves its work."
+                            in line for line in step["tell"]), step["tell"])
+        self.assertTrue(self.orchestrator("done", results=[{"call": save_call["call"], "taskId": "run-save-1"}])["ok"])
+
+        # A branch that does not exist on GitHub is refused with clear instructions.
+        refused = self.worker("saved", w1, tok1, "--branch", "t3/not-pushed")
+        self.assertFalse(refused["ok"])
+        self.assertIn("git push", refused["error"])
+        # Implementer must supply --branch and cannot pass the default branch.
+        self.assertFalse(self.worker("saved", w1, tok1)["ok"])
+        self.assertFalse(self.worker("saved", w1, tok1, "--branch", "main")["ok"])
+
+        # Commit and push work to t3/w1, then run worker saved --branch t3/w1.
+        _, _, tree = self.work(impl, {"src/login.ts": "export const a = 2;\n"})
+        saved = self.worker("saved", w1, tok1, "--branch", f"t3/{w1}")
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(saved["branch"], f"t3/{w1}")
+
+        # Next cancels the old worker and starts a new implementer on gpt-6.2-sol (high) whose brief names the branch.
+        step2 = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step2["calls"]], ["task_cancel", "delegate_task"])
+        cancel, fresh = step2["calls"]
+        self.assertEqual(cancel["worker"], w1)
+        self.assertEqual(fresh["arguments"]["target"], {
+            "providerInstanceId": "codex", "model": "gpt-6.2-sol",
+            "options": {"serviceTier": "default", "reasoningEffort": "high"},
+        })
+        self.assertIn(f"t3/{w1}", fresh["arguments"]["task"])
+        self.assertIn("fetch it, check it out, and continue from it", fresh["arguments"]["task"])
+        self.assertTrue(self.orchestrator("done", results=[
+            {"call": cancel["call"]},
+            {"call": fresh["call"], "taskId": "run-2", "childThreadId": "child-w2"},
+        ])["ok"])
+
+        # Bookkeeping: replacement counts as no review round, no block, no quiet replacement, no quota stop.
+        task = next(iter(self.stored()["tasks"].values()))
+        self.assertEqual(task.get("rounds", 0), 0)
+        self.assertFalse(task.get("stops"))
+        self.assertFalse(task.get("quietReplaced"))
+        self.assertFalse(any(h["to"] == "blocked" for h in task["history"]))
+
+        # When a PR already exists and a task pick changes the implementer again, the new brief continues on that PR.
+        w2, tok2 = worker_command(fresh)
+        self.hub.open(7, f"t3/{w1}", ["src/login.ts"])
+        self.assertTrue(self.worker("pr", w2, tok2, "--pr", "7", path=tree)["ok"])
+        (rev,) = self.start()
+        self.assertTrue(self.worker("review", *worker_command(rev), "--verdict", "changes",
+                                    "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        (fix_call,) = self.start()
+        self.assertEqual(fix_call["tool"], "t3_thread_send")
+        picked2 = self.orchestrator("pick", task="Fix login", role="implementer", model="claude-sonnet-5-5",
+                                    effort="medium", authorization="Sonnet finishes PR 7.")
+        self.assertEqual(len(picked2["restarting"]), 1)
+        (save2,) = self.start()
+        self.assertEqual(save2["arguments"]["mode"], "restart")
+        self.assertTrue(self.worker("saved", w2, tok2, "--branch", f"t3/{w1}")["ok"])
+        cancel2, fresh2 = self.start()
+        self.assertEqual((cancel2["tool"], fresh2["tool"]), ("task_cancel", "delegate_task"))
+        self.assertEqual(fresh2["arguments"]["target"]["model"], "claude-sonnet-5-5")
+        self.assertIn("PR #7", fresh2["arguments"]["task"])
+        self.assertIn(f"t3/{w1}", fresh2["arguments"]["task"])
+        self.assertEqual(next(iter(self.stored()["tasks"].values())).get("rounds"), 1, "model change adds no review round")
+
+    def test_model_change_save_timeout_and_turn_end_without_saved_still_replace_with_tell_line(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Task A", "Task B")
+        call_a, call_b = self.start()
+        w_a, _ = worker_command(call_a)
+        w_b, _ = worker_command(call_b)
+        start_time = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+
+        # Case 1: worker does not run worker saved within 10 minutes -> replaced anyway with tell line.
+        with patch.object(flow, "now", return_value=start_time.isoformat(timespec="seconds")):
+            picked_a = self.orchestrator("pick", task="Task A", role="implementer", model="gpt-6.2-sol", effort="high",
+                                         authorization="Use Sol for A.")
+            self.assertEqual(len(picked_a["restarting"]), 1)
+            (save_a,) = self.orchestrator("next")["calls"]
+            # Simulate T3 returning no new taskId on restart: the interrupted original turn's ended must be ignored.
+            self.assertTrue(self.orchestrator("done", results=[{"call": save_a["call"]}])["ok"])
+            task_id_a = self.stored()["workers"][w_a]["taskIds"][-1]
+            interrupted = self.orchestrator("ended", taskId=task_id_a, status="cancelled",
+                                            at=(start_time + timedelta(seconds=5)).isoformat(timespec="seconds"))
+            self.assertTrue(interrupted.get("interrupted"))
+
+        with patch.object(flow, "now", return_value=(start_time + timedelta(minutes=9)).isoformat(timespec="seconds")):
+            self.assertEqual(self.orchestrator("next")["calls"], [], "not timed out yet before 10 minutes")
+
+        with patch.object(flow, "now", return_value=(start_time + timedelta(minutes=10)).isoformat(timespec="seconds")):
+            step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel", "delegate_task"])
+        self.assertEqual(step["calls"][0]["worker"], w_a)
+        self.assertEqual(step["calls"][1]["arguments"]["target"]["model"], "gpt-6.2-sol")
+        self.assertTrue(any("unsaved work may be lost" in line for line in step["tell"]), step["tell"])
+        self.assertTrue(self.orchestrator("done", results=[
+            {"call": step["calls"][0]["call"]},
+            {"call": step["calls"][1]["call"], "taskId": "run-a2", "childThreadId": "child-a2"},
+        ])["ok"])
+
+        # Case 2: worker's save turn ends without running worker saved -> replaced anyway with tell line, no nudge/block.
+        with patch.object(flow, "now", return_value=start_time.isoformat(timespec="seconds")):
+            picked_b = self.orchestrator("pick", task="Task B", role="implementer", model="claude-sonnet-5-5",
+                                         effort="medium", authorization="Use Sonnet for B.")
+            self.assertEqual(len(picked_b["restarting"]), 1)
+            (save_b,) = self.orchestrator("next")["calls"]
+            self.assertTrue(self.orchestrator("done", results=[{"call": save_b["call"], "taskId": "run-save-b"}])["ok"])
+            self.assertTrue(self.orchestrator("ended", taskId="run-save-b", status="completed")["ok"])
+            step_b = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step_b["calls"]], ["delegate_task"], "no nudge, direct replacement")
+        self.assertEqual(step_b["calls"][0]["arguments"]["target"]["model"], "claude-sonnet-5-5")
+        self.assertTrue(any("unsaved work may be lost" in line for line in step_b["tell"]), step_b["tell"])
+        task_b = next(t for t in self.stored()["tasks"].values() if t["task"] == "Task B")
+        self.assertNotEqual(task_b["state"], "blocked")
+        self.assertEqual(self.stored()["workers"][w_b]["job"].get("nudged", 0), 0)
+
+    def test_reviewer_and_lead_pick_changes_replace_at_once_respecting_other_family(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        _, review, tree = self.to_review()
+        w_rev, _ = worker_command(review)
+        head = git(tree, "rev-parse", "HEAD")
+        # Implementer was claude-opus-5-5 (Anthropic); default reviewer is gpt-6.2-astra (OpenAI).
+        self.assertEqual(review["arguments"]["target"]["model"], "gpt-6.2-astra")
+
+        # Pick a reviewer of another family (gemini-4-neon, Google) -> cancelled and replaced at once, no save prompt.
+        picked = self.orchestrator("pick", role="reviewer", model="gemini-4-neon", effort="high",
+                                   authorization="Use Neon for review.")
+        self.assertTrue(picked["ok"], picked)
+        self.assertEqual(picked["restarting"], [{
+            "id": w_rev, "role": "reviewer", "task": "Fix the login typo",
+            "oldModel": "gpt-6.2-astra", "oldEffort": "xhigh",
+            "newModel": "gemini-4-neon", "newEffort": "high",
+        }])
+        step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step["calls"]], ["task_cancel", "delegate_task"])
+        self.assertEqual(step["calls"][0]["worker"], w_rev)
+        self.assertEqual(step["calls"][1]["arguments"]["target"]["model"], "gemini-4-neon")
+        self.assertIn(head, step["calls"][1]["arguments"]["task"], "new reviewer reviews the same head")
+        self.assertTrue(self.orchestrator("done", results=[
+            {"call": step["calls"][0]["call"]},
+            {"call": step["calls"][1]["call"], "taskId": "run-rev-2", "childThreadId": "child-rev-2"},
+        ])["ok"])
+        task = next(iter(self.stored()["tasks"].values()))
+        self.assertEqual(task.get("rounds", 0), 0, "replacing reviewer counts as no review round")
+
+        # Now pick a same-family reviewer (claude-sonnet-5-5, Anthropic) at the same effort (high):
+        # other_family moves it to gemini-4-neon (best-scored non-Anthropic reviewer) at high -> UNCHANGED, no restart!
+        same_fam = self.orchestrator("pick", role="reviewer", model="claude-sonnet-5-5", effort="high",
+                                     authorization="Use Sonnet.")
+        self.assertEqual(same_fam["restarting"], [], "other_family keeps gemini-4-neon at high")
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+
+        # Changing effort while still moved by other_family DOES restart gemini-4-neon at the new effort.
+        diff_eff = self.orchestrator("pick", role="reviewer", effort="medium", authorization="Medium effort.")
+        self.assertEqual(len(diff_eff["restarting"]), 1)
+        self.assertEqual((diff_eff["restarting"][0]["newModel"], diff_eff["restarting"][0]["newEffort"]),
+                         ("gemini-4-neon", "medium"))
+        step2 = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in step2["calls"]], ["task_cancel", "delegate_task"])
+        self.assertEqual(step2["calls"][1]["arguments"]["target"], {
+            "providerInstanceId": "antigravity", "model": "gemini-4-neon", "options": {"thought_level": "medium"},
+        })
+        self.assertTrue(self.orchestrator("done", results=[
+            {"call": step2["calls"][0]["call"]},
+            {"call": step2["calls"][1]["call"], "taskId": "run-rev-3", "childThreadId": "child-rev-3"},
+        ])["ok"])
+
+        # Working lead: cancelled and replaced at once via restart_lead path, keeping earlier draft & user answers.
+        self.assertTrue(self.orchestrator("spec", plan="M31", request="Add billing page.")["ok"])
+        lead_calls = self.start()
+        (lead_call,) = [c for c in lead_calls if c["tool"] == "delegate_task"]
+        w_lead, tok_lead = worker_command(lead_call)
+        spec_file = Path(self.tmp.name) / "spec.json"
+        spec_file.write_text(json.dumps({
+            "goal": "Add billing page", "inScope": ["UI"], "outOfScope": [], "questions": [],
+            "owns": ["src/"], "dependsOn": [],
+            "tasks": [{"task": "Build billing", "brief": "Build it.", "note": {
+                "change": "Add billing.", "rules": ["Keep it simple"], "tests": ["Test billing"],
+                "mustNotChange": ["Login"],
+            }}],
+        }), encoding="utf-8")
+        self.assertTrue(self.worker("submit", w_lead, tok_lead, "--file", str(spec_file))["ok"])
+        (ask,) = self.orchestrator("next")["ask"]
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="Also include invoices.")["ok"])
+        (revise_call,) = self.start()
+        self.assertEqual(revise_call["tool"], "t3_thread_send")
+
+        lead_pick = self.orchestrator("pick", role="lead", model="claude-sonnet-5-5", effort="max",
+                                      authorization="Use Sonnet max for lead.")
+        self.assertTrue(lead_pick["ok"], lead_pick)
+        self.assertEqual(lead_pick["restarting"], [{
+            "id": w_lead, "role": "lead", "task": "M31",
+            "oldModel": "claude-opus-5-5", "oldEffort": "high",
+            "newModel": "claude-sonnet-5-5", "newEffort": "max",
+        }])
+        lead_step = self.orchestrator("next")
+        self.assertEqual([c["tool"] for c in lead_step["calls"]], ["task_cancel", "delegate_task"])
+        self.assertEqual(lead_step["calls"][0]["worker"], w_lead)
+        self.assertEqual(lead_step["calls"][1]["arguments"]["target"], {
+            "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": {"effort": "max"},
+        })
+        self.assertIn("Add billing page", lead_step["calls"][1]["arguments"]["task"])
+        self.assertIn("Also include invoices.", lead_step["calls"][1]["arguments"]["task"])
+
+    def test_docs_and_devops_pick_changes_save_and_restart_with_optional_devops_branch(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        # DevOps worker holding a merging task runs worker saved without --branch and is replaced.
+        _, (w_dev, tok_dev), _ = self.to_devops(docs=True)
+        self.assertEqual(self.worker("take", w_dev, tok_dev)["job"], "merge")
+        dev_pick = self.orchestrator("pick", role="devops", model="claude-opus-5-5", effort="high",
+                                     authorization="Use Opus for DevOps.")
+        self.assertTrue(dev_pick["ok"], dev_pick)
+        self.assertEqual(dev_pick["restarting"], [{
+            "id": w_dev, "role": "devops", "task": "Fix the login typo",
+            "oldModel": "claude-sonnet-5-5", "oldEffort": "high",
+            "newModel": "claude-opus-5-5", "newEffort": "high",
+        }])
+        (save_dev,) = self.start()
+        self.assertEqual(save_dev["tool"], "t3_thread_send")
+        self.assertEqual(save_dev["arguments"]["mode"], "restart")
+        saved_dev = self.worker("saved", w_dev, tok_dev)
+        self.assertTrue(saved_dev["ok"], saved_dev)
+        cancel_dev, fresh_dev = self.start()
+        self.assertEqual((cancel_dev["tool"], fresh_dev["tool"]), ("task_cancel", "delegate_task"))
+        self.assertEqual(fresh_dev["arguments"]["target"]["model"], "claude-opus-5-5")
+        self.assertIn("saved", fresh_dev["arguments"]["task"])
+
+        # Complete merge so plan moves to docs worker, then change docs model.
+        w_dev2, tok_dev2 = worker_command(fresh_dev)
+        job = self.worker("take", w_dev2, tok_dev2)
+        self.assertEqual(job["job"], "merge")
+        self.hub.checks_on[job["head"]] = {"acceptance": "success"}
+        self.assertEqual(self.worker("update", w_dev2, tok_dev2)["result"], "current")
+        self.assertTrue(self.worker("merge", w_dev2, tok_dev2)["ok"])
+        (docs_call,) = self.start()
+        w_docs, tok_docs = worker_command(docs_call)
+
+        docs_pick = self.orchestrator("pick", role="docs", model="claude-sonnet-5-5", effort="medium",
+                                      authorization="Use Sonnet for docs.")
+        self.assertTrue(docs_pick["ok"], docs_pick)
+        self.assertEqual(len(docs_pick["restarting"]), 1)
+        self.assertEqual(docs_pick["restarting"][0]["role"], "docs")
+        (save_docs,) = self.start()
+        self.assertEqual(save_docs["arguments"]["mode"], "restart")
+        _, _, docs_tree = self.work(docs_call, {"README.md": "# Updated\n"})
+        self.assertTrue(self.worker("saved", w_docs, tok_docs, "--branch", f"t3/{w_docs}")["ok"])
+        cancel_docs, fresh_docs = self.start()
+        self.assertEqual((cancel_docs["tool"], fresh_docs["tool"]), ("task_cancel", "delegate_task"))
+        self.assertEqual(fresh_docs["arguments"]["target"]["model"], "claude-sonnet-5-5")
+        self.assertIn(f"t3/{w_docs}", fresh_docs["arguments"]["task"])
+
+    def test_unchanged_effective_model_pair_default_and_paused_binding_restart_nothing(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.queue("Fix login")
+        (impl,) = self.start()
+        w1, _ = worker_command(impl)
+        self.assertEqual(impl["arguments"]["target"]["model"], "claude-opus-5-5")
+
+        # Implementer on default pair: pair-default no-op and changing the OTHER pair model's effort restart nothing.
+        noop = self.orchestrator("pick", role="implementer", model="default", authorization="Keep pair.")
+        self.assertEqual(noop["restarting"], [])
+        other_pair = self.orchestrator("pick", role="implementer", efforts={"gemini-4-neon": "medium"},
+                                       authorization="Neon medium.")
+        self.assertEqual(other_pair["restarting"], [])
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+
+        # Dashboard dryRun reports restarting workers without mutating state.
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        self.addCleanup(engine.close)
+        before_version = self.stored()["version"]
+        dry = engine.dashboard(PROJECT, {"dryRun": True, "changes": [
+            {"op": "pick", "role": "implementer", "efforts": {"claude-opus-5-5": "medium"}},
+        ]})
+        self.assertTrue(dry["wake"])
+        self.assertEqual(len(dry["results"][0]["restarting"]), 1)
+        self.assertEqual(dry["results"][0]["restarting"][0]["id"], w1)
+        self.assertEqual(dry["results"][0]["restarting"][0]["newEffort"], "medium")
+        self.assertEqual(self.stored()["version"], before_version, "dryRun saves nothing")
+        self.assertEqual(self.orchestrator("next")["calls"], [], "dryRun queues nothing")
+
+        # Paused binding: even with a working worker, pick restarts nothing.
+        self.assertTrue(self.orchestrator("control", action="pause")["ok"])
+        paused_pick = self.orchestrator("pick", role="implementer", model="gpt-6.2-sol", effort="high",
+                                        authorization="Use Sol while paused.")
+        self.assertTrue(paused_pick["ok"], paused_pick)
+        self.assertEqual(paused_pick["restarting"], [])
+        self.assertEqual(self.orchestrator("next")["calls"], [])
+
+        # Stopped binding: pick restarts nothing.
+        self.assertTrue(self.orchestrator("control", action="stop", authorization="Stop.")["ok"])
+        (cancel,) = self.orchestrator("next")["calls"]
+        self.assertTrue(self.orchestrator("done", results=[{"call": cancel["call"]}])["ok"])
+        stopped_pick = self.orchestrator("pick", role="implementer", model="claude-sonnet-5-5", effort="high",
+                                         authorization="Use Sonnet while stopped.")
+        self.assertTrue(stopped_pick["ok"], stopped_pick)
+        self.assertEqual(stopped_pick["restarting"], [])
+        self.assertEqual(self.orchestrator("next")["calls"], [])
 
 
 class QuotaTests(unittest.TestCase):

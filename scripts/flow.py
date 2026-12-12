@@ -75,6 +75,7 @@ PAIR = ("claude-opus-5-5", "gemini-4-neon")
 SHIPPED = {"reviewer": "claude-opus-5-5", "docs": "gemini-4-neon"}  # Defaults an earlier version shipped, which a binding it made still stores.
 QUIET_MINUTES = 30
 WAIT_MINUTES = 15  # A worker that waited this long for the user's approval is told to go on without it.
+SAVE_MINUTES = 10  # A worker asked to save for a model change is replaced anyway after this.
 # T3's kinds of request that wait for the user's approval, as the user's lines name them. Its other requests (a question
 # to the user, a tool's own prompt) are not approvals and are left alone.
 APPROVALS = {"command": "a command", "file-change": "a file change", "file-read": "a file read",
@@ -1514,7 +1515,7 @@ class Flow:
                 note = f"From the dashboard: {verb} {result['role']} for {result['name']} ({result['plan']})."
         elif op == "pick":
             result = self.apply_pick(config, state, item, lists)
-            wake = item.get("role") == "orchestrator" and result.get("modelSource") == "pick"
+            wake = (item.get("role") == "orchestrator" and result.get("modelSource") == "pick") or bool(result.get("restarting"))
             note = dashboard_pick_note(item, result)
             if item.get("task") is None:
                 result = {**result, "settledPick": copy.deepcopy((state.get("picks") or {}).get(item.get("role")) or {})}
@@ -1601,8 +1602,9 @@ class Flow:
             if not task_picks:
                 task.pop("picks", None)
             warns = pick_warnings(config, state, role, task=task, lists=lists)
+            restarting = self.restart_workers_for_pick(config, state, role, lists, task=task)
             return {"task": task["id"], "name": task["task"], "plan": task["plan"], "role": role,
-                    **task_role_model(config, state, task, role), "warn": warns}
+                    **task_role_model(config, state, task, role), "warn": warns, "restarting": restarting}
         if role == "orchestrator":
             require("efforts" not in req, "efforts is only for the implementer pair")
             raw = {key: req[key] for key in ("model", "effort") if key in req}
@@ -1617,7 +1619,7 @@ class Flow:
                 picks.pop("orchestrator", None)
                 state["calls"].pop(ORCHESTRATOR_CALL, None)
                 note = "Cleared the orchestrator pick; the thread keeps whatever model it has."
-            return {"role": "orchestrator", **orchestrator_model(state), "warn": [], "note": note}
+            return {"role": "orchestrator", **orchestrator_model(state), "warn": [], "note": note, "restarting": []}
         require(role in ROLES, f"role is one of {', '.join(ROLES)}, or orchestrator")
         raw = {key: req[key] for key in ("model", "effort") if key in req}
         has_efforts = "efforts" in req
@@ -1645,14 +1647,255 @@ class Flow:
         else:
             picks.pop(role, None)
         warns = pick_warnings(config, state, role, task=None, lists=lists)
-        return {"role": role, **role_model(config, state, role), "warn": warns}
+        restarting = self.restart_workers_for_pick(config, state, role, lists)
+        return {"role": role, **role_model(config, state, role), "warn": warns, "restarting": restarting}
 
     def pick(self, project, req):
         """The user's later change to a role's model, its effort, the implementer pair's efforts, or a single task's
-        implementer/reviewer choice; "default" (or no value) puts one back. Workers already started keep what they run on."""
+        implementer/reviewer choice; "default" (or no value) puts one back. Any working worker whose effective model
+        or effort changed saves its work (when it writes a branch) and restarts on the new one."""
         text(req.get("authorization"), "authorization (the user's own words)")
         lists, _ = t3_lists()
         return self.transact(project, lambda config, state: self.apply_pick(config, state, req, lists), "pick")
+
+    def _route_effort(self, config, model, role, effort, lists, spent, pair=False):
+        """The effort a non-picked model actually runs at on the route add_worker picks for it."""
+        item = config["models"].get(model)
+        if not item:
+            return effort
+        pool = pair_options(config, lists, spent) if pair else options(config, role, lists, spent)
+        route = pool.get(model) or next((r for r in routes(item, model) if runs(lists, r["model"], r["provider"])
+                                         and not (pair and r["paid"])), routes(item, model)[0])
+        offered = ((lists or {}).get(route["provider"]) or {}).get(route["model"]) or []
+        if effort not in EFFORTS and effort not in offered:
+            effort = config["defaults"][role + "Effort"]
+        return placed(config, model, route, effort, lists)["effort"]
+
+    def effective_worker_target(self, config, state, worker, task, lists):
+        """(model, effort) that a new worker for this worker's role and task would start on now."""
+        role = worker["role"]
+        spent = limits_now(state)
+
+        def same_standin(target_model, provider):
+            return (worker.get("modelSource") == "limit" and worker.get("standsInFor") == target_model
+                    and bool(provider) and at_limit(spent, target_model, provider))
+
+        if role == "implementer" and task is not None:
+            info = task_role_model(config, state, task, "implementer")
+            task_pick = ((task.get("picks") or {}).get("implementer")) or {}
+            model_pick = active_model_pick(state, "implementer", task)
+            if "models" in info:
+                if worker["model"] in PAIR:
+                    raw_effort = task_pick.get("effort") or pair_effort(config, state, worker["model"])
+                    return worker["model"], self._route_effort(config, worker["model"], "implementer", raw_effort, lists, spent, pair=True)
+                pair = paired(config, state, "implementer", lists, task)
+                found = pair_options(config, lists, spent) if pair else options(config, "implementer", lists, spent)
+                new_model = turn(state, found or dict.fromkeys(pair_runs(config, lists) if pair else ()))
+                raw_effort = task_pick.get("effort") or pair_effort(config, state, new_model)
+                return new_model, self._route_effort(config, new_model, "implementer", raw_effort, lists, spent, pair=pair)
+            new_model, raw_effort = info["model"], info["effort"]
+            if model_pick:
+                if raw_effort not in EFFORTS and raw_effort not in (model_pick.get("efforts") or []):
+                    raw_effort = config["defaults"]["implementerEffort"]
+                if same_standin(new_model, model_pick.get("provider", GOOSE)):
+                    return worker["model"], self._route_effort(config, worker["model"], "implementer", raw_effort, lists, spent)
+                return new_model, raw_effort
+            return new_model, self._route_effort(config, new_model, "implementer", raw_effort, lists, spent)
+
+        if role == "reviewer" and task is not None:
+            info = task_role_model(config, state, task, "reviewer")
+            model_pick = active_model_pick(state, "reviewer", task)
+            target_model, target_effort = info["model"], info["effort"]
+            if model_pick:
+                if target_effort not in EFFORTS and target_effort not in (model_pick.get("efforts") or []):
+                    target_effort = config["defaults"]["reviewerEffort"]
+            else:
+                target_effort = self._route_effort(config, target_model, "reviewer", target_effort, lists, spent)
+            author = state["workers"].get(task.get("implementer"))
+            if author and family(author["model"]) == family(target_model):
+                others = {m: route for m, route in options(config, "reviewer", lists, spent).items()
+                          if family(m) != family(author["model"])}
+                best = next(iter(jev.ranked(list(others))), None)
+                if best:
+                    task_effort = ((task.get("picks") or {}).get("reviewer") or {}).get("effort")
+                    proj_effort = ((state.get("picks") or {}).get("reviewer") or {}).get("effort")
+                    raw_eff = task_effort or proj_effort
+                    raw_eff = raw_eff if raw_eff in EFFORTS else config["defaults"]["reviewerEffort"]
+                    target_model = best
+                    target_effort = placed(config, best, others[best], raw_eff, lists)["effort"]
+                    return target_model, target_effort
+            if model_pick and same_standin(target_model, model_pick.get("provider", GOOSE)):
+                return worker["model"], self._route_effort(config, worker["model"], "reviewer", target_effort, lists, spent)
+            return target_model, target_effort
+
+        info = role_model(config, state, role)
+        model_pick = active_model_pick(state, role)
+        target_model, target_effort = info["model"], info["effort"]
+        if model_pick:
+            if target_effort not in EFFORTS and target_effort not in (model_pick.get("efforts") or []):
+                target_effort = config["defaults"][role + "Effort"]
+            if same_standin(target_model, model_pick.get("provider", GOOSE)):
+                return worker["model"], self._route_effort(config, worker["model"], role, target_effort, lists, spent)
+            return target_model, target_effort
+        return target_model, self._route_effort(config, target_model, role, target_effort, lists, spent)
+
+    def model_change_item(self, state, worker):
+        """(whether this worker currently has an active unfinished job, its task or spec or None)."""
+        role = worker["role"]
+        reported = bool((worker.get("job") or {}).get("reported"))
+        if role in AUTHORS:
+            task = state["tasks"].get(worker.get("task"))
+            active = bool(task and task.get("implementer") == worker["id"] and task["state"] == "implementing"
+                          and not task.get("fix") and not reported)
+            return active, task if active else None
+        if role == "reviewer":
+            task = state["tasks"].get(worker.get("task"))
+            active = bool(task and task.get("reviewer") == worker["id"] and task["state"] == "reviewing"
+                          and not reported and not unreviewed_reason(state, task))
+            return active, task if active else None
+        if role == "lead":
+            spec = (state.get("specs") or {}).get(worker.get("spec"))
+            active = bool(spec and spec.get("lead") == worker["id"] and spec["state"] == "writing"
+                          and not spec.get("fix") and not reported)
+            return active, spec if active else None
+        if role == "devops":
+            entry = state["devops"].get(worker["plan"]) or {}
+            if entry.get("worker") != worker["id"]:
+                return False, None
+            merging = next((t for t in state["tasks"].values()
+                            if t["state"] == "merging" and t.get("devops") == worker["id"]), None)
+            if merging:
+                return True, merging
+            pipe_fix = next((t for t in state["tasks"].values()
+                             if t.get("kind") == "pipeline" and t["state"] == "implementing"
+                             and t.get("implementer") == worker["id"] and not t.get("fix") and not reported), None)
+            if pipe_fix:
+                return True, pipe_fix
+            pipe_wait = next((t for t in state["tasks"].values()
+                              if t["plan"] == worker["plan"] and t["state"] == "pipeline_wait"
+                              and not t.get("waitingOn")), None)
+            if pipe_wait:
+                return True, pipe_wait
+            if entry.get("state") == "working" and not reported:
+                return True, None
+        return False, None
+
+    def restart_workers_for_pick(self, config, state, role, lists, task=None):
+        """After a pick change on an active binding, replace each working worker of `role` (and `task` if given)
+        whose effective model or effort changed. Branch-writing roles save first; reviewer and lead replace at once."""
+        if state["control"] != "active" or role not in ROLES:
+            return []
+        restarting = []
+        for worker in sorted(state["workers"].values(), key=lambda w: int(w["id"][1:])):
+            if worker["state"] != "working" or worker["role"] != role:
+                continue
+            if task is not None and worker.get("task") != task["id"]:
+                continue
+            active, item = self.model_change_item(state, worker)
+            if not active:
+                continue
+            new_model, new_effort = self.effective_worker_target(config, state, worker, item, lists)
+            if (new_model, new_effort) == (worker["model"], worker["effort"]):
+                continue
+            existing_mc = worker.get("modelChange")
+            if existing_mc and not existing_mc.get("done"):
+                existing_mc["model"], existing_mc["effort"] = new_model, new_effort
+                continue
+            task_name = item["task"] if item and role != "lead" else worker["plan"]
+            restarting.append({
+                "id": worker["id"], "role": role, "task": task_name,
+                "oldModel": worker["model"], "oldEffort": worker["effort"],
+                "newModel": new_model, "newEffort": new_effort,
+            })
+            role_name = NAMES.get(role, role)
+            of_what = f"{item['task']} ({item['plan']})" if item and role != "lead" else f"plan {worker['plan']}"
+            if role in (*AUTHORS, "devops"):
+                if worker.get("quiet"):
+                    worker["quiet"]["acted"] = True
+                if worker.get("wait"):
+                    worker["wait"]["move"] = False
+                moved_call = (worker.get("movedOn") or {}).get("call")
+                if moved_call and moved_call in state["calls"]:
+                    del state["calls"][moved_call]
+                if worker.get("childThreadId"):
+                    call_id = self.send(state, worker, "save",
+                                        save_message(config, worker, item, new_model, new_effort), mode="restart")
+                    requested = now()
+                    deadline = (instant(requested) + timedelta(minutes=SAVE_MINUTES)).isoformat(timespec="seconds")
+                    worker["modelChange"] = {
+                        "call": call_id, "taskId": (worker["taskIds"] or [None])[-1],
+                        "requestedAt": requested, "deadline": deadline,
+                        "model": new_model, "effort": new_effort,
+                    }
+                    state["tell"].append(
+                        f"Restarting the {role_name} of {of_what} on {new_model} ({new_effort}) after it saves its work.")
+                else:
+                    requested = now()
+                    worker["modelChange"] = {
+                        "requestedAt": requested, "deadline": requested,
+                        "model": new_model, "effort": new_effort, "saved": True,
+                    }
+                    state["tell"].append(f"Restarting the {role_name} of {of_what} on {new_model} ({new_effort}).")
+                    self.model_change_over(state, worker, saved=True, reason="immediate")
+            elif role == "reviewer":
+                state["tell"].append(f"Restarting the {role_name} of {of_what} on {new_model} ({new_effort}).")
+                self.retire(state, worker, "model changed")
+                self.move(item, "review_needed", "model changed")
+            else:  # lead
+                state["tell"].append(f"Restarting the {role_name} of {of_what} on {new_model} ({new_effort}).")
+                self._reset_lead(state, item, "model changed", clear_quiet=False)
+                self.move(item, "waiting", "model changed")
+        return restarting
+
+    @staticmethod
+    def model_change_due(worker, at=None):
+        """Whether a branch-writing worker asked to save for a model change is ready to be replaced now."""
+        mc = worker.get("modelChange")
+        if not mc or mc.get("done") or worker["state"] == "cancelled":
+            return False
+        if mc.get("saved"):
+            return True
+        end = worker.get("ended") or {}
+        if end and not end.get("seen"):
+            return True
+        deadline = instant(mc.get("deadline"))
+        current = at or instant(now())
+        return bool(deadline and current and current >= deadline)
+
+    def model_change_over(self, state, worker, saved=False, reason="timeout"):
+        """Cancel a worker asked to save for a model change and hand its work back through the existing replace
+        paths, without counting a quiet spell, quota stop, review round, nudge, or block."""
+        mc = worker.get("modelChange") or {}
+        if mc.get("done"):
+            return
+        mc["done"] = True
+        role = worker["role"]
+        active, item = self.model_change_item(state, worker)
+        if not active and not saved:
+            if mc.get("call") in state["calls"]:
+                del state["calls"][mc["call"]]
+            return
+        if not active and saved:
+            item = self.owing(state, worker) or (state["tasks"].get(worker.get("task")) if role in AUTHORS else None)
+        self.retire(state, worker, "model changed")
+        why = "model changed"
+        if role == "devops":
+            if item and item["state"] == "merging":
+                self.devops_back(state, worker["plan"], item, why)
+            else:
+                self.devops_back(state, worker["plan"], None, why)
+        elif item and item["state"] == "implementing":
+            self.move(item, "waiting", why)
+        if not saved:
+            label, _ = worker_label(state, worker)
+            if reason == "timeout":
+                state["tell"].append(
+                    f"{label} did not save its work within {SAVE_MINUTES} minutes, so it was replaced on "
+                    f"{mc['model']} ({mc['effort']}); its unsaved work may be lost.")
+            else:
+                state["tell"].append(
+                    f"{label} ended without saving its work, so it was replaced on "
+                    f"{mc['model']} ({mc['effort']}); its unsaved work may be lost.")
 
     @staticmethod
     def apply_lead(config, state, req):
@@ -2238,8 +2481,14 @@ class Flow:
                   if (w.get("movedOn") or {}).get("call") in state["calls"]}
         gone = answered({*due.values(), *unmade})
         moving = {worker_id for worker_id, request in due.items() if request not in gone}
-        for worker in state["workers"].values():  # Quota-stopped and quiet workers whose work goes back to start anew.
-            if (worker.get("ended") or {}).get("quota") and not worker["ended"].get("seen") and worker["state"] != "cancelled":
+        for worker in state["workers"].values():  # Quota-stopped, model-change and quiet workers whose work goes back.
+            if self.model_change_due(worker):
+                active, item = self.model_change_item(state, worker)
+                if active or (worker.get("modelChange") or {}).get("saved"):
+                    task = item or self.owing(state, worker)
+                    if task or worker["role"] == "devops":
+                        back.add((worker["role"], task and task["id"]))
+            elif (worker.get("ended") or {}).get("quota") and not worker["ended"].get("seen") and worker["state"] != "cancelled":
                 task = self.owing(state, worker)
                 if task or worker["role"] == "devops":
                     back.add((worker["role"], task and task["id"]))
@@ -2280,7 +2529,7 @@ class Flow:
                 except github.Failed as error:  # Waits for the next wake.
                     health.failed(self.path.parent, "github", error)
             reviews = [t_id for t_id in review_tasks if t_id not in auto_approve]
-            merges = any(role == "devops" for role, _ in back) or any(
+            merges = any(role == "devops" for role, _ in back) or bool(state.get("devopsSaved")) or any(
                 devops_on(state, name) and state["devops"].get(name, {}).get("state", "none") == "none"
                 and any(t["plan"] == name and task_devops(state, t)
                         and (t["state"] in {"approved", "confirmed", "ci_failed"} or t["id"] in auto_approved)
@@ -2323,6 +2572,10 @@ class Flow:
                     self.settle(state, worker, waits)
             for worker in state["workers"].values():
                 self.restart_over(state, worker, gone)
+            for worker in list(state["workers"].values()):
+                if self.model_change_due(worker):
+                    mc = worker["modelChange"]
+                    self.model_change_over(state, worker, saved=bool(mc.get("saved")), reason="timeout")
             for worker in state["workers"].values():  # Before the quiet rule: a worker moved on is not replaced.
                 if self.wait_due(worker) and worker["id"] in moving:
                     self.move_on(state, worker)
@@ -2428,6 +2681,8 @@ class Flow:
                         worker["state"] = "cancelled"
                     if (worker.get("movedOn") or {}).get("call") == call["call"]:
                         self.interrupted(worker, bool(item.get("taskId")))
+                    if (worker.get("modelChange") or {}).get("call") == call["call"]:
+                        self.interrupted(worker, bool(item.get("taskId")), key="modelChange")
                 recorded.append(call["call"])
             summary = self.stop_summary(state)
             told += [summary] if summary else []
@@ -2452,7 +2707,7 @@ class Flow:
         def change(config, state):
             for worker in state["workers"].values():
                 if run in worker["taskIds"]:
-                    if worker.get("stopCancelled"):
+                    if worker.get("stopCancelled") or (worker.get("modelChange") and worker["state"] == "cancelled"):
                         return {"worker": worker["id"], "new": False}
                     if until and not passed(until):
                         learn(config, state, worker, until, account)
@@ -2529,6 +2784,16 @@ class Flow:
             return {"task": task["id"], "state": task["state"]}
         return self.transact(project, change, "restart")
 
+    def _reset_lead(self, state, spec, reason, clear_quiet=False):
+        """Retire a spec's current lead and clear transient block/fix fields before starting a replacement lead."""
+        old = state["workers"].get(spec.get("blockedWorker") or spec.get("lead"))
+        if old:
+            self.retire(state, old, reason)
+        if clear_quiet:
+            uncount(spec, "lead")
+        for key in ("blockedFrom", "blockedWorker", "fix"):  # The new lead's brief holds the user's answers.
+            spec.pop(key, None)
+
     def restart_lead(self, project, name):
         """A new lead takes over a spec that is being written or is blocked, told the earlier draft and answers."""
         config, state = self.load(project)
@@ -2542,12 +2807,7 @@ class Flow:
             require(spec, f"Plan {name} has no spec")
             require(spec["state"] in {"writing", "blocked"}, f"The spec of plan {name} is {spec['state']}; no lead of it "
                                                             "can be restarted")
-            old = state["workers"].get(spec.get("blockedWorker") or spec.get("lead"))
-            if old:
-                self.retire(state, old, "restarted on the user's word")
-            uncount(spec, "lead")
-            for key in ("blockedFrom", "blockedWorker", "fix"):  # The new lead's brief holds the user's answers.
-                spec.pop(key, None)
+            self._reset_lead(state, spec, "restarted on the user's word", clear_quiet=True)
             self.start_lead(config, state, spec, advice)
             return {"spec": name, "state": spec["state"]}
         return self.transact(project, change, "restart")
@@ -2591,6 +2851,9 @@ class Flow:
         if worker["state"] == "cancelled":
             return
         worker["state"] = "idle"
+        if worker.get("modelChange") and not worker["modelChange"].get("done"):
+            self.model_change_over(state, worker, saved=bool(worker["modelChange"].get("saved")), reason="ended")
+            return
         task = self.owing(state, worker)
         if worker["ended"].get("quota") and (task or worker["role"] == "devops"):
             key = (worker["role"], task["id"]) if task else None
@@ -2848,7 +3111,7 @@ class Flow:
         once. Returns whether the orchestrator still needs the watcher's message for it, and the message."""
         def change(config, state):
             worker = state["workers"].get(worker_id)
-            if not worker or worker["state"] != "working":
+            if not worker or worker["state"] != "working" or worker.get("modelChange"):
                 return {"send": False}
             label, task = worker_label(state, worker)
             if (worker.get("quiet") or {}).get("since") != since:
@@ -2867,7 +3130,8 @@ class Flow:
     def quiet_due(worker):
         """Whether this worker's quiet spell waits for `next` to deal with it."""
         spell = worker.get("quiet") or {}
-        return bool(spell.get("replace")) and not spell.get("acted") and worker["state"] == "working"
+        return bool(spell.get("replace")) and not spell.get("acted") and worker["state"] == "working" \
+            and not worker.get("modelChange")
 
     def quiet_act(self, state, worker, task):
         """What a quiet spell of this worker does without the user: "replace" it the first time for its work, "block" its
@@ -2921,7 +3185,8 @@ class Flow:
         once. Returns whether the orchestrator still needs the watcher's message for it, and the message."""
         def change(config, state):
             worker = state["workers"].get(worker_id)
-            if not worker or worker["state"] != "working" or (worker.get("job") or {}).get("movedOn"):
+            if not worker or worker["state"] != "working" or (worker.get("job") or {}).get("movedOn") \
+                    or worker.get("modelChange"):
                 return {"send": False}
             label, task = worker_label(state, worker)
             what = APPROVALS.get(kind, "a request")
@@ -2959,7 +3224,7 @@ class Flow:
         """Whether this worker's wait for an approval waits for `next` to move it on. A run that ended first is not."""
         wait, end = worker.get("wait") or {}, worker.get("ended") or {}
         return bool(wait.get("move")) and not wait.get("acted") and worker["state"] == "working" \
-            and bool(worker.get("childThreadId")) and not (end and not end.get("seen"))
+            and not worker.get("modelChange") and bool(worker.get("childThreadId")) and not (end and not end.get("seen"))
 
     def move_on(self, state, worker):
         """The worker waited WAIT_MINUTES for an approval the user, away, did not give. The orchestrator cannot answer
@@ -2998,11 +3263,11 @@ class Flow:
             del state["calls"][mark["call"]]
 
     @staticmethod
-    def interrupted(worker, new_task):
-        """The orchestrator made the restart that moved this worker on. With a new T3 task, the interrupted turn's end
-        is an older run's and means nothing. Without one, an end of the task that was running is taken as that
-        interrupted turn's: one recorded already is dropped, and the next to come is not recorded (interrupt_end)."""
-        mark = worker["movedOn"]
+    def interrupted(worker, new_task, key="movedOn"):
+        """The orchestrator made a restart-mode send that interrupted this worker's turn. With a new T3 task, the
+        interrupted turn's end is an older run's and means nothing. Without one, an end of the task that was running is
+        taken as that interrupted turn's: one recorded already is dropped, and the next to come is not recorded."""
+        mark = worker[key]
         mark["made"] = True
         end = worker.get("ended") or {}
         if not new_task and end.get("taskId") == mark["taskId"] and not end.get("seen"):
@@ -3010,17 +3275,20 @@ class Flow:
 
     @staticmethod
     def interrupt_end(worker, run, at):
-        """Whether this end of T3 task `run` is that of the turn the workflow interrupted to move the worker on: the
-        first end of the task that ran then, once the restart was made, and that same notice read again (written by
-        `at`). Its work is not handed back for it and nobody replaces it. Any later end of the task is the worker's."""
-        mark = worker.get("movedOn") or {}
-        if not mark.get("made") or mark.get("taskId") != run:
-            return False
-        if not mark.get("ended"):
-            mark["ended"] = at or now()
-            return True
-        moment, seen = instant(at), instant(mark["ended"])
-        return bool(moment and seen and moment <= seen)
+        """Whether this end of T3 task `run` is that of a turn the workflow interrupted (move-on or model-change save):
+        the first end of the task that ran then, once the restart was made, and that same notice read again (written by
+        `at`). Any later end of the task is the worker's."""
+        for key in ("movedOn", "modelChange"):
+            mark = worker.get(key) or {}
+            if not mark.get("made") or mark.get("taskId") != run:
+                continue
+            if not mark.get("ended"):
+                mark["ended"] = at or now()
+                return True
+            moment, seen = instant(at), instant(mark["ended"])
+            if moment and seen and moment <= seen:
+                return True
+        return False
 
     def status(self, project, req):
         """The binding at a glance. `worktrees` (only when there is something to say) counts the workers' worktrees the
@@ -3322,16 +3590,22 @@ class Flow:
         if any(t["state"] == "merging" for t in state["tasks"].values()):
             return
         for name, plan in state["plans"].items():
-            if not devops_on(state, name) or not any(
+            saved_branch = (state.get("devopsSaved") or {}).get(name)
+            if not devops_on(state, name) or (not saved_branch and not any(
                     t["plan"] == name and task_devops(state, t) and t["state"] in {"confirmed", "ci_failed"}
-                    for t in state["tasks"].values()):
+                    for t in state["tasks"].values())):
                 continue
             entry = state["devops"].setdefault(name, {"worker": None, "state": "none"})
             if entry["state"] == "none" and not held(entry, name):
+                if state.get("devopsSaved"):
+                    state["devopsSaved"].pop(name, None)
+                    if not state["devopsSaved"]:
+                        state.pop("devopsSaved", None)
                 worker = self.add_worker(config, state, "devops", name, None, choice)
                 worker["job"] = {"kind": "devops", "reported": False, "nudged": 0}
                 entry.update(worker=worker["id"], state="working")
-                self.delegate(config, state, worker, f"DevOps: {name}", "general", "worktree", devops_brief(config, name, worker))
+                self.delegate(config, state, worker, f"DevOps: {name}", "general", "worktree",
+                              devops_brief(config, name, worker, saved_branch=saved_branch))
             elif entry["state"] == "idle":
                 worker = state["workers"][entry["worker"]]
                 if worker["childThreadId"]:
@@ -3348,7 +3622,7 @@ class Flow:
         require(not worker.get("stopCancelled"), "This worker was cancelled when the workflow stopped; end your turn")
         handler = {"pr": self.pr, "stuck": self.stuck, "waits": self.waits, "review": self.review, "take": self.take,
                    "update": self.update, "merge": self.merge, "failed": self.failed, "pipeline": self.pipeline,
-                   "protect": self.protect, "submit": self.submit, "unchanged": self.unchanged}.get(command)
+                   "protect": self.protect, "submit": self.submit, "unchanged": self.unchanged, "saved": self.saved}.get(command)
         require(handler, f"{command} is not available yet")
         if command == "unchanged":
             require(worker["role"] == "docs", "Only a docs worker runs unchanged")
@@ -3358,6 +3632,8 @@ class Flow:
             require(worker["role"] == "lead", "Only a lead runs submit")
         if command == "waits":
             require(worker["role"] == "implementer", "Only an implementer runs waits")
+        if command == "saved":
+            require(worker["role"] in (*AUTHORS, "devops"), "Only an implementer, docs worker or DevOps runs saved")
         return handler(project, worker, args)
 
     def find_worker(self, worker_id, token):
@@ -3469,6 +3745,7 @@ class Flow:
             require(task["rev"] == rev, "The task changed while the checks ran; run this again")
             task.update(pr=pr["number"], url=pr["url"], head=pr["head"], branch=pr["branch"], files=pr["files"],
                         worktree=tree, evidence=evidence, size=pr_size(pr, task.get("size")))
+            task.pop("savedBranch", None)
             state["workers"][worker["id"]].update(path=tree)
             self.reported(state, worker, task)
             if reason:  # Nobody reviewed it, so it adds no review: the record counts no review round for it.
@@ -3496,6 +3773,51 @@ class Flow:
             self.move(task, "blocked", f"the {NAMES.get(worker['role'], worker['role'])} is stuck")
             return {"state": "blocked", "next": "Your question goes to the user; the answer comes as a follow-up. End your turn."}
         return self.transact(project, change, "stuck")
+
+    def saved(self, project, worker, args):
+        """A branch-writing worker pushed its work after a model change: verify the branch on GitHub, record it on the
+        task, and mark the worker ready to hand over."""
+        config, state = self.load(project)
+        me = state["workers"].get(worker["id"]) or {}
+        mc = me.get("modelChange")
+        require(mc and not mc.get("done") and me.get("state") != "cancelled",
+                "You were not asked to save for a model change; continue your job or end your turn")
+        raw_branch = args.get("branch")
+        if worker["role"] in AUTHORS:
+            branch = text(raw_branch, "--branch (the pushed branch holding your work)")
+        else:
+            branch = text(raw_branch, "--branch") if raw_branch is not None else None
+        if branch is not None:
+            require(branch != config["branch"],
+                    f"Push your work to your own branch, not {config['branch']}, then run worker saved --branch <branch>")
+            gh = self.hub_for(config["github"]["repo"])
+            require(gh.branch_exists(branch),
+                    f"Branch {branch} was not found on {config['github']['repo']}. Commit your work, run "
+                    f"git push -u origin HEAD, then run worker saved --branch {branch} again.")
+
+        def change(config, state):
+            current = state["workers"][worker["id"]]
+            current_mc = current.get("modelChange")
+            require(current_mc and not current_mc.get("done") and current["state"] != "cancelled",
+                    "You were not asked to save for a model change; end your turn")
+            if branch is not None:
+                if current["role"] in AUTHORS:
+                    task = state["tasks"].get(current.get("task"))
+                    if task:
+                        task["savedBranch"] = branch
+                else:
+                    pipe_fix = next((t for t in state["tasks"].values()
+                                     if t.get("kind") == "pipeline" and t["state"] == "implementing"
+                                     and t.get("implementer") == current["id"]), None)
+                    if pipe_fix:
+                        pipe_fix["savedBranch"] = branch
+                    state.setdefault("devopsSaved", {})[current["plan"]] = branch
+            current_mc["saved"] = True
+            current_mc["branch"] = branch
+            current_mc["savedAt"] = now()
+            return {"saved": True, **({"branch": branch} if branch else {}),
+                    "next": "Your work is saved. A new worker on the new model takes over now. End your turn."}
+        return self.transact(project, change, "saved")
 
     def unchanged(self, project, worker, args):
         """The docs worker found nothing to update: its task ends with no PR, and its plan may finish."""
@@ -4140,6 +4462,32 @@ class Flow:
             return {"key": key}
         return self.transact(project, change, "late_woken")
 
+    def save_wake(self, project, now=None):
+        """The watcher's check: whether the orchestrator should run `next` because a worker asked to save for a model
+        change did not run `worker saved` within SAVE_MINUTES. Once per set of timed-out workers."""
+        config, state = self.load(project)
+        current = now or datetime.now(timezone.utc)
+        due = sorted(
+            f"{w['id']}@{w['modelChange']['deadline']}"
+            for w in state["workers"].values()
+            if w["state"] != "cancelled" and (w.get("modelChange") or {}).get("deadline")
+            and not w["modelChange"].get("done") and not w["modelChange"].get("saved")
+            and instant(w["modelChange"]["deadline"]) is not None
+            and current >= instant(w["modelChange"]["deadline"])
+        )
+        key = ",".join(due)
+        if state["control"] != "active" or not due or state.get("saveWoken") == key:
+            return {"send": False}
+        return {"send": True, "key": key, "message": (
+            f"use t3 workflow: a worker did not save its work within {SAVE_MINUTES} minutes after a model change. "
+            f"Run t3-workflow '{{\"op\":\"next\"}}' and tell the user.")}
+
+    def save_woken(self, project, key):
+        def change(config, state):
+            state["saveWoken"] = key
+            return {"key": key}
+        return self.transact(project, change, "save_woken")
+
     def failed(self, project, worker, args):
         cause = args.get("cause")
         require(cause in {"task", "pipeline"}, "--cause is task (the change broke CI) or pipeline (CI itself broke)")
@@ -4529,17 +4877,53 @@ def note_lines(task):
     ]
 
 
+def save_message(config, worker, item, new_model, new_effort):
+    """The restart-mode follow-up asking a branch-writing worker to save and hand over after a model change."""
+    me = f"--worker {worker['id']} --token {worker['token']}"
+    if worker["role"] == "devops":
+        return "\n".join([
+            f"The user changed your model to {new_model} ({new_effort}). Stop your current work and hand over now.",
+            "If you have uncommitted work on a branch of your own, commit all of it now (even unfinished: a "
+            "work-in-progress commit is fine), push your branch (git push -u origin HEAD), and run: "
+            + command("worker", "saved", me, "--branch", "<branch>"),
+            "If you have no branch of your own, run: " + command("worker", "saved", me),
+            "Then end your turn without doing anything else.",
+        ])
+    branch_hint = (f"Push to PR #{item['pr']}'s branch ({item['branch']}: git push origin HEAD:{item['branch']})"
+                   if item and item.get("pr") and item.get("branch")
+                   else "Push your branch (git push -u origin HEAD)")
+    branch_arg = item["branch"] if item and item.get("pr") and item.get("branch") else "<branch>"
+    return "\n".join([
+        f"The user changed your model to {new_model} ({new_effort}). Stop your current work and hand over now.",
+        f"Commit all your work now, even if unfinished (a work-in-progress commit is fine). {branch_hint}.",
+        "Then run: " + command("worker", "saved", me, "--branch", branch_arg),
+        "Then end your turn without doing anything else.",
+    ])
+
+
 def implementer_brief(config, state, task, worker):
     branch = config["branch"]
     me = f"--worker {worker['id']} --token {worker['token']}"
+    saved = task.get("savedBranch")
     if task.get("pr"):  # A restart: the work so far is on the PR's branch, and why it came back, if it did.
         came_back = (f" It came back because: {task['returned']} Read its comments (gh pr view {task['pr']} --comments) "
                      "and make sure that is done." if task.get("returned") else "")
+        saved_para = ([f"A previous worker's pushed work is on branch {saved}; fetch it, check it out, and continue "
+                       f"from it on PR #{task['pr']}."] if saved else [])
         start = (f"PR #{task['pr']} already holds this task's work on branch {task['branch']}. Continue it: "
                  f"git fetch origin {task['branch']} && git reset --hard origin/{task['branch']}.{came_back}",
                  f"When the work is done: commit and git push origin HEAD:{task['branch']}.")
+    elif saved:
+        extra = f" {task['returned']}" if task.get("returned") else ""
+        saved_para = []
+        start = (f"A previous worker's pushed work is on branch {saved}; fetch it, check it out, and continue from it "
+                 f"(git fetch origin {saved} && git reset --hard origin/{saved}).{extra}",
+                 f"When the work is done: commit, git push -u origin HEAD, then gh pr create --base {branch} "
+                 f"--title \"{task['plan']}: {task['task']}\" with a body saying what changed, why, and how you checked it, "
+                 f"and a Decisions section.")
     else:
         extra = f" {task['returned']}" if task.get("returned") else ""
+        saved_para = []
         start = (f"Your checkout is new. Start with: git fetch origin {branch} && git reset --hard origin/{branch}{extra}",
                  f"When the work is done: commit, git push -u origin HEAD, then gh pr create --base {branch} "
                  f"--title \"{task['plan']}: {task['task']}\" with a body saying what changed, why, and how you checked it, "
@@ -4570,6 +4954,7 @@ def implementer_brief(config, state, task, worker):
         f"Paths you may change: {', '.join(task['owns'])}.",
         *unlinked_lines(task, implementer=True),
         start[0],
+        *saved_para,
         f"Keep this checkout's branch name. Never push to {branch}, never force-push, never merge.",
         *ci_off,
         start[1],
@@ -4580,6 +4965,7 @@ def implementer_brief(config, state, task, worker):
         "When it succeeds, end your turn.",
         *filter(None, [task.get("kind") != "docs" and waits_line(state, task, me)]),
         f"If you cannot go on for another reason, run {command('worker', 'stuck', me, '--why', QUESTION)} and end your turn.",
+        f"If told the user changed your model, commit and push your work, run {command('worker', 'saved', me, '--branch', '<branch>')}, and end your turn.",
     ])
 
 
@@ -4653,15 +5039,19 @@ def owned(path, owns):
     return any(o in {".", "./", "*"} or path == o.rstrip("/") or path.startswith(o.rstrip("/") + "/") for o in owns)
 
 
-def devops_brief(config, plan, worker):
+def devops_brief(config, plan, worker, saved_branch=None):
     me = f"--worker {worker['id']} --token {worker['token']}"
+    saved_lines = ([f"A previous worker's pushed work is on branch {saved_branch}; fetch it, check it out, and "
+                    f"continue from it (git fetch origin {saved_branch} && git reset --hard origin/{saved_branch})."]
+                   if saved_branch else [])
     return "\n".join([
         f"You are the DevOps worker for plan {plan} of {config['github']['repo']} in the t3 workflow. "
         f"First read {slash(ROOT / 'references' / 'devops.md')}.",
         f"You merge confirmed pull requests into {config['branch']}, one per turn, and you own the CI workflows and repo settings.",
+        *saved_lines,
         f"Start with: {command('worker', 'take', me)}",
         "It gives you one job, or tells you to end your turn. Follow devops.md for the job, then end your turn.",
-        f"Your other commands: {command('worker', '<update|merge|failed|pipeline|protect>', me, '...')}",
+        f"Your other commands: {command('worker', '<update|merge|failed|pipeline|protect|saved>', me, '...')}",
     ])
 
 

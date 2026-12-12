@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import time
+from urllib import parse
 
 DEADLINE = 60  # Seconds for one gh call.
 REVIEW_CONTEXT = "t3/review"
@@ -212,6 +213,16 @@ class GitHub:
     def label(self, number, name):
         """Attach a label to PR #number (GitHub creates the label automatically if it does not exist yet)."""
         self.api("POST", f"repos/{self.repo}/issues/{number}/labels", {"labels": [name]})
+
+    def branch_exists(self, branch):
+        """Whether branch exists on GitHub."""
+        try:
+            self.api("GET", f"repos/{self.repo}/branches/{parse.quote(branch, safe='/')}")
+            return True
+        except Failed as error:
+            if error.status == 404:
+                return False
+            raise
 
     def trigger_ci(self, branch, workflow="ci.yml"):
         """Trigger CI once on branch when CI is turned back on. Tries workflow_dispatch on ci.yml first; falls back

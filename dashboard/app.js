@@ -1107,6 +1107,7 @@
       const box = el("div", { class: "preview-project" });
       box.appendChild(el("p", { class: "preview-project-name" }, bdiAuto(projectName(proj.projectId))));
       const list = el("ul", { class: "preview-list" });
+      const restartingIds = new Set();
 
       if (!Array.isArray(entry.results)) {
         anyRefused = true;
@@ -1127,6 +1128,11 @@
           const row = el("li", { class: "preview-item" });
           if (r.ok) {
             validCount += 1;
+            if (Array.isArray(r.restarting)) {
+              for (const w of r.restarting) {
+                if (w && w.id) restartingIds.add(w.id);
+              }
+            }
             row.appendChild(
               el("div", { class: "preview-item-row" }, [
                 el("span", { class: "badge badge-active", text: t("save.willApply") }),
@@ -1153,6 +1159,9 @@
       }
 
       box.appendChild(list);
+      if (restartingIds.size > 0) {
+        box.appendChild(el("p", { class: "preview-restart-note", text: tp("save.restartingWorkers", restartingIds.size) }));
+      }
       body.appendChild(box);
     });
 
