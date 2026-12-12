@@ -1,0 +1,152 @@
+// Loaded only in a temporary copy of the dashboard by test_dashboard_pages.py.
+(async function () {
+  "use strict";
+  const find = (selector) => document.querySelector(selector);
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  async function until(ready, message) {
+    for (let i = 0; i < 200; i++) {
+      if (ready()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(message);
+  }
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const projectKey = "t3wf-dashboard-project";
+  localStorage.setItem(projectKey, "proj-shop");
+  document.documentElement.lang = "en";
+  document.documentElement.dataset.theme = "dark";
+
+  // Drive the real interval callback without depending on wall-clock timing.
+  let poll, period;
+  window.setInterval = (callback, ms) => {
+    poll = callback;
+    period = ms;
+    return 1;
+  };
+  window.clearInterval = () => { poll = null; };
+  function hide(hidden) {
+    Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+  function choose(id) {
+    const select = find("#flow-project");
+    select.value = id;
+    select.dispatchEvent(new Event("change"));
+  }
+  const request = window.fetch;
+  const calls = [];
+  let snapshot, hold, single = false;
+  window.fetch = async (path, options) => {
+    check(!options.method || options.method === "GET", "Flow must be read-only");
+    if (path.startsWith("/api/flow?")) {
+      calls.push(path);
+      if (hold) return hold;
+      if (snapshot) return Response.json(snapshot);
+    }
+    const response = await request(path, options);
+    if (single && path === "/api/state") {
+      const state = await response.json();
+      return Response.json({ ...state, projects: state.projects.slice(0, 1) });
+    }
+    return response;
+  };
+
+  await until(() => find(".flow-stages"), "Initial load");
+  const body = () => find("#flow-content").textContent;
+  check(period === 5000 && calls.join() === "/api/flow?project=proj-shop", "Only poll the remembered project");
+  check(body().includes("Add cart discount") && !body().includes("M30"), "Shop isolation");
+  check(find(".has-alert") && !find(".flow-ring") && body().includes("No lessons"), "Blocked and empty states");
+  check(!find(".flow-move") && !find(".is-changed"), "First paint is still");
+  choose("proj-app");
+  check(!body() && localStorage.getItem(projectKey) === "proj-app", "Reset and remember only the id");
+  await until(() => find(".flow-ring"), "App load");
+  check(body().includes("M30") && !body().includes("Add cart discount"), "App isolation");
+  check(!find(".flow-move") && !find(".is-changed"), "Switch is still");
+  check(document.querySelectorAll(".flow-chart rect").length === 30 && find('.flow-chart rect[height="0"]'), "Sparse chart");
+  const ring = find(".flow-ring.is-active");
+  check(getComputedStyle(ring).animationName === (reduced ? "none" : "flowRotate"), "Worker motion");
+  check(getComputedStyle(find(".flow-ring:not(.is-active)")).animationName === "none", "Idle worker");
+  find("#flow-gate summary").click();
+  const link = find("#flow-gate a");
+  check(find("#flow-gate").open && document.querySelectorAll("#flow-gate a").length === 1, "Only linked requests");
+  check(link.host === "github.com" && link.rel === "noopener noreferrer" && link.target === "_blank", "Safe link");
+  link.focus();
+  await poll();
+  check(ring.isConnected && document.activeElement === link, "Idle poll preserves focus and rings");
+
+  const left = () => find(".flow-stages section").getBoundingClientRect().left;
+  const background = () => getComputedStyle(find(".flow-stages")).backgroundColor;
+  const dark = background();
+  check(left() < 100 && document.documentElement.dir === "ltr", "English order");
+  find("#theme-btn").click();
+  check(background() !== dark && document.documentElement.dataset.theme === "light", "Light theme");
+  find("#theme-btn").click();
+  check(background() === dark, "Dark theme");
+  find("#lang-btn").click();
+  check(document.documentElement.dir === "rtl" && left() > innerWidth / 2, "Arabic order");
+  check(find("#flow-gate").textContent.includes("طلبان"), "Arabic dual");
+  find("#lang-btn").click();
+
+  const before = calls.length;
+  const tick = poll;
+  hide(true);
+  await tick();
+  check(!poll && calls.length === before, "Hidden tab does not poll");
+  snapshot = await (await request("/api/flow?project=proj-app")).json();
+  const task = snapshot.queue.shift();
+  snapshot.running.push({ ...task, step: "docs", model: "sample" });
+  snapshot.alerts.push({ ...task, kind: "ci" });
+  snapshot.shipped.total++;
+  snapshot.lessons.latest.push("<img src=x>");
+  hide(false);
+  await until(() => find(".is-new-alert"), "Refresh on show");
+  check(calls.length === before + 1 && !find(".flow-lessons img"), "Exactly one read, safe text");
+  check(!!find(".flow-move") === !reduced, "Travel follows motion preference");
+  check(find("#flow-total.is-changed") && (!reduced || find(".flow-task.is-changed")), "Counter and static highlight");
+
+  snapshot.waitingOnUser.push({ ...snapshot.running.pop(), kind: "pr", link: null });
+  snapshot.alerts.pop();
+  await poll();
+  check(find(".flow-diamond").textContent === "3" && !find(".is-new-alert"), "Gate arrival, no repeated alert");
+  check(find(reduced ? ".flow-diamond.is-changed" : ".flow-move"), "Gate feedback");
+  snapshot.waitingOnUser.pop();
+  snapshot.shipped.total++;
+  await poll();
+  check(find("#flow-total.is-changed") && find(".flow-diamond").textContent === "2", "Gate to shipped");
+  check(reduced ? !find(".flow-move") : find(".flow-move").textContent === task.id, "Merged box");
+
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  const pending = calls.length;
+  const slow = poll();
+  await poll();
+  check(calls.length === pending + 1, "No overlapping polls");
+  choose("proj-shop");
+  check(!body() && !find(".flow-move"), "Discard in-flight movement");
+  hold = snapshot = null;
+  release(Response.json({ ok: true, projectId: "proj-app" }));
+  await slow;
+  await until(() => find(".flow-stages"), "New selection after slow response");
+  check(body().includes("Add cart discount") && !find("#flow-gate").open, "No stale data or open gate");
+
+  choose("proj-docs-site");
+  await until(() => find("#flow-message").textContent.includes("Couldn’t refresh"), "Unavailable project");
+  check(!body() && !find("#flow-project").disabled, "A failed project leaves the picker usable");
+  single = true;
+  find("#reload-btn").click();
+  await until(() => find(".flow-ring"), "Single remaining project");
+  check(find("#flow-project").options.length === 1 && find("#flow-project").value === "proj-app", "Auto-select");
+  find("#nav-projects-btn").click();
+  check(find(".projects-grid") && period === 10000, "Project list and settings refresh");
+  find(".project-card a").click();
+  await until(() => find(".summary-grid"), "Single editor");
+  find(".breadcrumb").click();
+  check(find(".projects-grid"), "Projects breadcrumb");
+  find("#nav-multi-btn").click();
+  await until(() => find(".multi-picker"), "Multi editor");
+  find("#nav-flow-btn").click();
+  await until(() => find(".flow-stages"), "Return to Flow");
+  document.title = "Flow passed " + (reduced ? "reduced" : "normal");
+})().catch((error) => { document.title = "Failed " + error.message; });

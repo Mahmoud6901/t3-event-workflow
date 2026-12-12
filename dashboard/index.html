@@ -50,9 +50,9 @@
           </span>
         </a>
         <nav class="nav-pills" id="nav-pills" aria-label="Workspace views" hidden>
-          <button type="button" class="nav-pill" id="nav-board-btn">Board</button>
+          <button type="button" class="nav-pill" id="nav-flow-btn"></button>
           <button type="button" class="nav-pill" id="nav-projects-btn">Projects</button>
-          <button type="button" class="nav-pill" id="nav-multi-btn">Edit several</button>
+          <button type="button" class="nav-pill" id="nav-multi-btn"></button>
         </nav>
       </div>
 
@@ -79,6 +79,16 @@
       <div class="loading-box" id="loading-box">Loading…</div>
     </main>
   </div>
+
+  <template id="flow-ring">
+    <svg class="flow-ring" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+      <circle cx="16" cy="16" r="13" opacity=".24"/>
+      <circle cx="16" cy="16" r="13" stroke-dasharray="46 36" stroke-linecap="round"/>
+    </svg>
+  </template>
+  <template id="flow-chart">
+    <svg class="flow-chart" viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+  </template>
 
   <div class="save-bar" id="save-bar" hidden>
     <p class="save-bar-status" id="save-bar-status"></p>

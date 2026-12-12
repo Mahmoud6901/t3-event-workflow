@@ -234,8 +234,11 @@ is older. Workers that started before keep working, and each project's watcher r
 
 ## The dashboard
 
-The settings dashboard lets you view and change your workflow settings in a browser. It has one page
-per project (**Projects**) and one page to **Edit several projects** together (fields where chosen
+The dashboard opens on **Flow**, a read-only view of one project. It remembers your choice and
+refreshes every five seconds while visible. Follow queued tasks, active workers and alerts, open
+the review gate for plans and pull requests waiting on you, and see daily merges and recent lessons.
+
+To change settings, open one project under **Projects** or **Edit several projects** together (fields where chosen
 projects differ show **Mixed** and keep each project's own value unless you change them).
 
 - **Controls:** **Activate**, **Pause**, **Resume** and **Stop**. Activate, pause and resume act right

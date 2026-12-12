@@ -1,4 +1,4 @@
-// T3 event workflow settings dashboard.
+// T3 event workflow dashboard.
 // Plain JavaScript, no dependencies, talks only to this server's /api/ routes.
 (function () {
   "use strict";
@@ -12,6 +12,7 @@
   const ATTENTION_STATES = new Set(["asking", "blocked", "ci_failed"]);
   const THEME_KEY = "t3wf-dashboard-theme";
   const LANG_KEY = "t3wf-dashboard-lang";
+  const FLOW_KEY = "t3wf-dashboard-project";
   const SHORTCUT_NAME = "T3 Lineup";
   const DASHBOARD_CMD = "t3-workflow dashboard";
 
@@ -20,9 +21,10 @@
     lang: document.documentElement.lang === "ar" ? "ar" : "en",
     theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
     pluralRules: {},
-    route: { view: "home", ids: [] },
+    route: { view: "flow", ids: [] },
     currentHash: window.location.hash || "#/",
-    lastProjectId: null,
+    flowProject: null,
+    flow: null, // A fresh object for every selection, even when switching away and back.
     locked: false,
     networkError: null,
     state: null, // { t3Running, projects: [{ id, name, answered, control, error? }] }
@@ -255,13 +257,14 @@
     $("skip-link").textContent = t("app.skipToContent");
     $("brand-sub").textContent = t("app.subtitle");
     $("reload-btn-text").textContent = t("nav.reload");
+    $("reload-btn").setAttribute("aria-label", t("nav.reload"));
     $("lang-btn").textContent = t("nav.langSwitch");
     $("lang-btn").setAttribute("aria-label", t("nav.langSwitchLabel"));
 
     $("nav-pills").setAttribute("aria-label", t("nav.viewsLabel"));
-    $("nav-board-btn").textContent = t("nav.board");
+    $("nav-flow-btn").textContent = t("nav.flow");
     $("nav-projects-btn").textContent = t("nav.home");
-    $("nav-multi-btn").textContent = t("nav.multiShort");
+    $("nav-multi-btn").textContent = t("nav.multi");
 
     const themeLabel = app.theme === "dark" ? t("nav.themeToLight") : t("nav.themeToDark");
     $("theme-btn").setAttribute("aria-label", themeLabel);
@@ -287,12 +290,10 @@
     syncNavPills();
   }
 
-  function preferredBoardProjectId() {
+  function preferredFlowProjectId() {
     const projects = (app.state && app.state.projects) || [];
     if (!projects.length) return null;
-    if (app.lastProjectId && projects.some((p) => p.id === app.lastProjectId)) {
-      return app.lastProjectId;
-    }
+    if (projectMeta(app.flowProject)) return app.flowProject;
     const answering = projects.find((p) => p.answered);
     return answering ? answering.id : projects[0].id;
   }
@@ -303,14 +304,13 @@
     nav.hidden = !ready;
     if (!ready) return;
 
-    const boardBtn = $("nav-board-btn");
+    const flowBtn = $("nav-flow-btn");
     const projectsBtn = $("nav-projects-btn");
     const multiBtn = $("nav-multi-btn");
 
-    boardBtn.disabled = !preferredBoardProjectId();
-    if (app.route.view === "single") boardBtn.setAttribute("aria-current", "page");
-    else boardBtn.removeAttribute("aria-current");
-    if (app.route.view === "home") projectsBtn.setAttribute("aria-current", "page");
+    if (app.route.view === "flow") flowBtn.setAttribute("aria-current", "page");
+    else flowBtn.removeAttribute("aria-current");
+    if (app.route.view === "home" || app.route.view === "single") projectsBtn.setAttribute("aria-current", "page");
     else projectsBtn.removeAttribute("aria-current");
     if (app.route.view === "multi") multiBtn.setAttribute("aria-current", "page");
     else multiBtn.removeAttribute("aria-current");
@@ -330,8 +330,9 @@
   }
 
   // ---------- API ----------
-  async function apiGet(path) {
-    const resp = await fetch(path, { method: "GET", credentials: "same-origin", cache: "no-store" });
+  async function apiGet(path, signal) {
+    const resp = await fetch(path, { method: "GET", credentials: "same-origin", cache: "no-store", signal });
+    if (signal && signal.aborted) return null;
     if (resp.status === 403) {
       app.locked = true;
       return { locked: true, status: 403, data: null };
@@ -417,7 +418,7 @@
       }
       return { view: "multi", ids: [], explicitIds: false };
     }
-    return { view: "home", ids: [] };
+    return { view: path === "/list" ? "home" : "flow", ids: [] };
   }
 
   function multiHashFor(ids) {
@@ -1498,6 +1499,284 @@
     return el("span", { class: "settings-chevron", "aria-hidden": "true" });
   }
 
+  // ---------- Project flow ----------
+  function diffFlow(prev, next) {
+    if (!prev || prev.projectId !== next.projectId) return [];
+    const running = new Set(next.running.map((item) => item.id));
+    const gate = new Set(next.waitingOnUser.map((item) => item.id));
+    const present = new Set([...running, ...gate, ...next.queue.map((item) => item.id), ...next.alerts.map((item) => item.id)]);
+    const moves = [];
+    for (const { id } of prev.queue) {
+      if (running.has(id)) moves.push({ id, from: "queue", to: "loop" });
+    }
+    for (const { id } of prev.running) {
+      if (gate.has(id)) moves.push({ id, from: "loop", to: "gate" });
+    }
+    if (next.shipped.total > prev.shipped.total) {
+      for (const [from, items] of [["loop", prev.running], ["gate", prev.waitingOnUser]]) {
+        for (const { id } of items) {
+          // Plans can leave the gate on approval, but only tasks can merge.
+          if (!id.startsWith("spec:") && !present.has(id)) moves.push({ id, from, to: "shipped" });
+        }
+      }
+    }
+    return moves;
+  }
+
+  function resetFlow() {
+    if (app.flow) app.flow.controller.abort();
+    app.flow = null;
+  }
+
+  function selectFlowProject(id) {
+    resetFlow();
+    app.flowProject = id;
+    try {
+      localStorage.setItem(FLOW_KEY, id);
+    } catch (e) {}
+    app.flow = { id, controller: new AbortController(), data: null, unavailable: false };
+    $("flow-content").replaceChildren();
+    $("flow-message").textContent = t("nav.loading");
+    quietRefresh(true);
+  }
+
+  function renderFlow() {
+    $("save-bar").hidden = true;
+    const picker = el("select", {
+      id: "flow-project", class: "select",
+      onchange: (event) => selectFlowProject(event.target.value),
+    }, app.state.projects.map((p) => el("option", { value: p.id, text: p.name, dir: "auto" })));
+    picker.value = preferredFlowProjectId();
+    $("main").replaceChildren(
+      el("div", { class: "page-head flow-head" }, [
+        el("h1", { class: "page-title", text: t("flow.title") }),
+        el("label", { class: "flow-picker" }, [t("source.project"), picker]),
+      ]),
+      el("p", { id: "flow-message", role: "status" }),
+      el("div", { id: "flow-content" })
+    );
+    if (!app.flow) {
+      selectFlowProject(picker.value);
+    } else {
+      // Language changes redraw the same snapshot without replaying moves.
+      if (app.flow.data) drawFlow(app.flow.data, null);
+      if (app.flow.unavailable) $("flow-message").textContent = t("flow.unavailable");
+      else if (!app.flow.data) $("flow-message").textContent = t("nav.loading");
+    }
+  }
+
+  async function refreshFlow(selection) {
+    let result;
+    try {
+      result = await apiGet("/api/flow?project=" + encodeURIComponent(selection.id), selection.controller.signal);
+    } catch (e) {
+      // Keep the last good snapshot until the next successful poll.
+    }
+    if (app.flow !== selection) return;
+    if (app.locked) {
+      resetFlow();
+      render();
+      return;
+    }
+    if (document.hidden) return;
+    const data = result && result.data;
+    selection.unavailable = !(result && result.ok && data && data.ok && data.projectId === selection.id);
+    if (selection.unavailable) {
+      $("flow-message").textContent = t("flow.unavailable");
+      return;
+    }
+    $("flow-message").textContent = "";
+    const day = new Date().toISOString().slice(0, 10);
+    // Leave unchanged DOM (including focus and spinning rings) alone between polls.
+    if (day !== selection.day || JSON.stringify(data) !== JSON.stringify(selection.data)) {
+      drawFlow(data, selection.data);
+      selection.data = data;
+      selection.day = day;
+    }
+    app.loadedAt = new Date();
+    updateLoadedAt();
+  }
+
+  function flowTask(item, alerts, prev) {
+    const type = { bug: t("flow.bug"), feature: t("flow.feature"), ask: t("flow.ask"), task: t("source.task") };
+    const steps = {
+      leadNote: t("flow.note"), implementer: t("flow.build"), reviewerChecks: t("flow.review"),
+      devops: t("role.devops"), docs: t("tasks.kindDocs"),
+    };
+    const body = el("div", { class: "flow-task-body" }, [
+      el("div", { class: "flow-meta" }, [type[item.type], bdiLtr(item.id)]),
+      bdiAuto(item.title),
+    ]);
+    const row = el("li", { class: "flow-task", "data-flow-task": item.id });
+    if (item.step) {
+      const ring = $("flow-ring").content.firstElementChild.cloneNode(true);
+      const active = item.model !== null;
+      if (active) ring.classList.add("is-active");
+      row.appendChild(ring);
+      body.appendChild(el("div", { class: "flow-step" }, [
+        el("strong", { text: steps[item.step] }),
+        active ? el("span", { class: "sr-only", text: t("tasks.workerRunning") }) : null,
+        active ? bdiLtr(item.model) : t("flow.noWorker"),
+      ]));
+    }
+    if (alerts.length) {
+      const labels = { ci: t("tasks.state.ci_failed"), checks: t("flow.checks"), blocked: t("tasks.state.blocked") };
+      row.classList.add("has-alert");
+      if (prev && alerts.some((a) => !prev.alerts.some((old) => old.id === item.id && old.kind === a.kind))) {
+        row.classList.add("is-new-alert");
+      }
+      body.appendChild(el("div", { class: "flow-alert" }, [
+        el("strong", { text: t("flow.alert") }), " · ", alerts.map((a) => labels[a.kind]).join(" · "),
+      ]));
+    }
+    row.appendChild(body);
+    return row;
+  }
+
+  function flowGate(items) {
+    const list = el("ul", { class: "flow-list" });
+    for (const item of items) {
+      let title = bdiAuto(item.title);
+      if (item.link) {
+        try {
+          const url = new URL(item.link);
+          if (url.protocol === "https:" && url.host === "github.com") {
+            title = el("a", {
+              href: url.href, target: "_blank", rel: "noopener noreferrer", "data-focus-id": "gate:" + item.id,
+            }, title);
+          }
+        } catch (e) {
+          // An invalid link still leaves a readable request.
+        }
+      }
+      list.appendChild(el("li", { class: "flow-task" }, el("div", null, [
+        el("div", { class: "flow-meta", text: item.kind === "plan" ? t("flow.plan") : t("flow.pr") }),
+        title,
+      ])));
+    }
+    const count = items.length;
+    return el("details", { id: "flow-gate", open: $("flow-gate")?.open }, [
+      el("summary", { "data-focus-id": "gate" }, [
+        el("span", { class: "flow-diamond", "aria-hidden": "true", text: count }),
+        el("span", { class: "sr-only", text: tp("flow.waiting", count) }),
+        el("span", { class: "flow-open", text: t("flow.open") }),
+        el("span", { class: "flow-close", text: t("flow.close") }),
+      ]),
+      count ? list : el("p", { class: "card-note", text: t("flow.emptyGate") }),
+    ]);
+  }
+
+  function flowShipped(shipped, prev) {
+    const chart = $("flow-chart").content.firstElementChild.cloneNode(true);
+    const dates = new Intl.DateTimeFormat(app.lang, { month: "short", day: "numeric", timeZone: "UTC" });
+    const today = Date.now();
+    const days = Array.from({ length: 30 }, (_, i) => {
+      const date = new Date(today - (29 - i) * 86400000);
+      return { label: dates.format(date), count: shipped.daily[date.toISOString().slice(0, 10)] || 0 };
+    });
+    const peak = Math.max(...days.map((d) => d.count));
+    const top = Math.max(2, Math.ceil(peak / 2) * 2);
+    const list = el("ol", { class: "flow-list", tabindex: "0", "data-focus-id": "days", "aria-label": t("flow.daily") });
+    days.forEach(({ label, count }, i) => {
+      const height = 100 * count / top;
+      const bar = document.createElementNS(chart.namespaceURI, "rect");
+      bar.setAttribute("x", i * 10 + 1);
+      bar.setAttribute("y", 100 - height);
+      bar.setAttribute("width", 8);
+      bar.setAttribute("height", height);
+      const title = document.createElementNS(chart.namespaceURI, "title");
+      title.textContent = label + " · " + tp("flow.merges", count);
+      bar.appendChild(title);
+      chart.appendChild(bar);
+      list.appendChild(el("li", null, [label, el("span", { text: tp("flow.merges", count) })]));
+    });
+    const changed = prev && shipped.total !== prev.shipped.total;
+    return [
+      el("div", { class: "flow-total", "aria-live": "polite" }, [
+        el("strong", { id: "flow-total", class: changed ? "is-changed" : "", text: shipped.total.toLocaleString(app.lang) }),
+        t("flow.total"),
+      ]),
+      el("div", { class: "flow-plot" }, [
+        el("div", { class: "flow-scale" }, [top, el("span", { text: top / 2 }), "0"]),
+        chart,
+        el("div", { class: "flow-dates" }, [days[0].label, el("span", { text: days[14].label }), days[29].label]),
+      ]),
+      el("details", { id: "flow-daily", open: $("flow-daily")?.open }, [
+        el("summary", { "data-focus-id": "daily", text: t("flow.daily") }), list,
+      ]),
+    ];
+  }
+
+  function drawFlow(data, prev) {
+    const content = $("flow-content");
+    const focus = content.contains(document.activeElement) && document.activeElement.dataset.focusId;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const moves = diffFlow(prev, data);
+    const taskNode = (id) => content.querySelector('[data-flow-task="' + CSS.escape(id) + '"]');
+    for (const move of moves) {
+      if (!reduced) {
+        const source = move.from === "gate" ? content.querySelector(".flow-diamond") : taskNode(move.id);
+        move.start = source.getBoundingClientRect();
+      }
+    }
+
+    const alerts = new Map();
+    for (const item of data.alerts) {
+      if (!alerts.has(item.id)) alerts.set(item.id, []);
+      alerts.get(item.id).push(item);
+    }
+    function tasks(items, empty) {
+      if (!items.length) return el("p", { class: "card-note", text: empty });
+      return el("ul", { class: "flow-list" }, items.map((item) => {
+        const row = flowTask(item, alerts.get(item.id) || [], prev);
+        alerts.delete(item.id);
+        return row;
+      }));
+    }
+    const queue = tasks(data.queue, t("tasks.emptyQueued"));
+    const loops = tasks(data.running, t("tasks.emptyActive"));
+    // Blocked tasks may be present only in alerts, without a running worker.
+    const blocked = [...alerts.values()].map((group) => group[0]);
+    function heading(title, count) {
+      return el("h2", { class: "card-title" }, [
+        title, count === undefined ? null : el("span", { class: "flow-count", text: count }),
+      ]);
+    }
+    const { count, latest } = data.lessons;
+    content.replaceChildren(
+      el("div", { class: "flow-stages" }, [
+        el("section", null, [heading(t("flow.queue"), data.queue.length), queue]),
+        el("section", null, [heading(t("flow.loops"), data.running.length), loops, blocked.length ? tasks(blocked) : null]),
+        el("section", null, [heading(t("flow.gate")), flowGate(data.waitingOnUser)]),
+        el("section", null, [heading(t("flow.shipped")), flowShipped(data.shipped, prev)]),
+      ]),
+      el("section", { class: "card flow-lessons" }, [
+        heading(t("flow.lessons"), count),
+        count ? el("ul", null, latest.map((line) => el("li", null, bdiAuto(line))))
+          : el("p", { class: "card-note", text: t("flow.noLessons") }),
+      ])
+    );
+    if (focus) {
+      const target = content.querySelector('[data-focus-id="' + CSS.escape(focus) + '"]') || $("flow-gate").firstElementChild;
+      target.focus({ preventScroll: true });
+    }
+    for (const { id, start, to } of moves) {
+      const target = to === "loop" ? taskNode(id) : to === "gate" ? content.querySelector(".flow-diamond") : $("flow-total");
+      if (reduced) {
+        target.classList.add("is-changed");
+        continue;
+      }
+      const end = target.getBoundingClientRect();
+      const box = el("span", { class: "flow-move", "aria-hidden": "true" }, bdiLtr(id));
+      content.appendChild(box);
+      const center = (r) => `translate(${r.left + r.width / 2}px, ${r.top + r.height / 2}px) translate(-50%, -50%)`;
+      const animation = box.animate([
+        { transform: center(start) }, { transform: center(end), opacity: 0.4 },
+      ], { duration: 600, easing: "ease-in-out" });
+      animation.onfinish = () => box.remove();
+    }
+  }
+
   // ---------- rendering: Home page ----------
   function renderHome() {
     $("save-bar").hidden = true;
@@ -1568,22 +1847,18 @@
     const isMulti = app.route.view === "multi";
     const pids = activeProjectIds();
 
-    if (!isMulti && pids.length) {
-      app.lastProjectId = pids[0];
-    }
-
     // Header
     const headLeft = el("div", { class: "page-head-left" }, [
       el("a", {
         class: "breadcrumb",
-        href: "#/",
+        href: "#/list",
         text: t("nav.home"),
         onclick: (e) => {
           e.preventDefault();
           confirmIfDirty(() => {
             clearAllStaged();
             app.lastResults = null;
-            navigateTo("#/");
+            navigateTo("#/list");
           });
         },
       }),
@@ -1627,7 +1902,7 @@
           err && err.error ? el("p", { dir: "ltr" }, bdiLtr(err.error)) : null,
           el("div", { class: "message-actions" }, [
             el("button", { type: "button", class: "btn btn-primary", text: t("nav.reload"), onclick: () => loadAll() }),
-            el("a", { class: "btn", href: "#/", text: t("nav.home") }),
+            el("a", { class: "btn", href: "#/list", text: t("nav.home") }),
           ]),
         ])
       );
@@ -3547,7 +3822,9 @@
       return;
     }
 
-    if (app.route.view === "home") {
+    if (app.route.view === "flow") {
+      renderFlow();
+    } else if (app.route.view === "home") {
       renderHome();
     } else {
       renderEditor();
@@ -3561,8 +3838,10 @@
 
   // ---------- loading & lifecycle ----------
   async function handleRouteChange() {
+    resetFlow();
     const parsed = parseHash(window.location.hash || "#/");
     app.route = parsed;
+    scheduleRefresh();
     app.currentHash = window.location.hash || "#/";
     app.multiMenuOpen = false;
 
@@ -3593,6 +3872,7 @@
   }
 
   async function loadAll() {
+    resetFlow();
     app.locked = false;
     app.networkError = null;
     app.settingsById = {};
@@ -3619,7 +3899,7 @@
       app.state = stateRes.data;
       app.loadedAt = new Date();
 
-      if (app.state.t3Running && app.state.projects && app.state.projects.length) {
+      if (parseHash(window.location.hash).view !== "flow" && app.state.t3Running && app.state.projects.length) {
         const catRes = await fetchCatalog();
         if (catRes.locked) {
           render();
@@ -3635,24 +3915,43 @@
   }
 
   // ---------- quiet refresh ----------
-  // States, workers and tasks change while the page is open, so it asks again every few seconds. It never does while
-  // the user is in the middle of something: unsaved changes, an open dialog or menu, a field in focus, a save or
-  // action running, or a tab nobody is looking at (that one refreshes as soon as it is shown again).
+  // Only one poll at a time. Flow leaves the picker in place, so it can refresh while the picker has focus.
+  // The editors also wait for unsaved changes, dialogs, menus and focused fields.
   const REFRESH_MS = 10000;
+  const FLOW_REFRESH_MS = 5000;
+  let refreshTimer;
   let refreshing = false;
+  let refreshPending = false;
+
+  function scheduleRefresh() {
+    clearInterval(refreshTimer);
+    if (!document.hidden) {
+      refreshTimer = setInterval(quietRefresh, app.route.view === "flow" ? FLOW_REFRESH_MS : REFRESH_MS);
+    }
+  }
 
   function quiet() {
     if (document.hidden || app.busy || app.locked || !app.state || !app.state.t3Running) return false;
+    if (app.route.view === "flow") return Boolean(app.flow);
     if (hasUnsavedChanges() || app.pendingDryRun || app.multiMenuOpen || app.pickerContext) return false;
     if (document.querySelector("dialog[open]")) return false;
     const active = document.activeElement;
     return !(active && active.matches && active.matches("input, select, textarea"));
   }
 
-  async function quietRefresh() {
-    if (refreshing || !quiet()) return;
+  async function quietRefresh(immediate = false) {
+    if (!quiet()) return;
+    if (refreshing) {
+      if (immediate) refreshPending = true;
+      return;
+    }
     refreshing = true;
+    const route = app.route;
     try {
+      if (route.view === "flow") {
+        await refreshFlow(app.flow);
+        return;
+      }
       const stateRes = await apiGet("/api/state");
       if (stateRes.locked) {
         app.locked = true;
@@ -3660,13 +3959,14 @@
         return;
       }
       // A failed ask keeps what is shown; the next one tries again.
-      if (!stateRes.ok || !stateRes.data || !stateRes.data.ok || !quiet()) return;
+      if (!stateRes.ok || !stateRes.data || !stateRes.data.ok || !quiet() || route !== app.route) return;
       const ids = app.route.view === "home" ? [] : app.route.ids;
       if (ids.length && (await fetchProjectSettings(ids))) {
         app.locked = true;
         render();
         return;
       }
+      if (route !== app.route) return;
       app.state = stateRes.data;
       app.networkError = null;
       app.loadedAt = new Date();
@@ -3679,13 +3979,17 @@
       // Offline for a moment: keep the page as it is.
     } finally {
       refreshing = false;
+      if (refreshPending) {
+        refreshPending = false;
+        quietRefresh(true);
+      }
     }
   }
 
   function startQuietRefresh() {
-    setInterval(quietRefresh, REFRESH_MS);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) quietRefresh();
+      scheduleRefresh();
+      if (!document.hidden) quietRefresh(true);
     });
   }
 
@@ -3722,15 +4026,12 @@
       });
     });
 
-    $("nav-board-btn").addEventListener("click", () => {
-      const targetId = preferredBoardProjectId();
-      if (!targetId) return;
-      const hash = projectHashFor(targetId);
-      if (app.route.view === "single" && app.route.ids[0] === targetId) return;
+    $("nav-flow-btn").addEventListener("click", () => {
+      if (app.route.view === "flow") return;
       confirmIfDirty(() => {
         clearAllStaged();
         app.lastResults = null;
-        navigateTo(hash);
+        navigateTo("#/");
       });
     });
 
@@ -3739,7 +4040,7 @@
       confirmIfDirty(() => {
         clearAllStaged();
         app.lastResults = null;
-        navigateTo("#/");
+        navigateTo("#/list");
       });
     });
 
@@ -3818,6 +4119,9 @@
   }
 
   async function init() {
+    try {
+      app.flowProject = localStorage.getItem(FLOW_KEY);
+    } catch (e) {}
     wireEvents();
     try {
       const resp = await fetch("strings.json", { cache: "no-store" });

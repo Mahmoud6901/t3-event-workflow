@@ -5,7 +5,9 @@ Run the demo server with sample data (no T3 needed, never touches real state):
 """
 import argparse
 import copy
+from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -231,6 +233,46 @@ def sample_projects():
     }
 
 
+def sample_flow(settings):
+    """An active project and a paused one, with sparse daily history in the same UTC window as the engine."""
+    pid = settings["projectId"]
+    today = datetime.now(timezone.utc).date()
+    counts = [2, 1, 0, 4, 3, 1, 0, 0, 2, 5, 2, 3, 0, 1, 2, 0, 3, 4, 1, 0, 3, 1, 2, 5, 4, 0, 2, 1, 3, 2]
+    if pid == "proj-shop":
+        counts = [1, 0, 3, 0, 0]
+    daily = {(today - timedelta(days=i)).isoformat(): n for i, n in enumerate(reversed(counts)) if n}
+    result = {"ok": True, "projectId": pid, "queue": [], "running": [], "waitingOnUser": [], "alerts": [],
+              "shipped": {"daily": daily, "total": sum(counts)}, "lessons": {"count": 0, "latest": []}}
+    if pid == "proj-shop":
+        result["alerts"].append({"id": "t1", "title": "Add cart discount", "plan": "M12", "type": "feature",
+                                 "kind": "blocked"})
+        return result
+
+    def item(key, title, kind="task"):
+        return {"id": key, "title": title, "type": kind, "plan": "M30"}
+
+    result["queue"] = [item("t3", "Update M30 docs"), item("t5", "Remember the last filter", "feature"),
+                       item("t6", "Fix the empty search result", "bug"), item("t7", "Check session expiry", "ask")]
+    for task in settings["tasks"]:
+        if task["worker"]:
+            worker = task["worker"]
+            model = worker["model"] if settings["control"] == "active" else None
+            result["running"].append({**item(task["id"], task["name"], "feature" if task["id"] == "t1" else "bug"),
+                                      "role": worker["role"], "step": worker["role"], "state": task["state"],
+                                      "model": model, "startedAt": None})
+    review = item("t8", "Validate the reset link", "bug")
+    result["running"].append({**review, "role": "reviewer", "step": "reviewerChecks", "state": "reviewing",
+                              "model": None, "startedAt": None})
+    result["alerts"].append({**review, "kind": "checks"})
+    result["waitingOnUser"] = [
+        {**item("spec:M31", "Account recovery"), "plan": "M31", "kind": "plan", "link": None},
+        {**item("t9", "Add sign-in history", "feature"), "kind": "pr", "link": "https://github.com/owner/app/pull/183"},
+    ]
+    lessons = ["Cover expired links in the reset tests.", "Round prices only after applying discounts."]
+    result["lessons"] = {"count": len(lessons), "latest": lessons}
+    return result
+
+
 class DemoBackend:
     """In-memory backend for the --demo runner: mirrors Flow.settings / Flow.dashboard with warnings and refusals."""
 
@@ -279,6 +321,8 @@ class DemoBackend:
             if not entry or not entry.get("answered"):
                 return {"ok": False, "error": (entry or {}).get("error", "No answer")}
             action = payload.get("do")
+            if action == "flow":
+                return sample_flow(entry["settings"])
             if action == "settings":
                 return copy.deepcopy(entry["settings"])
             if action == "apply":
@@ -607,6 +651,77 @@ def create_demo_server(state_dir, backend, port=0):
 
 
 class DashboardPagesTests(unittest.TestCase):
+    def test_flow_moves_only_between_observed_stages_of_the_same_project(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        source = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+        # Run the pure function without the browser bootstrap or a second implementation.
+        diff = re.search(r"^  function diffFlow\(.*?^  }", source, re.M | re.S).group()
+        done = subprocess.run([node], input=diff + """
+            const assert = require("node:assert/strict");
+            const rows = (...ids) => ids.map(id => ({ id }));
+            const before = { projectId: "app", queue: rows("a"), running: rows("b", "c", "d", "e"),
+                             waitingOnUser: rows("f", "spec:next"), alerts: [], shipped: {total: 5} };
+            const after = { projectId: "app", queue: rows("e"), running: rows("a"), waitingOnUser: rows("b"),
+                            alerts: rows("d"), shipped: {total: 7} };
+            const moves = [
+              {id: "a", from: "queue", to: "loop"},
+              {id: "b", from: "loop", to: "gate"},
+              {id: "c", from: "loop", to: "shipped"},
+              {id: "f", from: "gate", to: "shipped"},
+            ];
+            assert.deepEqual(diffFlow(before, after), moves);
+            assert.deepEqual(diffFlow(before, {...after, shipped: before.shipped}), moves.slice(0, 2));
+            assert.deepEqual(diffFlow(before, before), []);
+            assert.deepEqual(diffFlow(null, before), []);
+            assert.deepEqual(diffFlow(before, {...after, projectId: "shop"}), []);
+        """, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_flow_page_in_chromium(self):
+        chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
+        if not chrome and sys.platform == "win32":
+            chrome = shutil.which(str(Path(os.environ["ProgramFiles"]) / "Google/Chrome/Application/chrome.exe"))
+        if not chrome and sys.platform == "darwin":
+            chrome = shutil.which("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if not chrome:
+            self.skipTest("Chrome or Chromium is needed to exercise the page")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            static = shutil.copytree(DASHBOARD_DIR, root / "dashboard")
+            # Only this temporary copy loads the browser assertions. Keep the real CSP and API.
+            shutil.copyfile(Path(__file__).with_name("test_dashboard_flow.js"), static / "test.js")
+            index = static / "index.html"
+            index.write_text(index.read_text(encoding="utf-8").replace(
+                '<script src="app.js"', '<script src="test.js" defer></script><script src="app.js"'
+            ), encoding="utf-8")
+            srv = create_demo_server(root / "state", DemoBackend())
+            srv.static_dir = static
+            thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                for reduced in (False, True):
+                    with self.subTest(reduced=reduced):
+                        args = [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
+                                "--window-size=1440,900", "--virtual-time-budget=12000", "--dump-dom",
+                                f"--user-data-dir={root / str(reduced)}"]
+                        if reduced:
+                            args.append("--force-prefers-reduced-motion")
+                        args.append(dashboard.unlock_url(srv.server_address[1], srv.secret))
+                        try:
+                            run = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+                        except subprocess.TimeoutExpired:
+                            # Keep the one-use ticket out of unittest's traceback.
+                            raise self.failureException("Headless Chrome timed out loading the demo") from None
+                        title = re.search(r"<title>(.*?)</title>", run.stdout, re.S)
+                        self.assertIsNotNone(title, f"Browser exited with code {run.returncode}")
+                        self.assertEqual(title.group(1), "Flow passed " + ("reduced" if reduced else "normal"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=5)
+
     def test_strings_json_has_identical_non_empty_keys_valid_plurals_and_covers_all_js_keys(self):
         strings_path = DASHBOARD_DIR / "strings.json"
         data = json.loads(strings_path.read_text(encoding="utf-8"))
