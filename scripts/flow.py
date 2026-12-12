@@ -4798,7 +4798,7 @@ class Flow:
         state["tasks"][task_id] = {
             "id": task_id, "plan": name, "task": f"Update the docs of {name}" + (f" ({count})" if count > 1 else ""),
             "brief": f"Bring the docs up to date with the merged PRs of plan {name}: {prs}. "
-                     f"Keep {AGENTS} true too, and create it if the project has none.",
+                     f"Keep {AGENTS} true too, and create it if the project has none. Sync Lessons from {LESSONS}.",
             "owns": docs_owns(state), "after": [], "kind": "docs",
             "covers": [t["id"] for t in fresh], "state": "waiting", "rev": 0, "history": []}
         return True
@@ -4896,7 +4896,8 @@ class Flow:
                 "note": {
                     "change": f"Add the missing self-checking pieces ({', '.join(missing)}) so the project checks itself in CI.",
                     "rules": ["One check command runs types, lint, format, and tests",
-                              "AGENTS.md includes Shared engineering rules unchanged and the check-command rule"],
+                              "AGENTS.md includes Shared engineering rules unchanged and the check-command rule",
+                              f"The project includes {LESSONS}"],
                     "tests": ["At least one real test of the project's main behavior that passes under the check command"],
                     "mustNotChange": ["Existing product behavior", "Existing public types or passing tests"],
                 },
@@ -4937,7 +4938,7 @@ class Flow:
             state["tasks"][task_id] = {
                 "id": task_id, "plan": name, "task": f"Write {AGENTS}",
                 "brief": f"The project has no {AGENTS} and no pull request merged yet: write it as docs.md says, from the "
-                         "project itself (its README, package files and CI workflow).",
+                         f"project itself (its README, package files and CI workflow). Include {LESSONS} too.",
                 "owns": [AGENTS, LESSONS], "after": [], "kind": "docs", "covers": [], "state": "waiting", "rev": 0, "history": []}
             state["guide"] = task_id
             state["tell"].append(f"The project has no {AGENTS}: the docs worker writes it first, and plans that have not "
@@ -5223,7 +5224,8 @@ def closing(worker, task):
                   f"{command('worker', 'waits', me, '--on', TASK, '--why', NEED)}; "
                   f"if you cannot go on for another reason: {command('worker', 'stuck', me, '--why', QUESTION)})")
     if worker["role"] == "reviewer":
-        return command("worker", "review", me, "--verdict", "approve|changes", "--sha", task["head"])
+        return (command("worker", "review", me, "--verdict", "approve|changes", "--sha", task["head"])
+                + ' (for changes add --lesson "<lesson>")')
     if worker["role"] == "lead":
         return command("worker", "submit", me, "--file", SPEC_FILE)
     if worker["role"] == "docs":
@@ -5310,6 +5312,7 @@ def reviewer_brief(config, task, worker, spec=None, ci_on=True):
         *([f"The plan's spec, which this task serves; judge the change against it too:\n{spec['text']}"]
           if spec and task.get("kind") != "pipeline" else []),
         f"Paths it may change: {', '.join(task['owns'])}.",
+        *([KEEP_LESSONS] if task.get("requiresLessons") else []),
         *lesson_lines(task, reviewing=True),
         *([f"{AGENTS} needs no review: leave it out of your findings."]
           if task.get("kind") == "docs" and AGENTS in (task.get("files") or []) else []),
@@ -5331,8 +5334,7 @@ def reviewer_brief(config, task, worker, spec=None, ci_on=True):
         "Local checks at that commit:", *[f"- {line}" for line in evidence_lines(task)],
         f"Post your findings as one comment: gh pr comment {task['pr']} --repo {config['github']['repo']} --body \"...\"",
         f"Then run {command('worker', 'review', me, '--verdict', 'approve', '--sha', head)} "
-        f'or the same with --verdict changes --lesson "<lesson>". Use the lesson format in '
-        f"{slash(ROOT / 'references' / 'protocol.md')} (Lessons). End your turn.",
+        'or the same with --verdict changes --lesson "<lesson>". End your turn.',
     ])
 
 

@@ -6,7 +6,10 @@ a token: keep them out of everything you write.
 
 ## The work
 
-1. Read AGENTS.md including Lessons first, then the project, CLAUDE.md and README. Edit nothing there.
+Read AGENTS.md including Lessons first.
+
+1. **Read the project** and its own instructions (its CLAUDE.md, AGENTS.md or README). Edit nothing there:
+   no files, commits or pushes.
 2. **Write the spec** (multi-task work only): the goal, what is in scope and out of it, and each question
    only the user can answer. Keep it short: every reviewer of the plan reads it. For a single-task note,
    skip the full spec and write only the task and its note.

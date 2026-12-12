@@ -72,6 +72,7 @@ ORCH = "thread-orch"
 PROJECT = "proj-1"
 REPO = "owner/app"
 LESSON = "Blank names passed. Rule: Reject blank names. Enforced by: the empty name test."
+OTHER_LESSON = "Long names broke login. Rule: Limit name length. Enforced by: the length test."
 LESSON_FILE = f"# Lessons\n\n- {LESSON}\n"
 
 
@@ -909,6 +910,8 @@ class FlowTests(unittest.TestCase):
         self.assertIn("PR #7 already holds this task's work", brief)
         self.assertIn("It came back because: The reviewer asked for changes on PR #7.", brief)
         self.assertIn("gh pr view 7 --comments", brief)
+        self.assertEqual(brief.count(LESSON), 1)
+        self.assertIn("Paths you may change: src/, docs/lessons.md.", brief)
 
     def test_a_reviewer_stopped_by_its_quota_moves_without_jevs_answer_to_the_best_scored_model_with_capacity(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST)
@@ -1385,6 +1388,7 @@ class FlowTests(unittest.TestCase):
     def test_new_reviews_require_a_short_single_line_lesson_for_changes(self):
         _, review, tree = self.to_review()
         self.assertIn("--verdict changes --lesson", review["arguments"]["task"])
+        self.assertNotIn("protocol.md", review["arguments"]["task"])
         args = ["review", *worker_command(review), "--verdict", "changes", "--sha", git(tree, "rev-parse", "HEAD")]
         for extra, reason in (([], "--lesson"), (["--lesson", " "], "non-empty"),
                               (["--lesson", "Be careful."], "Rule:"),
@@ -1395,6 +1399,73 @@ class FlowTests(unittest.TestCase):
             self.assertIn(reason, refused["error"])
         self.assertEqual(self.stored()["tasks"]["t1"]["state"], "reviewing")
         self.assertEqual(self.hub.posted, [])
+        self.end(review)
+        (nudge,) = self.start()
+        self.assertIn("for changes add --lesson", nudge["arguments"]["message"])
+
+    def submit_lessons(self, call, tree, *lessons):
+        """Push the fix PR's lesson list, including deliberately incomplete lists."""
+        (tree / "docs").mkdir(exist_ok=True)
+        (tree / "docs/lessons.md").write_text("# Lessons\n\n" + "".join(f"- {line}\n" for line in lessons))
+        git(tree, "add", "docs/lessons.md")
+        git(tree, "commit", "-am", "Update the fix and its lessons")
+        git(tree, "push")
+        self.hub.open(7, f"t3/{call['worker']}", ["src/login.ts", "docs/lessons.md"])
+        return self.worker("pr", *worker_command(call), "--pr", "7", path=tree)
+
+    def test_one_review_with_two_bugs_requires_both_lessons_even_when_the_project_has_no_docs_directory(self):
+        self.remove_from_main("docs/lessons.md")
+        call, review, tree = self.to_review()
+        self.assertFalse((tree / "docs").exists())
+        result = self.worker("review", *worker_command(review), "--verdict", "changes", "--sha", git(tree, "rev-parse", "HEAD"),
+                             "--lesson", LESSON, "--lesson", OTHER_LESSON)
+        self.assertTrue(result["ok"], result)
+        (fix,) = self.start()
+        for line in (LESSON, OTHER_LESSON):
+            self.assertEqual(fix["arguments"]["message"].count(line), 1)
+        self.assertIn("Commit docs/lessons.md", self.worker("pr", *worker_command(call), "--pr", "7", path=tree)["error"])
+        (tree / "src/login.ts").write_text("export const name = 'fixed';\n")
+        self.assertIn(OTHER_LESSON, self.submit_lessons(call, tree, LESSON)["error"])
+        self.assertEqual(self.submit_lessons(call, tree, LESSON, OTHER_LESSON)["state"], "review_needed")
+        (second,) = self.start()
+        for line in (LESSON, OTHER_LESSON):
+            self.assertEqual(second["arguments"]["task"].count(line), 1)
+        self.assertEqual(flow.flow_lessons(tree), {"count": 2, "latest": [OTHER_LESSON, LESSON]})
+
+    def test_a_second_rejection_keeps_the_first_lesson_and_requires_each_exactly_once(self):
+        def reject(review, line):
+            result = self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", line,
+                                 "--sha", git(tree, "rev-parse", "HEAD"))
+            self.assertTrue(result["ok"], result)
+            (fix,) = self.start()
+            return fix["arguments"]["message"]
+
+        call, review, tree = self.to_review()
+        self.assertEqual(reject(review, LESSON).count(LESSON), 1)
+        self.assertEqual(self.submit_lessons(call, tree, LESSON)["state"], "review_needed")
+        (second,) = self.start()
+        message = reject(second, OTHER_LESSON)
+        self.assertEqual(message.count(LESSON), 1)
+        self.assertEqual(message.count(OTHER_LESSON), 1)
+        for lines, problem in (((OTHER_LESSON,), LESSON), ((LESSON,), OTHER_LESSON),
+                               ((LESSON, LESSON, OTHER_LESSON), LESSON), ((LESSON, OTHER_LESSON, OTHER_LESSON), OTHER_LESSON)):
+            with self.subTest(lines=lines):
+                self.assertIn(problem, self.submit_lessons(call, tree, *lines)["error"])
+        self.assertEqual(self.submit_lessons(call, tree, LESSON, OTHER_LESSON)["state"], "review_needed")
+        (final,) = self.start()
+        for line in (LESSON, OTHER_LESSON):
+            self.assertEqual(final["arguments"]["task"].count(line), 1)
+
+    def test_check_lessons_reads_numbered_items_with_a_bom_and_crlf_from_the_commit(self):
+        data = f"1. {LESSON}\r\n2. {OTHER_LESSON}\r\n".encode("utf-8-sig")
+        (self.workspace / "docs/lessons.md").write_bytes(data)
+        git(self.workspace, "-c", "core.autocrlf=false", "add", "docs/lessons.md")
+        git(self.workspace, "commit", "-m", "Record numbered lessons")
+        self.assertEqual(subprocess.check_output(["git", "show", "HEAD:docs/lessons.md"], cwd=self.workspace), data)
+        pr = {"head": "HEAD", "files": ["docs/lessons.md"]}
+        task = {"reviews": [{"verdict": "changes", "lessons": [LESSON, OTHER_LESSON]}]}
+        flow.check_lessons(self.workspace, pr, task)
+        self.assertEqual(flow.flow_lessons(self.workspace), {"count": 2, "latest": [OTHER_LESSON, LESSON]})
 
     def test_a_review_already_in_flight_can_finish_with_its_old_command(self):
         call, review, tree = self.to_review()
@@ -3165,6 +3236,8 @@ class FlowTests(unittest.TestCase):
         self.hub.open(8, f"t3/{worker}", ["docs/lessons.md"])
         self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "review_needed")
         (review,) = self.start()
+        self.assertIn(flow.KEEP_LESSONS, review["arguments"]["task"])
+        self.assertIn("Sync Lessons from docs/lessons.md", review["arguments"]["task"])
         self.approve(review, tree)
         self.start()
         self.start()
@@ -4511,6 +4584,9 @@ class FlowTests(unittest.TestCase):
         worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\n", "docs/lessons.md": "# Lessons\n"})
         self.hub.open(8, f"t3/{worker}", ["AGENTS.md", "docs/lessons.md"])
         self.assertEqual(self.worker("pr", worker, token, "--pr", "8", path=tree)["state"], "review_needed")
+        (review,) = self.start()
+        self.assertIn(flow.KEEP_LESSONS, review["arguments"]["task"])
+        self.assertIn("Include docs/lessons.md too", review["arguments"]["task"])
 
     def test_bootstrap_is_created_automatically_when_self_checking_pieces_are_missing_and_holds_plans(self):
         self.remove_from_main("tests/login.test.ts", ".github/workflows/ci.yml", "docs/lessons.md")
@@ -4540,6 +4616,8 @@ class FlowTests(unittest.TestCase):
         self.hub.open(8, f"t3/{worker}", ["tests/login.test.ts", ".github/workflows/ci.yml", "docs/lessons.md"])
         self.assertTrue(self.worker("pr", worker, token, "--pr", "8", path=tree)["ok"])
         (review,) = self.start()
+        self.assertIn(flow.KEEP_LESSONS, review["arguments"]["task"])
+        self.assertIn("The project includes docs/lessons.md", review["arguments"]["task"])
         self.approve(review, tree)
         self.start()  # confirm
         (implementer,) = self.start()  # harness merges bootstrap, then starts the queued feature plan
@@ -5072,6 +5150,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(fresh2["arguments"]["target"]["model"], "claude-sonnet-5-5")
         self.assertIn("PR #7", fresh2["arguments"]["task"])
         self.assertIn(f"t3/{w1}", fresh2["arguments"]["task"])
+        self.assertEqual(fresh2["arguments"]["task"].count(LESSON), 1)
+        self.assertIn("docs/lessons.md", fresh2["arguments"]["task"])
         self.assertEqual(next(iter(self.stored()["tasks"].values())).get("rounds"), 1, "model change adds no review round")
 
     def test_model_change_save_timeout_and_turn_end_without_saved_still_replace_with_tell_line(self):

@@ -6,8 +6,10 @@ commands, with your worker id and a token: keep them out of commits, PRs and com
 
 ## Each turn
 
-1. Read AGENTS.md including Lessons. **Run `worker take`.** Take one job or end your turn and wait
-   for a follow-up.
+Read AGENTS.md including Lessons first.
+
+1. **Run `worker take`.** It gives you one job, or tells you to end your turn: nothing is ready, or
+   another merge is running. A follow-up wakes you when there is work.
 2. **A `merge` job:**
    1. Run `worker update`. It brings the PR up to date with the main branch through GitHub.
       - If the task's own change is the same, the approval carries to the new head; go on.
