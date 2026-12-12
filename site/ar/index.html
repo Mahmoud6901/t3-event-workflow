@@ -40,6 +40,7 @@
     <div class="nav-right">
       <ul class="nav-links">
         <li><a class="link" href="#how">كيف يعمل</a></li>
+        <li><a class="link" href="#dashboard">لوحة التحكم</a></li>
         <li><a class="link" href="#rule">قاعدة الدمج</a></li>
         <li><a class="link" href="#questions">أسئلة</a></li>
       </ul>
@@ -235,6 +236,71 @@
   </div>
 </section>
 
+<section class="board" id="dashboard" aria-labelledby="board-title">
+  <h2 class="board-title rise" id="board-title" data-reveal><span class="line"><span>تابِع العمل وهو يتقدّم،</span></span><span class="line"><span>على حاسوبك أنت</span></span></h2>
+  <p class="board-lead" data-reveal style="--i:1">تُفتح لوحة التحكم على صفحة Flow: مشروع واحد، من قائمة الانتظار حتى ما وصل، وتتحدّث كل خمس ثوانٍ. وتعمل على هذا الحاسوب وحده، بالعربية أو الإنجليزية، فاتحة أو داكنة.</p>
+
+  <figure class="board-panel shutter" data-reveal style="--i:2">
+    <div class="panel" data-ui dir="ltr" lang="en">
+      <div class="panel-head">
+        <p class="panel-title">Flow</p>
+        <p class="panel-sub">acme/shop · main</p>
+        <span class="badge badge-ok"><i></i>Live</span>
+      </div>
+      <div class="lanes">
+        <div class="lane">
+          <p class="part-name">Queue</p>
+          <ul class="cards">
+            <li class="card k-fix" style="--r:0"><span class="card-kind">bug</span><span class="card-text">Fix main: login test failed at 9b1e04c</span></li>
+            <li class="card k-feature" style="--r:1"><span class="card-kind">feature</span><span class="card-text">Rate-limit the login form</span></li>
+            <li class="card k-ask" style="--r:2"><span class="card-kind">ask</span><span class="card-text">Which lockout copy?</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Working</p>
+          <ul class="loops">
+            <li class="loop is-on" style="--r:3"><i class="ring"></i><span class="loop-main">Implementer</span><span class="loop-sub">Show the lockout message · Opus 5.5</span></li>
+            <li class="loop is-on" style="--r:4"><i class="ring"></i><span class="loop-main">Reviewer checks</span><span class="loop-sub">#42 at 3f9c2a1 · GPT-6.2 Astra</span></li>
+            <li class="loop" style="--r:5"><i class="ring"></i><span class="loop-main">DevOps</span><span class="loop-sub">Waiting for CI on #41</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Review gate</p>
+          <div class="gate" style="--r:6"><span class="gate-mark"><span>2</span></span><span class="gate-text">waiting on you</span></div>
+          <ul class="ui-rows gate-rows">
+            <li style="--r:7"><span class="row-main">Plan M31 · Rate limits</span><span class="state s-ask">plan</span></li>
+            <li style="--r:8"><span class="row-main">#43 Tidy the auth errors</span><span class="state s-review">PR</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Shipped</p>
+          <p class="shipped" style="--r:9"><span class="shipped-total">41</span><span class="shipped-sub">merged in all · 3 today</span></p>
+          <ol class="bars" aria-label="Merges on the last seven days" style="--r:10">
+            <li style="--b:0;--h:40%"><span class="sr-only">Mon 2</span></li>
+            <li style="--b:1;--h:20%"><span class="sr-only">Tue 1</span></li>
+            <li style="--b:2;--h:80%"><span class="sr-only">Wed 4</span></li>
+            <li style="--b:3;--h:60%"><span class="sr-only">Thu 3</span></li>
+            <li style="--b:4;--h:0%"><span class="sr-only">Fri 0</span></li>
+            <li style="--b:5;--h:100%"><span class="sr-only">Sat 5</span></li>
+            <li style="--b:6;--h:60%"><span class="sr-only">Today 3</span></li>
+          </ol>
+          <p class="bars-note" style="--r:10">Last seven days</p>
+        </div>
+      </div>
+      <div class="panel-part lesson-strip" style="--r:11">
+        <p class="part-name">Lessons · 3</p>
+        <p>A login test passed on a stale session. Rule: clear the session store before each test. Enforced by: tests/test_login.py.</p>
+      </div>
+    </div>
+  </figure>
+
+  <div class="board-cols">
+    <p data-reveal style="--i:1"><b>صفحة Flow</b> تتابع المهام المنتظرة، وخطوة كل عامل ونموذجه، والتنبيهات. وتفتح بوابة المراجعة فيها الخطط وطلبات الدمج التي تنتظرك، وتعدّ ما دُمج كل يوم. وتضبط الصفحات الأخرى نماذج كل مشروع ومفاتيحه، وكل ما فيها يمكن فعله أيضًا بإخبار المُنسِّق.</p>
+    <p data-reveal style="--i:2"><b>الدروس</b> تأتي من المراجعات. كل رفض أو خلل يعطي درسًا: ما الذي حدث، والقاعدة، والاختبار أو الفحص الذي يفرضها. ويضيفه الإصلاح إلى <code>docs/lessons.md</code>، ويلخّص عامل التوثيق القواعد في <code>AGENTS.md</code>، ويقرؤها كل عامل قبل أن يبدأ.</p>
+    <p data-reveal style="--i:3"><b>الفرع الافتراضي يُصلح نفسه.</b> بعد كل دمج يتحقّق سير العمل من CI عند ذلك الـ commit، أو يشغّل فحوصات المشروع في نسخة مؤقتة نظيفة حين يكون CI متوقفًا. ويصير الإخفاق خللًا واحدًا في Flow، ويمرّ إصلاحه بقواعد المراجعة والدمج المعتادة مع اختبار انحدار ودرس جديد.</p>
+  </div>
+</section>
+
 <section class="works" id="works" aria-labelledby="works-title">
   <h2 class="works-title" id="works-title" data-reveal>يعمل مع ما تستخدمه</h2>
   <ul class="works-names" lang="en">
@@ -404,6 +470,7 @@
   <nav class="tile tile-nav" aria-label="الصفحة" data-reveal style="--i:1">
     <ul>
       <li><a class="link" href="#how">كيف يعمل</a></li>
+      <li><a class="link" href="#dashboard">لوحة التحكم</a></li>
       <li><a class="link" href="#rule">قاعدة الدمج</a></li>
       <li><a class="link" href="#questions">أسئلة</a></li>
       <li><a class="link" href="#install">التثبيت</a></li>

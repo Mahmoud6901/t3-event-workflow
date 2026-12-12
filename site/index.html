@@ -39,6 +39,7 @@
     <div class="nav-right">
       <ul class="nav-links">
         <li><a class="link" href="#how">How it works</a></li>
+        <li><a class="link" href="#dashboard">Dashboard</a></li>
         <li><a class="link" href="#rule">The merge rule</a></li>
         <li><a class="link" href="#questions">Questions</a></li>
       </ul>
@@ -234,6 +235,71 @@
   </div>
 </section>
 
+<section class="board" id="dashboard" aria-labelledby="board-title">
+  <h2 class="board-title rise" id="board-title" data-reveal><span class="line"><span>Watch the work move,</span></span><span class="line"><span>on your own computer</span></span></h2>
+  <p class="board-lead" data-reveal style="--i:1">The dashboard opens on Flow: one project, from the queue to what shipped, refreshed every five seconds. It runs only on this computer, in English or Arabic, light or dark.</p>
+
+  <figure class="board-panel shutter" data-reveal style="--i:2">
+    <div class="panel" data-ui>
+      <div class="panel-head">
+        <p class="panel-title">Flow</p>
+        <p class="panel-sub">acme/shop · main</p>
+        <span class="badge badge-ok"><i></i>Live</span>
+      </div>
+      <div class="lanes">
+        <div class="lane">
+          <p class="part-name">Queue</p>
+          <ul class="cards">
+            <li class="card k-fix" style="--r:0"><span class="card-kind">bug</span><span class="card-text">Fix main: login test failed at 9b1e04c</span></li>
+            <li class="card k-feature" style="--r:1"><span class="card-kind">feature</span><span class="card-text">Rate-limit the login form</span></li>
+            <li class="card k-ask" style="--r:2"><span class="card-kind">ask</span><span class="card-text">Which lockout copy?</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Working</p>
+          <ul class="loops">
+            <li class="loop is-on" style="--r:3"><i class="ring"></i><span class="loop-main">Implementer</span><span class="loop-sub">Show the lockout message · Opus 5.5</span></li>
+            <li class="loop is-on" style="--r:4"><i class="ring"></i><span class="loop-main">Reviewer checks</span><span class="loop-sub">#42 at 3f9c2a1 · GPT-6.2 Astra</span></li>
+            <li class="loop" style="--r:5"><i class="ring"></i><span class="loop-main">DevOps</span><span class="loop-sub">Waiting for CI on #41</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Review gate</p>
+          <div class="gate" style="--r:6"><span class="gate-mark"><span>2</span></span><span class="gate-text">waiting on you</span></div>
+          <ul class="ui-rows gate-rows">
+            <li style="--r:7"><span class="row-main">Plan M31 · Rate limits</span><span class="state s-ask">plan</span></li>
+            <li style="--r:8"><span class="row-main">#43 Tidy the auth errors</span><span class="state s-review">PR</span></li>
+          </ul>
+        </div>
+        <div class="lane">
+          <p class="part-name">Shipped</p>
+          <p class="shipped" style="--r:9"><span class="shipped-total">41</span><span class="shipped-sub">merged in all · 3 today</span></p>
+          <ol class="bars" aria-label="Merges on the last seven days" style="--r:10">
+            <li style="--b:0;--h:40%"><span class="sr-only">Mon 2</span></li>
+            <li style="--b:1;--h:20%"><span class="sr-only">Tue 1</span></li>
+            <li style="--b:2;--h:80%"><span class="sr-only">Wed 4</span></li>
+            <li style="--b:3;--h:60%"><span class="sr-only">Thu 3</span></li>
+            <li style="--b:4;--h:0%"><span class="sr-only">Fri 0</span></li>
+            <li style="--b:5;--h:100%"><span class="sr-only">Sat 5</span></li>
+            <li style="--b:6;--h:60%"><span class="sr-only">Today 3</span></li>
+          </ol>
+          <p class="bars-note" style="--r:10">Last seven days</p>
+        </div>
+      </div>
+      <div class="panel-part lesson-strip" style="--r:11">
+        <p class="part-name">Lessons · 3</p>
+        <p>A login test passed on a stale session. Rule: clear the session store before each test. Enforced by: tests/test_login.py.</p>
+      </div>
+    </div>
+  </figure>
+
+  <div class="board-cols">
+    <p data-reveal style="--i:1"><b>Flow</b> follows queued tasks, each worker’s step and model, and alerts. Its review gate opens the plans and pull requests waiting on you, and it counts what merged each day. Other pages set each project’s models and switches, and everything there can also be done by telling the orchestrator.</p>
+    <p data-reveal style="--i:2"><b>Lessons</b> come from reviews. Each rejection or bug gives a lesson: what went wrong, the rule, and the test or check that enforces it. The fix adds it to <code>docs/lessons.md</code>, the docs worker sums up the rules in <code>AGENTS.md</code>, and every worker reads them before it starts.</p>
+    <p data-reveal style="--i:3"><b>The default branch heals.</b> After each merge the workflow checks CI on that commit, or with CI off runs the project’s checks in a clean temporary copy. A failure becomes one bug in Flow, and its fix goes through the usual review and merge rules with a regression test and a new lesson.</p>
+  </div>
+</section>
+
 <section class="works" id="works" aria-labelledby="works-title">
   <h2 class="works-title" id="works-title" data-reveal>Runs on what you use</h2>
   <ul class="works-names">
@@ -403,6 +469,7 @@
   <nav class="tile tile-nav" aria-label="Page" data-reveal style="--i:1">
     <ul>
       <li><a class="link" href="#how">How it works</a></li>
+      <li><a class="link" href="#dashboard">Dashboard</a></li>
       <li><a class="link" href="#rule">The merge rule</a></li>
       <li><a class="link" href="#questions">Questions</a></li>
       <li><a class="link" href="#install">Install</a></li>
