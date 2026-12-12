@@ -11,9 +11,9 @@ a token: keep them out of everything you write.
 2. **Write the spec** (multi-task work only): the goal, what is in scope and out of it, and each question
    only the user can answer. Keep it short: every reviewer of the plan reads it. For a single-task note,
    skip the full spec and write only the task and its note.
-3. **Split it into tasks.** Each task gets:
+3. **Split it into tasks.** Every task — single or multi-task — gets:
    - `type`: `bug`, `feature` or `ask`
-   - `brief`: what to change and how to verify it
+   - `brief`: what to change and how to tell it is done, so a worker can do it alone
    - `note`: a short task note with `change` (one sentence), `rules` (rules it must keep), `tests` (new
      test, or regression test for a bug), and `mustNotChange` (public types, other features, existing tests)
    - `owns`: the paths it may change, as narrow as the work allows

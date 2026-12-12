@@ -1193,11 +1193,11 @@ def flow_shipped(tasks):
     today = datetime.now(timezone.utc).date()
     daily, total = {}, 0
     for task in tasks:
-        for move in task.get("history", []):
-            if move["to"] != "merged":
+        for move in task.get("history") or []:
+            if move.get("to") != "merged":
                 continue
             total += 1
-            at = instant(move["at"])
+            at = instant(move.get("at"))
             if at:
                 day = at.astimezone(timezone.utc).date()
                 if 0 <= (today - day).days < 30:
@@ -1206,16 +1206,19 @@ def flow_shipped(tasks):
     return {"daily": dict(sorted(daily.items())), "total": total}
 
 
-def flow_label(value):
-    """Only short display text. Suppress paths, credentials and opaque token-like strings in free text."""
-    if re.search(r"(?i)[a-z]:[\\/]|\\|(?:^|[^\w.])/(?!\s)|"
-                 r"(?:bearer|cookie|token|secret|password|api[_-]?key)\s*[:= ]|"
-                 r"\b(?:gh[pousr]_|github_pat_|sk-|eyJ)[\w.-]+|[a-z0-9_]{32,}", value):
+def flow_label(value, private=()):
+    """Short display text, with credential values and machine paths kept out."""
+    if re.search(r"(?i)\b[a-z]:[\\/]|(?<![\w./])/(?:users|home)/|\bbearer\s+\S+|"
+                 r"\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*\S+|"
+                 r"\b(?:ghp_|github_pat_|sk-|eyJ)[\w.-]+", value):
+        return "[redacted]"
+    # The workflow generates hex secrets. A long identifier alone is not a credential.
+    if any(part in private for part in re.findall(r"[0-9a-f]{32,}", value)):
         return "[redacted]"
     return value[:160]
 
 
-def flow_lessons(workspace):
+def flow_lessons(workspace, private=()):
     """Top-level Markdown list items, appended in order. Never follow a link outside the checkout."""
     count, latest = 0, []
     try:
@@ -1227,7 +1230,7 @@ def flow_lessons(workspace):
                     item = re.match(r"^(?:[-+*]|\d+\.)\s+(\S.*)", line)
                     if item:
                         count += 1
-                        latest = [flow_label(item[1].strip()), *latest[:2]]
+                        latest = [flow_label(item[1].strip(), private), *latest[:2]]
     except (OSError, RuntimeError):
         pass
     return {"count": count, "latest": latest}
@@ -1438,65 +1441,76 @@ class Flow:
         return {"known": True, "providers": {name: why.get(p, "ready") for p, (name, _) in PROVIDERS.items()},
                 "models": entries}
 
-    def check_failure_file(self, project, name, head):
-        """Implementers retry on a new commit. Reviewer checks only apply to the reviewed head."""
+    def check_failure_file(self, project, name, head, attempt=None):
+        """A task revision distinguishes attempts even when the same worker resumes after a question.
+        Reviewer checks apply only to the reviewed commit."""
         folder = self.path.parent / "harness-artifacts" / places.segment(project) / places.segment(name)
         if name.endswith("-review"):
-            folder /= places.segment(head)
-        return folder / "failed"
+            return folder / places.segment(head) / "failed"
+        return folder / ("failed" if attempt is None else f"failed-{places.segment(attempt)}")
 
     def flow_status(self, project):
         """One read-only snapshot. Never send worker records, notes, logs or raw questions to the browser."""
         config, state = self.load(project)
         queue, running, alerts, waiting = [], [], [], []
         repo = config["github"]["repo"]
-        for task in (*state["tasks"].values(), *state.get("specs", {}).values()):
+        private = {w.get("token") for w in state["workers"].values()}
+        secret = dashboard.read_secret()
+        if secret:
+            private.update((secret, dashboard.cookie_value(secret)))
+        # A pipeline repair has no task pointer until its PR arrives. Explicit holders take priority.
+        held = {t.get("devops") for t in state["tasks"].values() if t["state"] == "merging"}
+        held.update(t.get("implementer") for t in state["tasks"].values() if t["state"] == "implementing")
+        for task in (*state["tasks"].values(), *(state.get("specs") or {}).values()):
             spec = task.get("kind") == "spec"
             status = task["state"]
-            history = task.get("history", [])
+            history = task.get("history") or []
             if status in FINISHED or (spec and status not in SPEC_OPEN):
                 continue
-            plan = flow_label(task["plan"])
-            item = {"id": "spec:" + plan if spec else task["id"], "title": plan if spec else flow_label(task["task"]),
-                    "type": task.get("type", "task"), "plan": plan}
+            plan = flow_label(task["plan"], private)
+            item = {"id": "spec:" + task["plan"] if spec else task["id"],
+                    "title": plan if spec else flow_label(task["task"], private),
+                    "type": task.get("type") or "task", "plan": plan}
             if status == "asking":
                 pr = task.get("pr")
                 link = (f"https://github.com/{repo}/pull/{pr}"
-                        if isinstance(pr, int) and flow_label(repo) == repo else None)
+                        if isinstance(pr, int) and flow_label(repo, private) == repo else None)
                 waiting.append({**item, "kind": "plan" if spec else "pr", "link": link})
                 continue
             if status == "blocked":
                 alerts.append({**item, "kind": "blocked"})
                 continue
-            last = history[-1] if history else {}
             if (status in ("ci_failed", "pipeline_wait") or task.get("ciFailure")
-                    or (status == "merging" and task.get("job") == "triage")
-                    or (status == "implementing" and ((task.get("fix") or {}).get("kind") == "ci"
-                                                      or task.get("returned", "").startswith("CI failed")
-                                                      or last.get("note", "").startswith("CI failed")))):
+                    or (not spec and (task.get("fix") or {}).get("kind") == "ci")):
                 alerts.append({**item, "kind": "ci"})
             if status in ("implementing", "reviewing"):
                 name = task["id"] + ("-review" if status == "reviewing" else "")
-                if self.check_failure_file(project, name, task.get("head")).is_file():
+                if self.check_failure_file(project, name, task.get("head"), task.get("rev")).is_file():
                     alerts.append({**item, "kind": "checks"})
             if status in ("waiting", "ready"):
                 queue.append(item)
                 continue
             role = {"writing": "lead", "implementing": maker(task), "review_needed": "reviewer",
                     "reviewing": "reviewer", "approved": "reviewer"}.get(status, "devops")
-            pointer = "implementer" if role == "docs" else role
-            worker_id = task.get(pointer)
-            if not worker_id and status in ("confirmed", "ci_failed", "pipeline_wait"):
-                worker_id = state.get("devops", {}).get(task["plan"], {}).get("worker")
+            pointer = {"writing": "lead", "implementing": "implementer", "reviewing": "reviewer",
+                       "merging": "devops"}.get(status)
+            worker_id = task.get(pointer) if pointer else None
+            repairing = status == "pipeline_wait" and not task.get("waitingOn")
+            if repairing:
+                entry = (state.get("devops") or {}).get(task["plan"]) or {}
+                if entry.get("worker") not in held:
+                    worker_id = entry.get("worker")
+                    held.add(worker_id)
             worker = state["workers"].get(worker_id) or {}
-            active = worker.get("state") == "working" and not (worker.get("job") or {}).get("reported")
+            active = worker.get("state") == "working" and (repairing or not (worker.get("job") or {}).get("reported"))
+            model = worker.get("model") if active else None
             step = {"lead": "leadNote", "reviewer": "reviewerChecks"}.get(role, role)
-            start = next((m["at"] for m in reversed(history) if m.get("from") != status), None)
+            start = next((m["at"] for m in reversed(history) if m.get("at") and m.get("from") != status), None)
             running.append({**item, "state": status, "step": step, "role": role,
-                            "model": flow_label(worker["model"]) if active else None, "startedAt": start})
-        return {"projectId": flow_label(project), "queue": queue, "running": running, "alerts": alerts,
+                            "model": flow_label(model, private) if model else None, "startedAt": start})
+        return {"projectId": project, "queue": queue, "running": running, "alerts": alerts,
                 "waitingOnUser": waiting, "shipped": flow_shipped(state["tasks"].values()),
-                "lessons": flow_lessons(config["workspace"])}
+                "lessons": flow_lessons(config["workspace"], private)}
 
     def settings(self, project):
         """Everything a settings page shows, read-only."""
@@ -3785,7 +3799,7 @@ class Flow:
         upstream = git(tree, "rev-parse", "--abbrev-ref", "@{u}", check=False)[1]
         return (upstream if upstream in branches else branches[0]).removeprefix("origin/")
 
-    def run_checks(self, config, project, name, tree, head):
+    def run_checks(self, config, project, name, tree, head, attempt=None):
         """The binding's local checks in the worker's checkout; their logs go under state/harness-artifacts."""
         folder = self.path.parent.joinpath("harness-artifacts", *(places.segment(part) for part in (project, name, head)))
         folder.mkdir(parents=True, exist_ok=True)
@@ -3816,8 +3830,8 @@ class Flow:
                 git(tree, "checkout", "--", ".")
                 git(tree, "clean", "-fdq")
         passed = all(r["passed"] for r in results)
-        # Refused submissions leave no task transition. Keep just the latest outcome beside the logs.
-        failure = self.check_failure_file(project, name, head)
+        # Refused submissions leave no task transition. Keep the attempt's latest outcome beside the logs.
+        failure = self.check_failure_file(project, name, head, attempt)
         if passed:
             failure.unlink(missing_ok=True)
         else:
@@ -3850,7 +3864,7 @@ class Flow:
         require(not task.get("pr") or task["pr"] == args["pr"], f"This task's pull request is #{task.get('pr')}")
         rev = task["rev"]
         decisions = task.get("kind") != "pipeline"  # A pipeline fix's later rounds come here too, and need none.
-        pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions)
+        pr, tree, evidence = self.submitted(config, project, task["id"], args, decisions=decisions, attempt=rev)
         reason = unreviewed_reason(state, task, files=pr["files"])
         if reason:
             self.hub_for(config["github"]["repo"]).approve(pr["head"], unreviewed_status(reason))
@@ -4096,7 +4110,7 @@ class Flow:
         return {"goal": goal, **found, "text": words, "owns": plan["owns"],
                 "dependsOn": plan["dependsOn"], "tasks": plan["tasks"]}
 
-    def submitted(self, config, project, name, args, decisions=False):
+    def submitted(self, config, project, name, args, decisions=False, attempt=None):
         """A worker's PR as it stands: open against the bound branch, with a Decisions section in its body when
         `decisions` asks, the worker's clean checkout at its head, and the binding's checks passing there. Returns (pr,
         checkout, evidence); a failed check refuses with its output."""
@@ -4108,7 +4122,7 @@ class Flow:
             f"each call your brief left open, what you chose and why, or \"None\" when there were none. Write the whole "
             f"new body to a file, run gh pr edit {args['pr']} --body-file <that file>, then run this again."))
         tree = self.checkout(config, args.get("path") or Path.cwd(), pr)
-        evidence = self.run_checks(config, project, name, tree, pr["head"])
+        evidence = self.run_checks(config, project, name, tree, pr["head"], attempt)
         if not evidence["passed"]:
             raise Refused("Checks failed; fix them, push, and run this again:\n" + "\n".join(
                 f"--- {r['name']}: {r['error'] or 'exit ' + str(r['returncode'])}\n{r['tail']}"

@@ -1271,6 +1271,17 @@ class FlowTests(unittest.TestCase):
         self.addCleanup(engine.close)
         self.assertEqual([a["kind"] for a in engine.flow_status(PROJECT)["alerts"]], ["checks"])
         self.assertEqual(self.orchestrator("next")["calls"], [])
+        # The same worker carries on after a question. A restart replaces it entirely.
+        self.assertTrue(self.worker("stuck", worker, token, "--why", "Which case?")["ok"])
+        (ask,) = self.orchestrator("next")["ask"]
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="Both.")["ok"])
+        self.start()
+        self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
+        self.assertFalse(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        self.assertEqual([a["kind"] for a in engine.flow_status(PROJECT)["alerts"]], ["checks"])
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", authorization="Try again.")["ok"])
+        self.start()
+        self.assertEqual(engine.flow_status(PROJECT)["alerts"], [])
 
     def test_a_pull_request_without_a_decisions_section_is_refused_with_how_to_add_one(self):
         self.bind()

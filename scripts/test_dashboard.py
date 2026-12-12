@@ -460,6 +460,37 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(body)["error"], "Project flow is unavailable")
 
+    def test_flow_round_trips_a_long_project_id(self):
+        project = "a" * 48
+        self.bind_copy(project, "orch-long", self.root / "work" / "long-id")
+        status, _, body = raw_request(self.server.server_address[1], "GET", f"/api/flow?project={project}",
+                                      {"Cookie": self.unlock()})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["projectId"], project)
+
+    def test_flow_labels_keep_ordinary_words_routes_and_identifiers(self):
+        for label in ("Add token refresh", "Fix password reset", "Set cookie on unlock", "Never log secret values",
+                      "Add GET /api/flow route", "GET /api/users/list", "a" * 64, "Verify task-level picks"):
+            self.assertEqual(flow.flow_label(label), label)
+        self.assertEqual(flow.flow_label("a" * 200), "a" * 160)
+        for label in ("ghp_demo", "github_pat_demo", "sk-demo", "eyJdemo.demo", "Bearer demo", "token=test",
+                      "secret: test", "password = test", "api_key:demo", r"Z:\demo\app", "/Users/demo", "/home/demo"):
+            self.assertEqual(flow.flow_label(label), "[redacted]", label)
+
+    def test_flow_spec_ids_keep_the_full_plan_key_even_when_display_labels_match(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+        names = ["A" * 160 + suffix for suffix in ("1", "2")]
+
+        def seed(config, state):
+            state["specs"] = {name: {"kind": "spec", "plan": name, "state": "writing", "fix": "Revise"}
+                              for name in names}
+
+        engine.transact("proj-a", seed, "seed")
+        rows = engine.flow_status("proj-a")["running"]
+        self.assertEqual([r["id"] for r in rows], ["spec:" + name for name in names])
+        self.assertEqual(rows[0]["plan"], rows[1]["plan"])
+
     def test_flow_reads_only_the_selected_copy_and_only_display_fields(self):
         port = self.server.server_address[1]
         cookie = self.unlock()
@@ -524,6 +555,59 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([(r["step"], r["model"], r["type"]) for r in rows],
                          [("implementer", "demo-1", "ask"), ("reviewerChecks", "demo-2", "ask"),
                           ("devops", "demo-3", "ask"), ("leadNote", "demo-4", "task")])
+
+    def test_flow_devops_has_only_one_task_even_while_repairing_the_pipeline(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+
+        def seed(config, state):
+            state["devops"]["A"] = {"worker": "w3", "state": "working"}
+            state["workers"]["w3"] = {"state": "working", "role": "devops", "model": "demo"}
+            # A potential repair comes first, but an explicit merge holder takes priority.
+            for i, status in enumerate(("pipeline_wait", "confirmed", "ci_failed", "pipeline_wait", "merging")):
+                key = f"t{i}"
+                state["tasks"][key] = {"id": key, "task": key, "plan": "A", "state": status}
+            state["tasks"]["t4"]["devops"] = "w3"
+
+        def models():
+            return {t["id"]: t["model"] for t in engine.flow_status("proj-a")["running"]}
+
+        engine.transact("proj-a", seed, "seed")
+        self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": None, "t4": "demo"})
+
+        def repair(config, state):
+            state["tasks"]["t4"]["state"] = "merged"
+            state["workers"]["w3"]["job"] = {"reported": True}
+
+        engine.transact("proj-a", repair, "repair")
+        self.assertEqual(models(), {"t0": "demo", "t1": None, "t2": None, "t3": None})
+        engine.transact("proj-a", lambda c, s: s["tasks"]["t0"].update(waitingOn="t5"), "pipeline")
+        self.assertEqual(models(), {"t0": None, "t1": None, "t2": None, "t3": "demo"})
+
+    def test_flow_alerts_only_for_current_ci_failures_and_tolerates_old_state(self):
+        engine = flow.Flow(homes.database(self.home_a))
+        self.addCleanup(engine.close)
+
+        def seed(config, state):
+            state["specs"] = None
+            state["workers"]["w1"] = {"state": "working"}
+            for i, status in enumerate(("merging", "implementing", "ci_failed", "pipeline_wait", "waiting",
+                                        "implementing", "merged")):
+                key = f"t{i}"
+                state["tasks"][key] = {"id": key, "task": key, "plan": "A", "state": status, "history": None}
+            state["tasks"]["t0"].update(job="triage", merger="harness")
+            state["tasks"]["t1"].update(returned="CI failed earlier", type=None, implementer="w1",
+                                         history=[{}, {"to": "implementing", "note": "CI failed"}])
+            state["tasks"]["t4"]["ciFailure"] = True
+            state["tasks"]["t5"].update(fix={"kind": "ci"}, returned=None)
+            state["tasks"]["t6"]["history"] = [{"to": "merged"}]
+
+        engine.transact("proj-a", seed, "seed")
+        data = engine.flow_status("proj-a")
+        self.assertEqual([a["id"] for a in data["alerts"]], ["t2", "t3", "t4", "t5"])
+        self.assertEqual(data["shipped"], {"total": 1, "daily": {}})
+        row = data["running"][1]
+        self.assertEqual((row["model"], row["startedAt"], row["type"]), (None, None, "task"))
 
     def test_flow_counts_merge_moves_in_utc_and_reads_latest_lessons(self):
         engine = flow.Flow(homes.database(self.home_a))
