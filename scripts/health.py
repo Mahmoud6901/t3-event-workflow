@@ -32,7 +32,11 @@ def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary.write_text(json.dumps(value), encoding="utf-8")
     with _updates:  # Windows can refuse two simultaneous replacements of the same destination.
-        os.replace(temporary, path)
+        try:
+            os.replace(temporary, path)
+        except OSError:
+            temporary.unlink(missing_ok=True)  # Another process holding the file must not leave temp files behind.
+            raise
 
 
 def stamp(now=None):

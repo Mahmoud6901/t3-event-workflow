@@ -1332,11 +1332,11 @@ def maintain_rechecks(state, stamp):
             job["at"] = stamp
         elif not job.get("local") and at <= cutoff:
             pending.remove(job)
-            unchecked(state, job.get("sha", "")[:12] or job["branch"], "CI did not report a result in time")
+            unchecked(state, (job.get("sha") or "")[:12] or job["branch"], "CI did not report a result in time")
     while len(pending) > MAX_RECHECKS:
-        oldest = next(i for i, job in enumerate(pending) if not job.get("started"))
+        oldest = next((i for i, job in enumerate(pending) if not job.get("started")), 0)
         job = pending.pop(oldest)
-        unchecked(state, job.get("sha", "")[:12] or job["branch"], "the check queue was full")
+        unchecked(state, (job.get("sha") or "")[:12] or job["branch"], "the check queue was full")
     if pending:
         state["ciRecheck"] = pending
     else:
@@ -2373,7 +2373,7 @@ class Flow:
         folder = self.path.parent / "checks" / places.segment(project)
         folder.mkdir(parents=True, exist_ok=True)
         temporary = tempfile.TemporaryDirectory(prefix="t3-check-", dir=folder)
-        tree = temporary.name
+        tree, ran = temporary.name, False
         try:
             git(tree, "init", "-q", env=env, timeout=120)
             source = root
@@ -2395,8 +2395,7 @@ class Flow:
                 return None
             job["started"] = True
             evidence = self.run_checks(config, project, "merged", tree, sha, disposable_env=env)
-            if clean:
-                health.ok(self.path.parent, "worktree")
+            ran = True
             failed = [r for r in evidence["results"] if not r["passed"]]
             return {"status": "failed" if failed else "passed", "local": True, "failed": [r["name"] for r in failed],
                     "tail": "\n".join(line for r in failed for line in (r["tail"], r["error"]) if line)}
@@ -2405,6 +2404,10 @@ class Flow:
                 temporary.cleanup()
             except OSError as error:
                 health.failed(self.path.parent, "worktree", f"Merge checkout cleanup: {type(error).__name__}")
+            else:
+                # Only a full run that cleaned up after itself, with no earlier leftovers, clears worktree health.
+                if ran and clean:
+                    health.ok(self.path.parent, "worktree")
 
     # Watcher passes open fresh database connections. Keep their place in memory, never in the audit log.
     _ci_cursor = {}
