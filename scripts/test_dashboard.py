@@ -472,7 +472,10 @@ class ServerTests(unittest.TestCase):
         for label in ("Add token refresh", "Fix password reset", "Set cookie on unlock", "Never log secret values",
                       "Add GET /api/flow route", "GET /api/users/list", "a" * 64, "Verify task-level picks"):
             self.assertEqual(flow.flow_label(label), label)
-        self.assertEqual(flow.flow_label("a" * 200), "a" * 160)
+        self.assertEqual(flow.flow_label("a" * 200), "a" * 159 + "…")
+        self.assertEqual(flow.flow_label("a" * 160), "a" * 160)
+        lesson = "Blank names passed. Rule: reject blank names. Enforced by: " + "the empty name test " * 15
+        self.assertEqual(flow.flow_label(lesson.strip(), limit=flow.LESSON_CHARS), lesson.strip())
         for label in ("ghp_demo", "github_pat_demo", "sk-demo", "eyJdemo.demo", "Bearer demo", "token=test",
                       "secret: test", "password = test", "api_key:demo", r"Z:\demo\app", "X:/demo/app",
                       r"Open \\host\share\demo", "/Users/demo", "/home/demo"):

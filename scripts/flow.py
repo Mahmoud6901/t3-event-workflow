@@ -1277,8 +1277,8 @@ def flow_shipped(tasks):
     return {"daily": dict(sorted(daily.items())), "total": total}
 
 
-def flow_label(value, private=()):
-    """Short display text, with credential values and machine paths kept out."""
+def flow_label(value, private=(), limit=160):
+    """Short display text, with credential values and machine paths kept out. Cut text ends in an ellipsis."""
     if re.search(r"(?i)\b[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<![\w./])/(?:users|home)/|\bbearer\s+\S+|"
                  r"\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*\S+|"
                  r"\b(?:ghp_|github_pat_|sk-|eyJ)[\w.-]+", value):
@@ -1286,7 +1286,7 @@ def flow_label(value, private=()):
     folded = value.casefold()
     if any(part and part.casefold() in folded for part in private):
         return "[redacted]"
-    return value[:160]
+    return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
 
 
 def failure_report(config, state, outcome, sha):
@@ -1364,7 +1364,8 @@ def flow_lessons(workspace, private=()):
                         latest = [item[1].strip(), *latest[:2]]
     except (OSError, RuntimeError):
         pass
-    return {"count": count, "latest": [flow_label(item, private) for item in latest]}
+    # A lesson may use its full length; cutting it hides the rule or the check that enforces it.
+    return {"count": count, "latest": [flow_label(item, private, LESSON_CHARS) for item in latest]}
 
 
 class Flow:
