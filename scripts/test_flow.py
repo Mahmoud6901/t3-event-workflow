@@ -4571,7 +4571,7 @@ class FlowTests(unittest.TestCase):
 
     def test_shared_engineering_rules_exist_and_docs_worker_brief_embeds_them(self):
         rules = flow.ENGINEERING_RULES.read_text(encoding="utf-8")
-        for phrase in ("Every rule becomes a test", "regression test", "Never delete, skip, or weaken tests",
+        for phrase in ("Avoid over-engineering. Simpler design comes first.", "Every rule becomes a test", "regression test", "Never delete, skip, or weaken tests",
                        "Never loosen public types silently", "Delete dead code", "Store own copies of registered data"):
             self.assertIn(phrase, rules)
         self.remove_from_main("AGENTS.md", "docs/lessons.md")

@@ -2,6 +2,7 @@
 
 Quality comes from deterministic checks (types, lint, format, tests, and CI), not agent judgment.
 
+- **Avoid over-engineering. Simpler design comes first.** Build the simplest design that meets the task; add layers, options, or abstractions only when a real need calls for them.
 - **Every rule becomes a test.** If a requirement, invariant, or boundary matters, prove it with an automated test.
 - **Bug fixes ship with a regression test.** Every bug fix adds a test that fails before the fix and passes after it.
 - **Never delete, skip, or weaken tests.** Fix the code or update tests only when the intended behavior itself changed and the task calls for it.
