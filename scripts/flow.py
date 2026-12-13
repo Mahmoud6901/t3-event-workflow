@@ -5300,7 +5300,7 @@ class Flow:
                              f"{slash(ENGINEERING_RULES)} verbatim, adding the section if it is missing.{also} "
                              "Change nothing else.",
                     "owns": owns, "after": [], "state": "waiting", "rev": 0, "history": []}
-            if state.get("docsOn", True):
+            if state.get("docsOn", True) and not copies:  # The docs worker changes no code, and a copy may be a test.
                 task.update(kind="docs", covers=[])
             state["tasks"][task_id] = task
             state["rulesTask"] = task_id

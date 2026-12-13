@@ -4673,6 +4673,7 @@ class FlowTests(unittest.TestCase):
         (task,) = self.stored()["tasks"].values()
         self.assertEqual(task["owns"][:2], ["AGENTS.md", "test/rules_test.js"], "one quoted line is not a copy")
         self.assertNotIn("notes.md", task["owns"])
+        self.assertNotIn("kind", task, "an implementer, since the docs worker changes no code")
         self.assertIn("update each copy to the new rules the same way: test/rules_test.js.", call["arguments"]["task"])
 
     def test_with_docs_off_an_implementer_updates_the_shared_rules(self):
