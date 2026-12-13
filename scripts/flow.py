@@ -6,6 +6,7 @@ and every write is one transaction on the harness database (store.py).
 """
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
 import json
 import os
@@ -691,6 +692,25 @@ def bootstrapping(state):
     """Whether the project bootstrap task holds plans not started yet: only while it can still finish without the user."""
     task = state["tasks"].get(state.get("bootstrap"))
     return bool(task) and task["state"] not in (*FINISHED, "blocked", "asking") and not task.get("held")
+
+
+RULES_HEADING = re.compile(r"#{1,6}\s*shared engineering rules", re.I)
+
+
+def rules_lines(text):
+    """The rules' meaningful lines: trimmed, without blank lines or a "Shared engineering rules" heading."""
+    return [line.strip() for line in text.splitlines() if line.strip() and not RULES_HEADING.fullmatch(line.strip())]
+
+
+def shared_rules_current(agents_text, rules_text):
+    """Whether AGENTS.md has a "## Shared engineering rules" section holding exactly the rules file's lines."""
+    lines = agents_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.fullmatch(r"##\s*shared engineering rules", line.strip(), re.I)),
+                 None)
+    if start is None:
+        return False
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"##\s", lines[i])), len(lines))
+    return rules_lines("\n".join(lines[start + 1:end])) == rules_lines(rules_text)
 
 
 def has_test_file(paths):
@@ -2891,6 +2911,7 @@ class Flow:
         self.harness_merges(project)
         self.bootstrap(project)
         self.guide(project)
+        self.rules_sync(project)
         self.check_branch_ci(project)
         config, state = self.load(project)
         ready = {t["id"] for t in state["tasks"].values()
@@ -5210,6 +5231,58 @@ class Flow:
                                  "started wait for it.")
             return {"guide": task_id}
         self.transact(project, change, "guide")
+
+    def rules_sync(self, project):
+        """While active, after bootstrap has looked: when the default branch's AGENTS.md lacks the current shared
+        engineering rules, one task brings them in, by the docs worker when it is on, else by an implementer. Looked
+        at again only when the branch head or the rules change; nothing is kept while git cannot tell."""
+        config, state = self.load(project)
+        tree, branch = config["workspace"], config["branch"]
+
+        def pending(state):
+            task = state["tasks"].get(state.get("rulesTask"))
+            return (state["control"] != "active" or "bootstrap" not in state or bootstrapping(state) or guiding(state)
+                    or bool(task and task["state"] not in FINISHED))
+
+        def head():
+            code, out, _ = git(tree, "rev-parse", f"origin/{branch}", check=False)
+            return None if code else out.strip()
+
+        rules = ENGINEERING_RULES.read_text(encoding="utf-8")
+        digest = hashlib.sha256("\n".join(rules_lines(rules)).encode()).hexdigest()[:16]
+        before = head()
+        if pending(state) or before is None or state.get("rulesKey") == f"{before} {digest}":
+            return
+        snap = self.repo_snapshot(config)
+        after = head()
+        if snap is None or after is None:
+            return
+        agents = snap[1](AGENTS)
+        current = agents is None or shared_rules_current(agents, rules)  # A missing file is guide's or bootstrap's.
+
+        def change(config, state):
+            if pending(state):
+                return {}
+            state["rulesKey"] = f"{after} {digest}"
+            if current:
+                return {}
+            name, count = "Shared engineering rules", 1
+            while name in state["plans"]:
+                count += 1
+                name = f"Shared engineering rules ({count})"
+            state["plans"][name] = {"plan": name, "owns": [AGENTS], "dependsOn": [], "status": "open", "started": False}
+            task_id = next_id(state, "t")
+            task = {"id": task_id, "plan": name, "task": f"Update the shared engineering rules in {AGENTS}",
+                    "brief": f"Make the \"## Shared engineering rules\" section of {AGENTS} hold "
+                             f"{slash(ENGINEERING_RULES)} verbatim, adding the section if it is missing. Change nothing else.",
+                    "owns": [AGENTS], "after": [], "state": "waiting", "rev": 0, "history": []}
+            if state.get("docsOn", True):
+                task.update(kind="docs", covers=[])
+            state["tasks"][task_id] = task
+            state["rulesTask"] = task_id
+            state["tell"].append(f"{AGENTS} does not hold the current shared engineering rules: a task updates them.")
+            return {"rulesTask": task_id}
+        self.transact(project, change, "rules_sync")
 
     def stop_summary(self, state):
         """Once per stop of an active binding: when nothing can move without the user (no worker working or about to

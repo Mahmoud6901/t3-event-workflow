@@ -70,6 +70,7 @@ SCORES = {"fetched": "2026-11-22", "boards": {"livebench": {
 
 ORCH = "thread-orch"
 PROJECT = "proj-1"
+SHARED_RULES = flow.ENGINEERING_RULES.read_text(encoding="utf-8")
 REPO = "owner/app"
 LESSON = "Blank names passed. Rule: Reject blank names. Enforced by: the empty name test."
 OTHER_LESSON = "Long names broke login. Rule: Limit name length. Enforced by: the length test."
@@ -225,7 +226,8 @@ class FlowTests(unittest.TestCase):
         (self.workspace / "docs").mkdir()
         (self.workspace / "docs/lessons.md").write_text("# Lessons\n")
         # Baseline self-checking setup so unrelated tests do not start with a bootstrap or AGENTS.md task first.
-        (self.workspace / "AGENTS.md").write_text("# Agents\nRun npm run check before every commit; it must pass.\n")
+        (self.workspace / "AGENTS.md").write_text("# Agents\nRun npm run check before every commit; it must pass.\n\n"
+                                                  "## Shared engineering rules\n\n" + SHARED_RULES)
         git(self.workspace, "add", ".")
         git(self.workspace, "commit", "-m", "start")
         git(self.workspace, "push", "origin", "main")
@@ -2932,7 +2934,7 @@ class FlowTests(unittest.TestCase):
         clone = self.hub.helper()
         git(clone, "checkout", "-B", "main", "origin/main")
         if present:
-            (clone / "AGENTS.md").write_text("# Agents\nRun the tests.\n")
+            (clone / "AGENTS.md").write_text("# Agents\nRun the tests.\n\n## Shared engineering rules\n\n" + SHARED_RULES)
             git(clone, "add", "AGENTS.md")
         else:
             git(clone, "rm", "AGENTS.md")
@@ -3315,7 +3317,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.start(), [], "the queued plan waits for AGENTS.md")
         self.assertEqual(self.start(), [], "and it is added once only")
         self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing", "waiting"])
-        worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\nRun the tests.\n"})
+        worker, token, tree = self.work(guide, {"AGENTS.md": "# Agents\nRun the tests.\n\n## Shared engineering rules\n\n"
+                                                             + SHARED_RULES})
         refused = self.worker("unchanged", worker, token, "--why", "Nothing to write.")
         self.assertFalse(refused["ok"], "the file is missing and the task owns it")
         self.hub.open(8, f"t3/{worker}", ["AGENTS.md"])
@@ -4625,6 +4628,59 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.hub.merged, [8])
         self.assertEqual(git(self.origin, "show", "main:docs/lessons.md"), "# Lessons")
         self.assertIn("Fix the login typo", implementer["arguments"]["task"])
+
+    RULES_TASK = "Update the shared engineering rules in AGENTS.md"
+
+    def test_shared_rules_current_compares_the_section_line_by_line(self):
+        rules = "# Shared engineering rules\n\nIntro.\n\n- **One.** First.\n- **Two.** Second.\n"
+        good = "# Agents\nTop.\n\n## Shared engineering rules\n\n" + rules + "\n## Lessons\n- A lesson.\n"
+        self.assertTrue(flow.shared_rules_current(good, rules))
+        self.assertTrue(flow.shared_rules_current(good.replace("# Shared engineering rules\n\nIntro.", "Intro.  "), rules),
+                        "the file's own heading and spacing do not matter")
+        self.assertFalse(flow.shared_rules_current(good.replace("Second.", "Changed."), rules))
+        self.assertFalse(flow.shared_rules_current(good.replace("- **Two.** Second.\n", ""), rules), "a rule is missing")
+        self.assertFalse(flow.shared_rules_current("# Agents\nNo rules.\n", rules), "no section")
+        self.assertFalse(flow.shared_rules_current(good.replace("## Lessons\n", ""), rules),
+                         "the section ends only at the next ## heading")
+
+    def test_agents_md_with_old_shared_rules_gets_one_docs_task_that_updates_them(self):
+        self.push_main("AGENTS.md", "# Agents\nRun npm run check before every commit; it must pass.\n\n"
+                                    "## Shared engineering rules\n\n- **An old rule.** Gone now.\n")
+        self.bind(docs=True)
+        (call,) = self.start()
+        self.assertIn("AGENTS.md does not hold the current shared engineering rules: a task updates them.",
+                      self.last_step["tell"])
+        (task,) = self.status()["tasks"]
+        self.assertEqual((task["task"], task["state"]), (self.RULES_TASK, "implementing"))
+        stored = self.stored()["tasks"][task["id"]]
+        self.assertEqual((stored["kind"], stored["owns"][0]), ("docs", "AGENTS.md"))
+        brief = call["arguments"]["task"]
+        self.assertIn(flow.slash(flow.ENGINEERING_RULES), brief)
+        self.assertIn("Change nothing else", brief)
+        self.assertEqual(self.start(), [], "one task at a time")
+        self.assertEqual([t["task"] for t in self.status()["tasks"]], [self.RULES_TASK])
+
+    def test_with_docs_off_an_implementer_updates_the_shared_rules(self):
+        self.push_main("AGENTS.md", "# Agents\nRun npm run check before every commit; it must pass.\n")
+        self.bind()
+        self.start()
+        (task,) = self.stored()["tasks"].values()
+        self.assertEqual(task["task"], self.RULES_TASK)
+        self.assertNotIn("kind", task, "an ordinary task for the implementer")
+
+    def test_current_shared_rules_add_no_task_and_are_looked_at_again_only_after_the_branch_moves(self):
+        self.bind(docs=True)
+        self.assertEqual(self.start(), [])
+        key = self.stored()["rulesKey"]
+        self.push_main("AGENTS.md", "# Agents\nRun npm run check before every commit; it must pass.\n")
+        real = flow.Flow.repo_snapshot
+        with patch.object(flow.Flow, "repo_snapshot", side_effect=AssertionError("not looked at")):
+            self.assertEqual(self.start(), [], "origin/main has not been fetched since, so its head is the same")
+        self.assertEqual(self.stored()["rulesKey"], key)
+        git(self.workspace, "fetch", "origin", "main")
+        with patch.object(flow.Flow, "repo_snapshot", real):
+            self.start()
+        self.assertEqual([t["task"] for t in self.status()["tasks"]], [self.RULES_TASK])
 
     def test_bootstrap_detects_missing_agents_check_line_and_incomplete_ci_workflow(self):
         self.push_main("AGENTS.md", "# Agents\nNo check command rule here.\n")
