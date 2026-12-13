@@ -207,18 +207,40 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         error = dashboard.sanitize(res.get("error") if isinstance(res, dict) else "No answer", self.server.secret)
         self._send_json(502, {"ok": False, "error": error or "The project's own workflow did not answer"})
 
-    def _handle_flow(self, query):
+    def _flow_home(self, query):
+        """The one asked project's id and home, or (None, None) once an error is sent."""
         ids = parse.parse_qs(query, keep_blank_values=True).get("project", [])
         if len(ids) != 1 or not ids[0].strip():
             self._send_json(400, {"ok": False, "error": "Specify one project"})
-            return
+            return None, None
         home = homes.for_project(ids[0], self.server.homes_root)
         if not home:
             self._send_json(404, {"ok": False, "error": "Unknown project"})
+            return None, None
+        return ids[0], home
+
+    def _handle_flow_version(self, query):
+        """A cheap stamp of the project's database, so an open Flow page loads the board again only after a change."""
+        project, home = self._flow_home(query)
+        if not home:
             return
-        result = self.server.call_copy_fn(home, {"key": self.server.secret, "do": "flow", "projectId": ids[0]})
+        db = homes.database(home)
+        stamps = []
+        for path in (db, db.with_name(db.name + "-wal")):
+            try:
+                stat = path.stat()
+                stamps.append(f"{stat.st_mtime_ns}.{stat.st_size}")
+            except OSError:
+                stamps.append("-")
+        self._send_json(200, {"ok": True, "projectId": project, "version": ":".join(stamps)})
+
+    def _handle_flow(self, query):
+        project, home = self._flow_home(query)
+        if not home:
+            return
+        result = self.server.call_copy_fn(home, {"key": self.server.secret, "do": "flow", "projectId": project})
         # A failed or older copy can include command lines and paths in its error.
-        if not isinstance(result, dict) or not result.get("ok") or result.get("projectId") != ids[0]:
+        if not isinstance(result, dict) or not result.get("ok") or result.get("projectId") != project:
             self._send_json(502, {"ok": False, "error": "Project flow is unavailable"})
             return
         self._send_json(200, result)
@@ -424,6 +446,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_state()
                 elif path == "/api/flow":
                     self._handle_flow(parts.query)
+                elif path == "/api/flow/version":
+                    self._handle_flow_version(parts.query)
                 elif path == "/api/catalog":
                     self._handle_catalog()
                 elif path.startswith("/api/projects/") and path.endswith("/settings"):

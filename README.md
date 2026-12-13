@@ -238,7 +238,7 @@ is older. Workers that started before keep working, and each project's watcher r
 ## The dashboard
 
 The dashboard opens on **Flow**, a read-only view of one project. It remembers your choice and
-refreshes every five seconds while visible. An open page reloads itself after an update changes the
+shows each change within about a second while visible. An open page reloads itself after an update changes the
 dashboard, once you have no unsaved changes. Follow queued tasks, active workers and alerts, open
 the review gate for plans and pull requests waiting on you, and see daily merges and recent lessons.
 

@@ -1581,11 +1581,23 @@
     }
   }
 
+  // Every second the page asks whether the project's database changed, and loads the board only when it did (or
+  // FLOW_FULL_MS passed, for what lives outside it such as local check results).
   async function refreshFlow(selection) {
     let result;
+    let version = null;
     try {
-      result = await apiGet("/api/flow?project=" + encodeURIComponent(selection.id),
-        AbortSignal.any([selection.controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]));
+      const signal = AbortSignal.any([selection.controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]);
+      const query = "?project=" + encodeURIComponent(selection.id);
+      const stamp = await apiGet("/api/flow/version" + query, signal);
+      version = (stamp && stamp.ok && stamp.data && stamp.data.projectId === selection.id && stamp.data.version) || null;
+      const fresh = selection.data && Date.now() - selection.fullAt < FLOW_FULL_MS;
+      if (app.flow === selection && !app.locked && version && version === selection.version && fresh) {
+        app.loadedAt = new Date();
+        updateLoadedAt();
+        return;
+      }
+      if (app.flow === selection && !app.locked) result = await apiGet("/api/flow" + query, signal);
     } catch (e) {
       // Keep the last good snapshot until the next successful poll.
     }
@@ -1603,6 +1615,8 @@
       return;
     }
     $("flow-message").textContent = "";
+    selection.version = version;
+    selection.fullAt = Date.now();
     const day = new Date().toISOString().slice(0, 10);
     // Leave unchanged DOM (including focus and spinning rings) alone between polls.
     if (day !== selection.day || JSON.stringify(data) !== JSON.stringify(selection.data)) {
@@ -3936,7 +3950,8 @@
   // Only one poll at a time. Flow leaves the picker in place, so it can refresh while the picker has focus.
   // The editors also wait for unsaved changes, dialogs, menus and focused fields.
   const REFRESH_MS = 10000;
-  const FLOW_REFRESH_MS = 5000;
+  const FLOW_REFRESH_MS = 1000;
+  const FLOW_FULL_MS = 30000;
   const POLL_TIMEOUT_MS = 15000; // A poll that never answers would stop every later one.
   let refreshTimer;
   let refreshing = false;
