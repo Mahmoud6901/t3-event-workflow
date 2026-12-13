@@ -333,6 +333,7 @@
   async function apiGet(path, signal) {
     const resp = await fetch(path, { method: "GET", credentials: "same-origin", cache: "no-store", signal });
     if (signal && signal.aborted) return null;
+    noteBuild(resp);
     if (resp.status === 403) {
       app.locked = true;
       return { locked: true, status: 403, data: null };
@@ -344,6 +345,14 @@
       data = null;
     }
     return { locked: false, status: resp.status, ok: resp.ok, data };
+  }
+
+  // The server restarts with new page files after an update; an open page reloads itself at its next quiet poll.
+  function noteBuild(resp) {
+    const build = resp.headers.get("X-Dashboard-Build");
+    if (!build) return;
+    if (!app.build) app.build = build;
+    else if (build !== app.build) app.newBuild = true;
   }
 
   async function apiPost(path, payload) {
@@ -1575,7 +1584,8 @@
   async function refreshFlow(selection) {
     let result;
     try {
-      result = await apiGet("/api/flow?project=" + encodeURIComponent(selection.id), selection.controller.signal);
+      result = await apiGet("/api/flow?project=" + encodeURIComponent(selection.id),
+        AbortSignal.any([selection.controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]));
     } catch (e) {
       // Keep the last good snapshot until the next successful poll.
     }
@@ -3927,6 +3937,7 @@
   // The editors also wait for unsaved changes, dialogs, menus and focused fields.
   const REFRESH_MS = 10000;
   const FLOW_REFRESH_MS = 5000;
+  const POLL_TIMEOUT_MS = 15000; // A poll that never answers would stop every later one.
   let refreshTimer;
   let refreshing = false;
   let refreshPending = false;
@@ -3949,6 +3960,10 @@
 
   async function quietRefresh(immediate = false) {
     if (!quiet()) return;
+    if (app.newBuild) {
+      window.location.reload();
+      return;
+    }
     if (refreshing) {
       if (immediate) refreshPending = true;
       return;
@@ -3960,7 +3975,7 @@
         await refreshFlow(app.flow);
         return;
       }
-      const stateRes = await apiGet("/api/state");
+      const stateRes = await apiGet("/api/state", AbortSignal.timeout(POLL_TIMEOUT_MS));
       if (stateRes.locked) {
         app.locked = true;
         render();

@@ -679,6 +679,28 @@ class DashboardPagesTests(unittest.TestCase):
         """, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_an_open_page_notes_a_new_build_from_the_server_and_its_quiet_poll_reloads_it(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        source = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
+        note = re.search(r"^  function noteBuild\(.*?^  }", source, re.M | re.S).group()
+        done = subprocess.run([node], input="const app = {};\n" + note + """
+            const assert = require("node:assert/strict");
+            const answer = (build) => ({ headers: { get: (name) => name === "X-Dashboard-Build" ? build : null } });
+            noteBuild(answer(null));
+            assert.deepEqual(app, {});
+            noteBuild(answer("aaaa"));
+            noteBuild(answer("aaaa"));
+            assert.deepEqual(app, { build: "aaaa" });
+            noteBuild(answer("bbbb"));
+            assert.equal(app.newBuild, true);
+        """, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        refresh = re.search(r"^  async function quietRefresh\(.*?^  }", source, re.M | re.S).group()
+        self.assertRegex(refresh, r"if \(!quiet\(\)\) return;\s*if \(app\.newBuild\) \{\s*window\.location\.reload\(\);",
+                         "only a quiet page reloads: unsaved edits, dialogs and focused fields wait")
+
     def test_flow_page_in_chromium(self):
         chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chrome")
         if not chrome and sys.platform == "win32":

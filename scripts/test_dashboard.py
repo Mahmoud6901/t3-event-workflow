@@ -802,6 +802,17 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(self.secret, (self.state / "health" / "dashboard.json").read_text(encoding="utf-8"))
         self.assertNotIn(self.secret, (self.state / dashboard.LOG_FILE).read_text(encoding="utf-8"))
 
+    def test_api_answers_carry_the_page_files_build_and_a_restart_with_new_files_changes_it(self):
+        import dashboard_http
+        port = self.server.server_address[1]
+        build = dashboard_http.static_build(self.static)
+        self.assertRegex(build, r"^[0-9a-f]{16}$")
+        _, headers, _ = raw_request(port, "GET", "/api/state")
+        self.assertEqual(headers.get("X-Dashboard-Build"), build, "sent even before the browser is unlocked")
+        (self.static / "app.js").write_text("console.log('new');\n")
+        self.assertNotEqual(dashboard_http.static_build(self.static), build)
+        self.assertEqual(self.start_server().build, dashboard_http.static_build(self.static))
+
     def test_static_files_content_types_no_directory_listing_and_no_path_escaping(self):
         port = self.server.server_address[1]
         expected_csp = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

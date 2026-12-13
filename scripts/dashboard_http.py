@@ -4,6 +4,7 @@ Kept apart from dashboard.py because the hooks import that file on every tool ca
 """
 from concurrent.futures import ThreadPoolExecutor
 from http import cookies
+import hashlib
 import http.server
 import json
 import mimetypes
@@ -18,6 +19,17 @@ import health
 import homes
 
 
+def static_build(folder):
+    """A short id of the page's own files, so an open page can tell that the server now serves new ones."""
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(p for p in Path(folder).rglob("*") if p.is_file()):
+            digest.update(path.relative_to(folder).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    except OSError:
+        return ""
+    return digest.hexdigest()[:16]
+
+
 class DashboardServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"  # Windows SO_REUSEADDR allows two servers on one port.
     daemon_threads = True
@@ -27,6 +39,7 @@ class DashboardServer(http.server.ThreadingHTTPServer):
         self.state_dir = Path(state_dir)
         self.homes_root = Path(homes_root)
         self.static_dir = Path(static_dir)
+        self.build = static_build(self.static_dir)  # The server restarts when its code changes.
         self.secret = secret
         self.expected_cookie = dashboard.cookie_value(secret)
         self.used_tickets = {}  # Each opening ticket's stamp and when it was used: a ticket works once.
@@ -69,7 +82,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", no_store=True)
+        self._send_bytes(status, body, "application/json; charset=utf-8", no_store=True,
+                         extra_headers=[("X-Dashboard-Build", self.server.build)])
 
     def _check_host(self, path):
         port = self._port()
