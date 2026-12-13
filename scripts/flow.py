@@ -702,15 +702,34 @@ def rules_lines(text):
     return [line.strip() for line in text.splitlines() if line.strip() and not RULES_HEADING.fullmatch(line.strip())]
 
 
-def shared_rules_current(agents_text, rules_text):
-    """Whether AGENTS.md has a "## Shared engineering rules" section holding exactly the rules file's lines."""
+def shared_rules_section(agents_text):
+    """The meaningful lines of AGENTS.md's "## Shared engineering rules" section, or None without one."""
     lines = agents_text.splitlines()
     start = next((i for i, line in enumerate(lines) if re.fullmatch(r"##\s*shared engineering rules", line.strip(), re.I)),
                  None)
     if start is None:
-        return False
+        return None
     end = next((i for i in range(start + 1, len(lines)) if re.match(r"##\s", lines[i])), len(lines))
-    return rules_lines("\n".join(lines[start + 1:end])) == rules_lines(rules_text)
+    return rules_lines("\n".join(lines[start + 1:end]))
+
+
+def shared_rules_current(agents_text, rules_text):
+    """Whether AGENTS.md has a "## Shared engineering rules" section holding exactly the rules file's lines."""
+    return shared_rules_section(agents_text) == rules_lines(rules_text)
+
+
+def rules_copies(tree, ref, agents_text):
+    """Files on ref other than AGENTS.md that copy its shared rules section, such as a test that checks it word for word:
+    each holds at least three of its longer lines, or all of them when it has fewer."""
+    old = [line for line in shared_rules_section(agents_text) or [] if len(line) >= 40]
+    if not old:
+        return []
+    patterns = [arg for line in old for arg in ("-e", line)]
+    code, out, _ = git(tree, "grep", "-c", "-F", *patterns, ref, "--", ".", f":!{AGENTS}", check=False)
+    if code:
+        return []
+    found = (line[len(ref) + 1:].rpartition(":") for line in out.splitlines() if line.startswith(ref + ":"))
+    return sorted(path for path, _, count in found if count.isdigit() and int(count) >= min(3, len(old)))
 
 
 def has_test_file(paths):
@@ -5259,6 +5278,7 @@ class Flow:
             return
         agents = snap[1](AGENTS)
         current = agents is None or shared_rules_current(agents, rules)  # A missing file is guide's or bootstrap's.
+        copies = [] if current else rules_copies(tree, f"origin/{branch}", agents)
 
         def change(config, state):
             if pending(state):
@@ -5270,12 +5290,16 @@ class Flow:
             while name in state["plans"]:
                 count += 1
                 name = f"Shared engineering rules ({count})"
-            state["plans"][name] = {"plan": name, "owns": [AGENTS], "dependsOn": [], "status": "open", "started": False}
+            owns = [AGENTS, *copies]
+            state["plans"][name] = {"plan": name, "owns": owns, "dependsOn": [], "status": "open", "started": False}
             task_id = next_id(state, "t")
+            also = (f" These files copy the old section, such as a test that checks it word for word: update each copy "
+                    f"to the new rules the same way: {', '.join(copies)}." if copies else "")
             task = {"id": task_id, "plan": name, "task": f"Update the shared engineering rules in {AGENTS}",
                     "brief": f"Make the \"## Shared engineering rules\" section of {AGENTS} hold "
-                             f"{slash(ENGINEERING_RULES)} verbatim, adding the section if it is missing. Change nothing else.",
-                    "owns": [AGENTS], "after": [], "state": "waiting", "rev": 0, "history": []}
+                             f"{slash(ENGINEERING_RULES)} verbatim, adding the section if it is missing.{also} "
+                             "Change nothing else.",
+                    "owns": owns, "after": [], "state": "waiting", "rev": 0, "history": []}
             if state.get("docsOn", True):
                 task.update(kind="docs", covers=[])
             state["tasks"][task_id] = task

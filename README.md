@@ -17,7 +17,8 @@ when the project has none, in one more pull request, reviewed unless it changes 
 project with no `AGENTS.md` gets it first: plans that have not started wait for it. Whenever the default
 branch moves or the shared rules change, the workflow compares that section with
 `assets/engineering-rules.md`; when it differs or is missing, one task updates it, given to the docs worker
-when it is on and to an implementer when it is off. You can turn the
+when it is on and to an implementer when it is off. That task also updates any file that copies the old
+section, such as a test that checks it word for word. You can turn the
 lead, reviewer, DevOps or docs worker off for the project, or skip the reviewer or DevOps for one task
 or docs for one plan; with DevOps off or skipped, the workflow merges confirmed PRs itself, with no
 model. When GitHub cannot run CI, as when its billing stops Actions, you can turn CI off: implementers

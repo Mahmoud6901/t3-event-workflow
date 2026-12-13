@@ -4660,6 +4660,21 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.start(), [], "one task at a time")
         self.assertEqual([t["task"] for t in self.status()["tasks"]], [self.RULES_TASK])
 
+    def test_files_that_copy_the_old_shared_rules_section_join_the_rules_task(self):
+        old = ["- **First old rule.** Keep every function small and named for what it does.",
+               "- **Second old rule.** Check inputs at the edges and trust them inside.",
+               "- **Third old rule.** Write the test before the change it covers."]
+        self.push_main("AGENTS.md", "# Agents\nRun npm run check before every commit; it must pass.\n\n"
+                                    "## Shared engineering rules\n\n" + "\n".join(old) + "\n")
+        self.push_main("test/rules_test.js", "const rules = `\n" + "\n".join(old) + "\n`;\n")
+        self.push_main("notes.md", "Quoted once: " + old[0] + "\n")
+        self.bind(docs=True)
+        (call,) = self.start()
+        (task,) = self.stored()["tasks"].values()
+        self.assertEqual(task["owns"][:2], ["AGENTS.md", "test/rules_test.js"], "one quoted line is not a copy")
+        self.assertNotIn("notes.md", task["owns"])
+        self.assertIn("update each copy to the new rules the same way: test/rules_test.js.", call["arguments"]["task"])
+
     def test_with_docs_off_an_implementer_updates_the_shared_rules(self):
         self.push_main("AGENTS.md", "# Agents\nRun npm run check before every commit; it must pass.\n")
         self.bind()
