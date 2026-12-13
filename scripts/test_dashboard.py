@@ -460,32 +460,33 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertEqual(json.loads(body)["error"], "Project flow is unavailable")
 
-    def test_flow_version_requires_unlock_and_changes_only_when_the_projects_database_does(self):
+    def test_flow_events_require_unlock_and_push_the_build_at_once_and_after_each_change_to_the_database(self):
         port = self.server.server_address[1]
-        path = "/api/flow/version?project=proj-a"
+        path = "/api/flow/events?project=proj-a"
         self.assertEqual(raw_request(port, "GET", path)[0], 403)
         headers = {"Cookie": self.unlock()}
         for query, expected in (("", 400), ("?project=a&project=b", 400), ("?project=missing", 404)):
-            self.assertEqual(raw_request(port, "GET", "/api/flow/version" + query, headers)[0], expected)
-        self.server.call_copy_fn = lambda home, payload: self.fail("a version check never runs the project's copy")
-
-        def version():
-            status, _, body = raw_request(port, "GET", path, headers)
-            self.assertEqual(status, 200, body)
-            data = json.loads(body)
-            self.assertEqual(data["projectId"], "proj-a")
-            return data["version"]
-
-        first = version()
-        self.assertEqual(version(), first, "nothing changed")
+            self.assertEqual(raw_request(port, "GET", "/api/flow/events" + query, headers)[0], expected)
+        self.server.call_copy_fn = lambda home, payload: self.fail("a stream never runs the project's copy")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+        event = f"data: {self.server.build}\n".encode()
+        self.assertEqual(resp.readline(), event, "the build arrives as soon as the stream opens")
+        self.assertEqual(resp.readline(), b"\n")
         engine = flow.Flow(homes.database(self.home_a))
         self.addCleanup(engine.close)
-        time.sleep(0.05)
 
         def seed(config, state):
             state["tasks"]["t9"] = {"id": "t9", "task": "New task", "plan": "Guide", "state": "waiting", "history": []}
         engine.transact("proj-a", seed, "seed")
-        self.assertNotEqual(version(), first, "a change to the project shows at the next check")
+        self.assertEqual(resp.readline(), event, "a change to the project is pushed")
+        self.server.closing.set()
+        rest = resp.read()  # Returns only because the stream ends when the server stops.
+        self.assertLessEqual(set(rest.split(b"\n")), {event.strip(), b""}, "only build events, no stray lines")
 
     def test_flow_round_trips_a_long_project_id(self):
         project = "a" * 48

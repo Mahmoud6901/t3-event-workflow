@@ -350,6 +350,10 @@
   // The server restarts with new page files after an update; an open page reloads itself at its next quiet poll.
   function noteBuild(resp) {
     const build = resp.headers.get("X-Dashboard-Build");
+    noteBuildId(build);
+  }
+
+  function noteBuildId(build) {
     if (!build) return;
     if (!app.build) app.build = build;
     else if (build !== app.build) app.newBuild = true;
@@ -1546,6 +1550,7 @@
     app.flow = { id, controller: new AbortController(), data: null, unavailable: false };
     $("flow-content").replaceChildren();
     $("flow-message").textContent = t("nav.loading");
+    watchFlow();
     quietRefresh(true);
   }
 
@@ -1581,23 +1586,11 @@
     }
   }
 
-  // Every second the page asks whether the project's database changed, and loads the board only when it did (or
-  // FLOW_FULL_MS passed, for what lives outside it such as local check results).
   async function refreshFlow(selection) {
     let result;
-    let version = null;
     try {
-      const signal = AbortSignal.any([selection.controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]);
-      const query = "?project=" + encodeURIComponent(selection.id);
-      const stamp = await apiGet("/api/flow/version" + query, signal);
-      version = (stamp && stamp.ok && stamp.data && stamp.data.projectId === selection.id && stamp.data.version) || null;
-      const fresh = selection.data && Date.now() - selection.fullAt < FLOW_FULL_MS;
-      if (app.flow === selection && !app.locked && version && version === selection.version && fresh) {
-        app.loadedAt = new Date();
-        updateLoadedAt();
-        return;
-      }
-      if (app.flow === selection && !app.locked) result = await apiGet("/api/flow" + query, signal);
+      result = await apiGet("/api/flow?project=" + encodeURIComponent(selection.id),
+        AbortSignal.any([selection.controller.signal, AbortSignal.timeout(POLL_TIMEOUT_MS)]));
     } catch (e) {
       // Keep the last good snapshot until the next successful poll.
     }
@@ -1615,8 +1608,6 @@
       return;
     }
     $("flow-message").textContent = "";
-    selection.version = version;
-    selection.fullAt = Date.now();
     const day = new Date().toISOString().slice(0, 10);
     // Leave unchanged DOM (including focus and spinning rings) alone between polls.
     if (day !== selection.day || JSON.stringify(data) !== JSON.stringify(selection.data)) {
@@ -3949,9 +3940,10 @@
   // ---------- quiet refresh ----------
   // Only one poll at a time. Flow leaves the picker in place, so it can refresh while the picker has focus.
   // The editors also wait for unsaved changes, dialogs, menus and focused fields.
+  // Flow changes arrive pushed by the server; its slow poll catches what lives outside the database, such as local
+  // check results.
   const REFRESH_MS = 10000;
-  const FLOW_REFRESH_MS = 1000;
-  const FLOW_FULL_MS = 30000;
+  const FLOW_REFRESH_MS = 30000;
   const POLL_TIMEOUT_MS = 15000; // A poll that never answers would stop every later one.
   let refreshTimer;
   let refreshing = false;
@@ -3962,6 +3954,24 @@
     if (!document.hidden) {
       refreshTimer = setInterval(quietRefresh, app.route.view === "flow" ? FLOW_REFRESH_MS : REFRESH_MS);
     }
+    watchFlow();
+  }
+
+  // One open stream for the shown project while the page is visible. The server sends its build id when the stream
+  // opens and again after each change to the project's database; the browser reconnects a dropped stream by itself.
+  let flowEvents = null;
+  function watchFlow() {
+    const id = app.route.view === "flow" && !document.hidden && app.flow ? app.flow.id : null;
+    if (flowEvents && flowEvents.id === id) return;
+    if (flowEvents) flowEvents.source.close();
+    flowEvents = null;
+    if (!id) return;
+    const source = new EventSource("/api/flow/events?project=" + encodeURIComponent(id));
+    source.onmessage = (event) => {
+      noteBuildId(event.data);
+      return quietRefresh(true);
+    };
+    flowEvents = { id, source };
   }
 
   function quiet() {

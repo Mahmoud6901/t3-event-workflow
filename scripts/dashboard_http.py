@@ -18,6 +18,9 @@ import dashboard
 import health
 import homes
 
+FLOW_WATCH_SECONDS = 0.25  # How often an open Flow stream looks at its project's database.
+FLOW_PING_SECONDS = 15  # A quiet stream sends a comment now and then, so it ends soon after its page closes.
+
 
 def static_build(folder):
     """A short id of the page's own files, so an open page can tell that the server now serves new ones."""
@@ -28,6 +31,19 @@ def static_build(folder):
     except OSError:
         return ""
     return digest.hexdigest()[:16]
+
+
+def database_stamp(home):
+    """The size and time of the project's database and its write-ahead log: they change with every write."""
+    db = homes.database(home)
+    stamps = []
+    for path in (db, db.with_name(db.name + "-wal")):
+        try:
+            stat = path.stat()
+            stamps.append(f"{stat.st_mtime_ns}.{stat.st_size}")
+        except OSError:
+            stamps.append("-")
+    return ":".join(stamps)
 
 
 class DashboardServer(http.server.ThreadingHTTPServer):
@@ -49,7 +65,16 @@ class DashboardServer(http.server.ThreadingHTTPServer):
         self.send_wake_fn = send_wake_fn or dashboard._default_send_wake
         self.catalog_fn = catalog_fn or dashboard._default_catalog
         self.call_copy_fn = call_copy_fn or dashboard._default_call_copy
+        self.closing = threading.Event()  # Ends the open Flow streams.
         super().__init__(server_address, DashboardHandler)
+
+    def shutdown(self):
+        self.closing.set()
+        super().shutdown()
+
+    def server_close(self):
+        self.closing.set()
+        super().server_close()
 
 
 class DashboardHandler(http.server.BaseHTTPRequestHandler):
@@ -219,20 +244,37 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             return None, None
         return ids[0], home
 
-    def _handle_flow_version(self, query):
-        """A cheap stamp of the project's database, so an open Flow page loads the board again only after a change."""
-        project, home = self._flow_home(query)
+    def _handle_flow_events(self, query):
+        """An event stream that pushes the page's build id when it opens and after each change to the project's database.
+
+        The project's own workflow writes the database from other processes, so the stream watches the file's size and
+        time, which costs no read of the database.
+        """
+        _, home = self._flow_home(query)
         if not home:
             return
-        db = homes.database(home)
-        stamps = []
-        for path in (db, db.with_name(db.name + "-wal")):
-            try:
-                stat = path.stat()
-                stamps.append(f"{stat.st_mtime_ns}.{stat.st_size}")
-            except OSError:
-                stamps.append("-")
-        self._send_json(200, {"ok": True, "projectId": project, "version": ":".join(stamps)})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.close_connection = True
+        event = f"data: {self.server.build}\n\n".encode()
+        sent, last = None, 0.0
+        try:
+            while True:
+                stamp, now = database_stamp(home), time.monotonic()
+                if stamp != sent:
+                    self.wfile.write(event)
+                    sent, last = stamp, now
+                elif now - last >= FLOW_PING_SECONDS:
+                    self.wfile.write(b": ping\n\n")
+                    last = now
+                self.wfile.flush()
+                if self.server.closing.wait(FLOW_WATCH_SECONDS):
+                    return
+        except OSError:  # The page closed or moved on.
+            return
 
     def _handle_flow(self, query):
         project, home = self._flow_home(query)
@@ -446,8 +488,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_state()
                 elif path == "/api/flow":
                     self._handle_flow(parts.query)
-                elif path == "/api/flow/version":
-                    self._handle_flow_version(parts.query)
+                elif path == "/api/flow/events":
+                    self._handle_flow_events(parts.query)
                 elif path == "/api/catalog":
                     self._handle_catalog()
                 elif path.startswith("/api/projects/") and path.endswith("/settings"):

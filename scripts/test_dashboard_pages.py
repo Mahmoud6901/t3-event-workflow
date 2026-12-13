@@ -684,16 +684,19 @@ class DashboardPagesTests(unittest.TestCase):
         if not node:
             self.skipTest("node is not on PATH")
         source = (DASHBOARD_DIR / "app.js").read_text(encoding="utf-8")
-        note = re.search(r"^  function noteBuild\(.*?^  }", source, re.M | re.S).group()
+        note = re.search(r"^  function noteBuild\(.*?^  function noteBuildId\(.*?^  }", source, re.M | re.S).group()
         done = subprocess.run([node], input="const app = {};\n" + note + """
             const assert = require("node:assert/strict");
             const answer = (build) => ({ headers: { get: (name) => name === "X-Dashboard-Build" ? build : null } });
             noteBuild(answer(null));
+            noteBuildId("");
             assert.deepEqual(app, {});
             noteBuild(answer("aaaa"));
             noteBuild(answer("aaaa"));
             assert.deepEqual(app, { build: "aaaa" });
-            noteBuild(answer("bbbb"));
+            noteBuildId("aaaa");
+            assert.equal(app.newBuild, undefined, "the Flow stream sends the same build");
+            noteBuildId("bbbb");
             assert.equal(app.newBuild, true);
         """, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)

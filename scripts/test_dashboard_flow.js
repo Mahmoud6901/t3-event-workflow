@@ -35,15 +35,27 @@
     select.value = id;
     select.dispatchEvent(new Event("change"));
   }
+  // The server's change events, sent by the test as a write to the project's database would.
+  const streams = [];
+  window.EventSource = class {
+    constructor(url) {
+      this.url = url;
+      streams.push(this);
+    }
+    close() {
+      this.closed = true;
+    }
+  };
+  const open = () => streams.filter((stream) => !stream.closed);
+  function push() {
+    check(open().length === 1, "One open stream");
+    return open()[0].onmessage({ data: "" });
+  }
   const request = window.fetch;
   const calls = [];
   let snapshot, hold, single = false;
-  let stamp = 0;  // Bumped whenever the test changes the snapshot, as a database write would change its version.
   window.fetch = async (path, options) => {
     check(!options.method || options.method === "GET", "Flow must be read-only");
-    if (path.startsWith("/api/flow/version?") && (snapshot || hold)) {
-      return Response.json({ ok: true, projectId: new URLSearchParams(path.split("?")[1]).get("project"), version: "test" + stamp });
-    }
     if (path.startsWith("/api/flow?")) {
       calls.push(path);
       if (hold) return hold;
@@ -59,13 +71,15 @@
 
   await until(() => find(".flow-stages"), "Initial load");
   const body = () => find("#flow-content").textContent;
-  check(period === 1000 && calls.join() === "/api/flow?project=proj-shop", "Only poll the remembered project");
+  check(period === 30000 && calls.join() === "/api/flow?project=proj-shop", "Only poll the remembered project");
+  check(open().length === 1 && open()[0].url === "/api/flow/events?project=proj-shop", "Listen to the remembered project");
   check(body().includes("Add cart discount") && !body().includes("M30"), "Shop isolation");
   check(find(".has-alert") && !find(".flow-ring") && body().includes("No lessons"), "Blocked and empty states");
   check(!find(".flow-move") && !find(".is-changed"), "First paint is still");
   choose("proj-app");
   check(!body() && localStorage.getItem(projectKey) === "proj-app", "Reset and remember only the id");
   await until(() => find(".flow-ring"), "App load");
+  check(open().length === 1 && open()[0].url === "/api/flow/events?project=proj-app", "Listen to the chosen project only");
   check(body().includes("M30") && !body().includes("Add cart discount"), "App isolation");
   check(!find(".flow-move") && !find(".is-changed"), "Switch is still");
   check(document.querySelectorAll(".flow-chart rect").length === 30 && find('.flow-chart rect[height="0"]'), "Sparse chart");
@@ -78,9 +92,9 @@
   check(link.host === "github.com" && link.rel === "noopener noreferrer" && link.target === "_blank", "Safe link");
   link.focus();
   const idle = calls.length;
-  await poll();
-  check(ring.isConnected && document.activeElement === link, "Idle poll preserves focus and rings");
-  check(calls.length === idle, "An unchanged version loads nothing");
+  await push();
+  check(calls.length === idle + 1, "An event loads the board");
+  check(ring.isConnected && document.activeElement === link, "An unchanged board preserves focus and rings");
 
   const left = () => find(".flow-stages section").getBoundingClientRect().left;
   const background = () => getComputedStyle(find(".flow-stages")).backgroundColor;
@@ -99,39 +113,36 @@
   const tick = poll;
   hide(true);
   await tick();
-  check(!poll && calls.length === before, "Hidden tab does not poll");
+  check(!poll && !open().length && calls.length === before, "Hidden tab neither polls nor listens");
   snapshot = await (await request("/api/flow?project=proj-app")).json();
   const task = snapshot.queue.shift();
   snapshot.running.push({ ...task, step: "docs", model: "sample" });
   snapshot.alerts.push({ ...task, kind: "ci" });
   snapshot.shipped.total++;
   snapshot.lessons.latest.push("<img src=x>");
-  stamp++;
   hide(false);
   await until(() => find(".is-new-alert"), "Refresh on show");
   check(calls.length === before + 1 && !find(".flow-lessons img"), "Exactly one read, safe text");
+  check(open().length === 1, "Listen again once shown");
   check(!!find(".flow-move") === !reduced, "Travel follows motion preference");
   check(find("#flow-total.is-changed") && (!reduced || find(".flow-task.is-changed")), "Counter and static highlight");
 
   snapshot.waitingOnUser.push({ ...snapshot.running.pop(), kind: "pr", link: null });
   snapshot.alerts.pop();
-  stamp++;
-  await poll();
+  await push();
   check(find(".flow-diamond").textContent === "3" && !find(".is-new-alert"), "Gate arrival, no repeated alert");
   check(find(reduced ? ".flow-diamond.is-changed" : ".flow-move"), "Gate feedback");
   snapshot.waitingOnUser.pop();
   snapshot.shipped.total++;
-  stamp++;
   await poll();
   check(find("#flow-total.is-changed") && find(".flow-diamond").textContent === "2", "Gate to shipped");
   check(reduced ? !find(".flow-move") : find(".flow-move").textContent === task.id, "Merged box");
 
   let release;
   hold = new Promise((resolve) => { release = resolve; });
-  stamp++;
   const pending = calls.length;
   const slow = poll();
-  await until(() => calls.length === pending + 1, "Slow read starts after its version check");
+  await until(() => calls.length === pending + 1, "Slow read starts");
   await poll();
   check(calls.length === pending + 1, "No overlapping polls");
   choose("proj-shop");
