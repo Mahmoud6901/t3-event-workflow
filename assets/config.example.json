@@ -21,9 +21,9 @@
     }
   ],
   "defaults": {
-    "implementer": "claude-opus-5-5",
+    "implementer": "gpt-6.2-astra",
     "implementerEffort": "xhigh",
-    "reviewer": "gpt-6.2-astra",
+    "reviewer": "gemini-4-neon",
     "reviewerEffort": "xhigh",
     "devops": "claude-sonnet-5-5",
     "devopsEffort": "high",

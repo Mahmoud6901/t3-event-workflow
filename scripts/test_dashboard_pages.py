@@ -278,8 +278,8 @@ class DemoBackend:
 
     DEFAULTS = {
         "lead": ("claude-fable-5-2", "high"),
-        "implementer": (["claude-opus-5-5", "gemini-4-neon"], "xhigh"),
-        "reviewer": ("gpt-6.2-astra", "xhigh"),
+        "implementer": (["gpt-6.2-astra", "claude-opus-5-5"], "xhigh"),
+        "reviewer": ("gemini-4-neon", "xhigh"),
         "devops": ("claude-sonnet-5-5", "high"),
         "docs": ("moonshotai/kimi-k3.1-pro", "high"),
     }

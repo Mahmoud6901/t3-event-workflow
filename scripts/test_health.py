@@ -131,6 +131,12 @@ class PartsReportTests(unittest.TestCase):
         def down(config, context, role):
             raise RuntimeError("Jev did not decide: http_500_provider_unavailable")
 
+        # On the Opus and Neon pair this test was written for: Codex keeps capacity, so no paid route serves.
+        for name, value in {"PAIR": ("claude-opus-5-5", "gemini-4-neon"),
+                            "DEFAULTS": {**flow.DEFAULTS, "implementer": "claude-opus-5-5"}}.items():
+            pinned = patch.object(flow, name, value)
+            pinned.start()
+            self.addCleanup(pinned.stop)
         spent = patch.object(flow, "t3_limits", return_value={"claudeAgent": {""}, "antigravity": {""}})
         spent.start()  # Opus has no route with capacity, so each implementer asks Jev for a stand-in.
         self.addCleanup(spent.stop)

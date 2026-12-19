@@ -40,13 +40,13 @@ Only a model with an ability card in `assets/cards.json` is approved. The card s
 good and weak at in coding-agent work, from independent boards where they exist and from its maker
 otherwise, with the date its sources were read. Every approved model but Fable 5.2 can implement;
 Astra, Opus, Sonnet, Neon and Gemini 4 Carbon can review; Sonnet, Opus and Neon can run DevOps; Fable
-5.2 and Opus can lead; Kimi K3.1 Pro, Neon, Sonnet and Opus can write the docs. By default, Opus 5.5
-and Gemini 4 Neon take turns as the implementers, at `xhigh` effort: each new implementer runs on the
+5.2 and Opus can lead; Kimi K3.1 Pro, Neon, Sonnet and Opus can write the docs. By default, GPT-6.2
+Astra and Opus 5.5 take turns as the implementers, at `xhigh` effort: each new implementer runs on the
 one that holds fewer unfinished tasks, so tasks that start together are split between them, and tasks
 that run one after another alternate. Only they implement, and only on their subscriptions: when one
 of them cannot start, the other takes every task, and when both are at their limits a task waits for
 the first reset. Nothing stands in for them and nothing is paid, unless T3 runs neither of them at all.
-The other defaults are GPT-6.2 Astra for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
+The other defaults are Gemini 4 Neon for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
 You can also set an effort for each model of the implementer pair, or choose a model or effort for one
@@ -70,7 +70,7 @@ paid. It sizes the change from the task, fits the strengths and weaknesses to it
 outweigh scores and claims once it holds several tasks of that size. Without Jev's answer (no key, Jev
 unreachable, an invalid reply, or a model it was not offered), the best-scored option stands in. New
 workers go back to your model or the default when the limit resets. For the implementer pair, Jev
-stands in only while T3 runs neither Opus nor Neon. Jev sets no effort unless you turn on its effort
+stands in only while T3 runs neither Astra nor Opus. Jev sets no effort unless you turn on its effort
 choice.
 
 **Jev's effort choice** (off by default; the `jevEffort` switch on the dashboard, or ask the
@@ -84,7 +84,7 @@ task, the role or a pair model wins. When Jev gives no valid answer, the worker 
 would have without it, and status counts the failure. The start line names Jev's effort and the level.
 
 When the reviewer asks for changes on an implementer's task for the third time, the other of the pair
-takes it over by itself, on the same PR: Neon from Opus, Opus from Neon. Its new implementer is told why
+takes it over by itself, on the same PR: Opus from Astra, Astra from Opus. Its new implementer is told why
 and reads the PR's comments, and you get one line saying so. While the other is at its limit, the
 implementer carries on, and the takeover comes at the first return after that limit resets. A task
 takes over once: 3 more returns block it, and you say restart (it starts afresh) or drop. A task whose

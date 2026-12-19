@@ -67,8 +67,8 @@ MODELS = {
     "qwen/qwen4-max": {"provider": GOOSE, "roles": ["implementer"]},
 }
 # The docs worker's default runs through goose alone, so it is paid per token.
-DEFAULTS = {"implementer": "claude-opus-5-5", "implementerEffort": "xhigh",
-            "reviewer": "gpt-6.2-astra", "reviewerEffort": "xhigh", "devops": "claude-sonnet-5-5", "devopsEffort": "high",
+DEFAULTS = {"implementer": "gpt-6.2-astra", "implementerEffort": "xhigh",
+            "reviewer": "gemini-4-neon", "reviewerEffort": "xhigh", "devops": "claude-sonnet-5-5", "devopsEffort": "high",
             "lead": "claude-fable-5-2", "leadEffort": "high", "docs": "moonshotai/kimi-k3.1-pro", "docsEffort": "high"}
 # While the project's jevEffort switch is on (off by default), Jev sizes each task once for its implementer and once for
 # its reviewer, and picks the effort they start at; it follows this level-to-effort map unless the task gives a clear
@@ -84,8 +84,9 @@ RISKY = re.compile(r"\b(?:secur(?:e|ity)|data[ -]loss|migrat(?:e|es|ed|ing|ion|i
 # the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
 # every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
 # them at all do other models stand in. The first is the implementer's default in the binding.
-PAIR = ("claude-opus-5-5", "gemini-4-neon")
-SHIPPED = {"reviewer": "claude-opus-5-5", "docs": "gemini-4-neon"}  # Defaults an earlier version shipped, which a binding it made still stores.
+PAIR = ("gpt-6.2-astra", "claude-opus-5-5")
+# Defaults earlier versions shipped, which a binding they made still stores: each moves to this version's default.
+SHIPPED = {"reviewer": ("claude-opus-5-5", "gpt-6.2-astra"), "docs": ("gemini-4-neon",)}
 QUIET_MINUTES = 30
 WAIT_MINUTES = 15  # A worker that waited this long for the user's approval is told to go on without it.
 SAVE_MINUTES = 10  # A worker asked to save for a model change is replaced anyway after this.
@@ -1600,9 +1601,9 @@ class Flow:
         config["defaults"] = {**DEFAULTS, **{key: DEFAULTS[key] if key in ROLES and key not in (
             config["models"].get(value) or {}).get("roles", []) else value
             for key, value in config["defaults"].items() if key in DEFAULTS and key != "implementer"}}
-        for role, old in SHIPPED.items():
+        for role, olds in SHIPPED.items():
             new = DEFAULTS[role]
-            if config["defaults"].get(role) == old and runs(t3_lists()[0], new, config["models"][new]["provider"]) is not False:
+            if config["defaults"].get(role) in olds and runs(t3_lists()[0], new, config["models"][new]["provider"]) is not False:
                 config["defaults"][role] = new
         return config, json.loads(row[1])
 
@@ -3632,7 +3633,7 @@ class Flow:
 
     def rounds_over(self, config, state, task):
         """The reviewer asked for changes REVIEW_ROUNDS times on the task (since it started, or since its takeover). Once
-        per task, the other of the pair takes an implementer's task over by rule, on the same PR: Opus from Neon, Neon
+        per task, the other of the pair takes an implementer's task over by rule, on the same PR: Opus from Astra, Astra
         from Opus, and the one whose turn it is from a model outside the pair. While that one is at its usage limit, the
         implementer carries on and the takeover comes at the first return after the limit resets. Blocked for the user
         instead, told why: after REVIEW_ROUNDS more returns since the takeover, and at once for a docs task, a pipeline

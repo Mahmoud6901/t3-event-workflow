@@ -68,6 +68,12 @@ SCORES = {"fetched": "2026-11-22", "boards": {"livebench": {
     "models": {"gpt-6.2-sol": {"coding": 70.0, "long_agentic": 60.0}, "gpt-6.2-astra": {"coding": 90.0, "long_agentic": 70.0},
                "gemini-4-neon": {"coding": 85.0, "long_agentic": 85.0}}}}}
 
+# The pair's rules (turns, takeovers, limits, routes) are the same for any pair. These tests were written on the
+# Opus 5.5 and Gemini 4 Neon routes, with GPT-6.2 Astra reviewing, so they keep that lineup; ShippedLineupTests checks
+# the lineup this version ships.
+PINNED = {"PAIR": ("claude-opus-5-5", "gemini-4-neon"),
+          "DEFAULTS": {**flow.DEFAULTS, "implementer": "claude-opus-5-5", "reviewer": "gpt-6.2-astra"},
+          "SHIPPED": {"reviewer": ("claude-opus-5-5",), "docs": ("gemini-4-neon",)}}
 ORCH = "thread-orch"
 PROJECT = "proj-1"
 SHARED_RULES = flow.ENGINEERING_RULES.read_text(encoding="utf-8")
@@ -238,6 +244,10 @@ class FlowTests(unittest.TestCase):
         self.caches = root / "t3-caches"  # T3's model lists; missing until a test writes them, so nothing is checked.
         patcher = patch.object(flow, "T3_CACHES", self.caches)
         patcher.start()
+        self.pins = [patch.object(flow, name, value) for name, value in PINNED.items()]
+        for pinned in self.pins:
+            pinned.start()
+            self.addCleanup(pinned.stop)
         self.addCleanup(patcher.stop)
         scores = root / "scores.json"
         scores.write_text(json.dumps(SCORES), encoding="utf-8")
@@ -1183,6 +1193,11 @@ class FlowTests(unittest.TestCase):
         result = self.orchestrator("status")
         self.assertTrue(result["ok"], result)
         return result
+
+    def shipped(self):
+        """Lift PINNED, so the test runs on the lineup this version ships."""
+        for pinned in self.pins:
+            pinned.stop()
 
     def stored_defaults(self, **defaults):
         """The binding's defaults as an older version stored them."""
@@ -2162,6 +2177,57 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(getattr(self, "jev_asked", 0), 0, "the other of the pair, by rule")
         self.assertEqual([t["state"] for t in self.status()["tasks"]], ["implementing"])
         return fresh
+
+    def test_this_version_ships_astra_and_opus_taking_turns_with_neon_reviewing(self):
+        self.shipped()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        found = self.orchestrator("models")["defaults"]
+        self.assertEqual(found["implementer"], {"models": ["gpt-6.2-astra", "claude-opus-5-5"], "effort": "xhigh", "runs": True})
+        self.assertEqual(found["reviewer"], {"model": "gemini-4-neon", "effort": "xhigh", "runs": True})
+        self.bind()
+        self.queue("Fix the login typo", "Add a footer")
+        astra, opus = self.start()
+        self.assertEqual(astra["arguments"]["target"], {"providerInstanceId": "codex", "model": "gpt-6.2-astra",
+                                                        "options": {"reasoningEffort": "xhigh", "serviceTier": "default"}})
+        self.assertEqual(opus["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5",
+                                                       "options": {"effort": "xhigh"}})
+        self.assertEqual(self.last_done["tell"], [
+            "Implementer for Fix the login typo (M30) started on gpt-6.2-astra at xhigh (taking turns with claude-opus-5-5).",
+            "Implementer for Add a footer (M30) started on claude-opus-5-5 at xhigh (taking turns with gpt-6.2-astra)."])
+
+    def test_neon_reviews_a_pr_by_the_shipped_pair(self):
+        self.shipped()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        call, review, _ = self.to_review()
+        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-astra")
+        self.assertEqual(review["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                                                         "options": {"thought_level": "xhigh"}})
+
+    def test_after_three_review_rounds_opus_takes_astras_task_over_on_the_same_pr(self):
+        self.shipped()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "gpt-6.2-astra", "claude-opus-5-5")
+
+    def test_after_three_review_rounds_astra_takes_opus_task_over_on_the_same_pr(self):
+        self.shipped()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"codex": SPENT})  # Opus starts the task.
+        self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "claude-opus-5-5", "gpt-6.2-astra")
+
+    def test_an_older_bindings_shipped_reviewer_moves_to_neon_once_t3_runs_it_and_a_pick_stays(self):
+        self.shipped()
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        for old in ("gpt-6.2-astra", "claude-opus-5-5"):
+            self.stored_defaults(reviewer=old)
+            self.t3_caches()
+            self.assertEqual(self.status()["models"]["reviewer"]["model"], old, "it stays while T3 cannot run Neon")
+            self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+            self.assertEqual(self.status()["models"]["reviewer"],
+                             {"model": "gemini-4-neon", "modelSource": "default", "effort": "xhigh", "effortSource": "default"})
+        say = {"authorization": "Use Astra for the reviewer."}
+        self.assertTrue(self.orchestrator("pick", role="reviewer", model="gpt-6.2-astra", **say)["ok"])
+        self.assertEqual(self.status()["models"]["reviewer"],
+                         {"model": "gpt-6.2-astra", "modelSource": "pick", "effort": "xhigh", "effortSource": "default"})
 
     def test_after_three_review_rounds_neon_takes_opus_task_over_on_the_same_pr(self):
         self.t3_caches(antigravity=ANTIGRAVITY_LIST)
