@@ -49,7 +49,7 @@ step 1:
   offer low, medium, high, xhigh or max.
 - A role runs on the model and effort the user chose, else the default: the implementer on Opus 5.5 and
   Gemini 4 Neon in turns at `xhigh` (each new one on the one with fewer unfinished tasks; a model the
-  user picks replaces the pair). Jev never sets an effort. A reviewer of the same family as the model that wrote its PR (its
+  user picks replaces the pair). Jev sets no effort while its effort choice (`jevEffort`, off by default) is off. A reviewer of the same family as the model that wrote its PR (its
   maker: Anthropic, OpenAI, Google) runs instead on the best-scored approved reviewer of another family.
 - A model runs on its first route with capacity (Opus: Claude, Antigravity, then goose). Paid goose
   routes are offered only while no subscription route has capacity, except for a default that runs only

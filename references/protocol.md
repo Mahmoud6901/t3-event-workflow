@@ -28,6 +28,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | skip | `{"op":"skip","task":"Fix the login typo","role":"reviewer","on":true,"authorization":"<the user's words>"}` (or `plan` for `docs`) | `skips` or `skipDocs` |
 | quiet | `{"op":"quiet","minutes":45,"authorization":"<the user's words>"}` | `quietMinutes` |
 | ci | `{"op":"ci","on":false,"authorization":"<the user's words>"}` | `ci`, `changed`, `freed` |
+| jevEffort | `{"op":"jevEffort","on":true,"authorization":"<the user's words>"}` | `jevEffort` |
 | guarded | `{"op":"guarded","paths":["db/migrations/"],"authorization":"<the user's words>"}` | `guarded` |
 
 - **next** returns:
@@ -178,7 +179,8 @@ Pass the text without the bullet (400 characters max). Repeat `--lesson` per bug
 
 `init` creates a binding, paused, and returns its `dashboard` address; [setup](setup.md#3-bind-it) lists its fields.
 
-Jev picks stand-ins at a limit (no effort), not for the implementer pair. No answer: the best-scored.
+Jev picks stand-ins at a limit, not for the implementer pair. No answer: the best-scored. With `jevEffort` on, it also
+picks the implementer's and reviewer's effort per task; the user's effort pick wins.
 
 **Problems:** `status` lists any background part (watcher scan, its sends, hooks, Jev, GitHub, a
 checkout, the record) that failed three times in a row, until it next succeeds.

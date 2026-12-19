@@ -163,6 +163,8 @@
     "switch.docsDesc": "Update README, docs and AGENTS.md when a plan finishes.",
     "switch.ci": "CI",
     "switch.ciDesc": "Require GitHub CI checks before merging; turn off when Actions cannot run.",
+    "switch.jevEffort": "Jev's effort choice",
+    "switch.jevEffortDesc": "Let Jev size each task and pick the implementer's and reviewer's effort for it; your own effort picks still win.",
     "switch.on": "On",
     "switch.off": "Off",
 
@@ -517,6 +519,8 @@
     "switch.docsDesc": "تحديث README والوثائق و AGENTS.md بعد انتهاء الخطة.",
     "switch.ci": "CI",
     "switch.ciDesc": "اشتراط فحوصات GitHub CI قبل الدمج؛ أوقفه عند تعذّر تشغيل Actions.",
+    "switch.jevEffort": "اختيار Jev للجهد",
+    "switch.jevEffortDesc": "يقدّر Jev حجم كل مهمة ويختار جهد المُنفِّذ والمُراجِع لها؛ يبقى اختيارك أنت للجهد هو المعتمد.",
     "switch.on": "مُفعَّل",
     "switch.off": "مُعطَّل",
 

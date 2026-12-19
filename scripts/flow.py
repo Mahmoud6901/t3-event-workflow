@@ -39,7 +39,7 @@ PROVIDERS = {"claudeAgent": ("Claude", "effort"), "codex": ("Codex", "reasoningE
 MATCHES = 20  # Models one search shows.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = ("implementer", "reviewer", "devops", "lead", "docs")
-DASHBOARD_OPS = ("control", "pick", "lead", "reviewer", "devops", "docs", "ci", "guarded", "quiet", "skip")
+DASHBOARD_OPS = ("control", "pick", "lead", "reviewer", "devops", "docs", "ci", "jevEffort", "guarded", "quiet", "skip")
 AUTHORS = ("implementer", "docs")  # Roles that write a task's PR in their own checkout.
 # Roles whose default may give way at setup to another approved model of the role that T3 runs.
 SPARE = ("implementer", "lead", "docs")
@@ -70,6 +70,16 @@ MODELS = {
 DEFAULTS = {"implementer": "claude-opus-5-5", "implementerEffort": "xhigh",
             "reviewer": "gpt-6.2-astra", "reviewerEffort": "xhigh", "devops": "claude-sonnet-5-5", "devopsEffort": "high",
             "lead": "claude-fable-5-2", "leadEffort": "high", "docs": "moonshotai/kimi-k3.1-pro", "docsEffort": "high"}
+# While the project's jevEffort switch is on (off by default), Jev sizes each task once for its implementer and once for
+# its reviewer, and picks the effort they start at; it follows this level-to-effort map unless the task gives a clear
+# reason; change the map here. The user's own effort pick always wins, a reviewer never runs below
+# REVIEWER_FLOOR, and a task that touches security, data loss, migrations, auth, sync or money (RISKY) is large.
+SIZED = ("implementer", "reviewer")
+JEV_EFFORT_MAP = {"small": "medium", "medium": "high", "large": "xhigh"}
+REVIEWER_FLOOR = "high"
+RISKY = re.compile(r"\b(?:secur(?:e|ity)|data[ -]loss|migrat(?:e|es|ed|ing|ion|ions)|auth(?:n|z|entication|orization"
+                   r"|enticate[ds]?)?|oauth|sso|passwords?|credentials?|sync(?:s|ed|ing|hroni[sz]\w*)?|money"
+                   r"|payments?|billing|invoices?|refunds?)\b", re.IGNORECASE)
 # The implementers that share the tasks while the user has no model of their own for the role: each new one runs on
 # the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
 # every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
@@ -856,6 +866,34 @@ def tally(state, task):
     return [(model, role, task.get("size") or "unknown", found) for (model, role), found in rows.items()]
 
 
+def effort_tally(state, task):
+    """The effort table's rows for a task that merged or was dropped: (model, role, size, level, effort, counts). Its
+    author (as tally counts it) counts the task, its first approval, review rounds and blocks, at the level its worker
+    ran at (record.UNSIZED without Jev's sizing) and its effort, and carries every Jev call on the task with the
+    tokens Jev reported. Each reviewer model at each level and effort counts the task and the changes it asked for."""
+    rows, end = {}, {"merged": int(task["state"] == "merged"), "dropped": int(task["state"] == "dropped")}
+    size = task.get("size") or "unknown"
+
+    def count(model, role, level, effort, **found):
+        if model and role:
+            row = rows.setdefault((model, role, size, level or record.UNSIZED, effort or "unknown"),
+                                  dict.fromkeys(record.EFFORT_COUNTS, 0))
+            for key, value in found.items():
+                row[key] += value
+    reviews = task.get("reviews") or []
+    first = int(bool(reviews) and reviews[0]["verdict"] == "approve")
+    author = state["workers"].get(task.get("implementer")) or {}
+    if not author.get("stopCancelled") or (author.get("job") or {}).get("reported"):
+        count(author.get("model"), author.get("role"), author.get("level"), author.get("effort"), tasks=1, **end,
+              first_approved=first, rounds=sum(r["verdict"] == "changes" for r in reviews),
+              blocked=int(any(h["to"] == "blocked" for h in task["history"])), **record.jev_usage(task.get("jevCalls")))
+    for model, level, effort in dict.fromkeys((r["model"], r.get("level"), r.get("effort")) for r in reviews if r.get("model")):
+        mine = [r for r in reviews if (r.get("model"), r.get("level"), r.get("effort")) == (model, level, effort)]
+        count(model, "reviewer", level, effort, tasks=1, **end,
+              first_approved=int(first and reviews[0] is mine[0]), rounds=sum(r["verdict"] == "changes" for r in mine))
+    return [(*key, found) for key, found in rows.items()]
+
+
 def stopped(task, worker, why):
     """For the record: this worker left the task for being quiet ("quiet") or at its quota ("quota")."""
     if task is not None:
@@ -961,7 +999,8 @@ def model_efforts(model, lists):
 
 def role_model(config, state, role):
     """What a new worker in this role starts on: the user's model and effort where set, else the defaults. Jev stands in
-    for a model that is at its usage limit, except for the pair. Jev sets no effort. An implementer the user left open
+    for a model that is at its usage limit, except for the pair. The effort here is the role's: with the jevEffort switch
+    on, Jev picks one per task when its worker starts (sized_effort). An implementer the user left open
     runs on the pair in turns, so it shows both ("models"), and each pair model's effort when any has its own."""
     pick = (state.get("picks") or {}).get(role) or {}
     model = {"models": list(PAIR)} if in_turns(state, role) else {"model": pick.get("model") or config["defaults"][role]}
@@ -995,6 +1034,65 @@ def task_role_model(config, state, task, role):
     efforts = ({"efforts": {m: pair_effort(config, state, m) for m in PAIR}}
                if in_turns(state, role, task) and pair_efforts and not task_pick.get("effort") else {})
     return {**model, **efforts, "modelSource": model_source, "effort": effort, "effortSource": effort_source}
+
+
+def jev_effort_on(state):
+    """Whether Jev sizes tasks and picks their implementer's and reviewer's effort: off until the user turns it on."""
+    return state.get("jevEffortOn", False) is True
+
+
+def effort_picked(state, role, task, model=None):
+    """Whether the user set the effort a new worker in the role runs at: the task's pick, the project's, or the pair
+    model's own."""
+    task_pick = ((task or {}).get("picks") or {}).get(role) or {}
+    proj_pick = (state.get("picks") or {}).get(role) or {}
+    pair = proj_pick.get("pairEfforts") or {}
+    return bool(task_pick.get("effort") or proj_pick.get("effort")
+                or (role == "implementer" and model in PAIR and not proj_pick.get("model") and pair.get(model)))
+
+
+def risky(task):
+    """Whether a task touches security, data loss, migrations, auth, sync or money, by its name, note or paths: it is
+    always large."""
+    note = task.get("note") if isinstance(task.get("note"), dict) else {}
+    found = [task.get("task"), note.get("change"), *(task.get("owns") or [])]
+    return any(isinstance(words, str) and RISKY.search(words.replace("_", " ")) for words in found)
+
+
+def effort_options(lists, candidates):
+    """The efforts Jev may pick for a worker that runs on one of candidates ({model: its route}): those any of them
+    offers, in EFFORTS order; every effort while T3's lists are not here."""
+    if lists is None:
+        return list(EFFORTS)
+    offered = {e for route in candidates.values()
+               for e in ((lists.get(route["provider"]) or {}).get(route["model"]) or [])}
+    return [e for e in EFFORTS if e in offered]
+
+
+def at_least(effort, floor, offered):
+    """effort raised to floor when below it: the lowest effort offered at or above floor, else the highest offered."""
+    if EFFORTS.index(effort) >= EFFORTS.index(floor):
+        return effort
+    known = [e for e in EFFORTS if e in offered] if offered else list(EFFORTS)
+    return next((e for e in known if EFFORTS.index(e) >= EFFORTS.index(floor)), known[-1] if known else floor)
+
+
+def sized_effort(role, task, sizing, offered, prior=None):
+    """The effort Jev's sizing ({"level", "effort"}) gives a new worker on a route offering `offered` (unknown when
+    empty), and the level it runs at: (effort, level). A task risky() is large and takes the large level's effort or
+    more; a reviewer runs at REVIEWER_FLOOR or more; a worker taking over a task never runs below `prior`, its last
+    author's effort. (None, None) when the sizing is not a valid one."""
+    level, effort = (sizing or {}).get("level"), (sizing or {}).get("effort")
+    if level not in JEV_EFFORT_MAP or effort not in EFFORTS:
+        return None, None
+    effort = fit(effort, offered)  # Jev chose among every option's efforts; this route may not offer that one.
+    if risky(task):
+        level, effort = "large", at_least(effort, JEV_EFFORT_MAP["large"], offered)
+    if role == "reviewer":
+        effort = at_least(effort, REVIEWER_FLOOR, offered)
+    if prior in EFFORTS:
+        effort = at_least(effort, prior, offered)
+    return effort, level
 
 
 ORCHESTRATOR_CALL = "orchestrator-model"
@@ -1253,13 +1351,18 @@ def dashboard_pick_note(req, result):
     return f"From the dashboard: set {role} to {detail}."
 
 
-def default_jev(config, context, role="implementer"):
+def default_jev(config, context, role="implementer", sizing=None, choose=True):
     """Jev's valid model for one role of one task, {} when its answer was invalid; add_worker fills in what it leaves
-    out. Raises when Jev gives no answer, so the caller records the problem and the worker starts without advice."""
-    decision = jev.evaluate(config, context, "task", role=role)
+    out. With sizing (jev.build_request) it also holds "sizing": {"level", "effort"}, each None when invalid; choose
+    False asks for the sizing alone. "usage" is what Jev reported for the call. Raises when Jev gives no answer, so the
+    caller records the problem and the worker starts without advice."""
+    decision = jev.evaluate(config, context, "task", role=role, sizing=sizing, choose=choose)
     if decision["status"] != "decided":
         raise RuntimeError(f"Jev gave no advice: {decision['reason']}")
-    return dict(decision["selectedModels"])
+    found = dict(decision["selectedModels"])
+    if sizing:
+        found["sizing"] = {"level": decision.get("level"), "effort": decision.get("effort")}
+    return {**found, "usage": decision.get("jevUsage")}
 
 
 def new_state():
@@ -1459,6 +1562,8 @@ class Flow:
             config, state = self.load(project)
             result = change(config, state)
             rows = [row for task_id in dict.fromkeys(self.finished) for row in tally(state, state["tasks"][task_id])]
+            effort_rows = [row for task_id in dict.fromkeys(self.finished)
+                           for row in effort_tally(state, state["tasks"][task_id])]
             state["version"] += 1
             if config.get("quietMinutes") != raw_config.get("quietMinutes"):
                 raw_config["quietMinutes"] = config["quietMinutes"]
@@ -1469,19 +1574,20 @@ class Flow:
             self.db.execute("INSERT INTO audit(project,operation,version,detail) VALUES (?,?,?,?)",
                             (project, op, state["version"], store.packed(result if isinstance(result, dict) else {})))
             self.db.commit()
-            self.keep(rows)
+            self.keep(rows, effort_rows)
             return result
         finally:
             self.finished = []
             if self.db.in_transaction:
                 self.db.rollback()
 
-    def keep(self, rows):
+    def keep(self, rows, effort_rows=()):
         """Add to the record. A failure never fails the operation: health reports it."""
-        if not rows:
+        if not rows and not effort_rows:
             return
         try:
             record.add(self.record, rows)
+            record.add_effort(self.record, effort_rows)
             health.ok(self.path.parent, "record")
         except Exception as error:  # noqa: BLE001 - the record is a side note to the work
             health.failed(self.path.parent, "record", f"{type(error).__name__}: {error}")
@@ -1512,7 +1618,8 @@ class Flow:
                    "status": self.status, "answer": self.answer, "ended": self.ended, "restart": self.restart,
                    "queue_edit": self.queue_edit, "setup_github": self.setup_github, "pick": self.pick,
                    "lead": self.lead, "reviewer": self.reviewer, "skip": self.skip, "quiet": self.quiet_minutes,
-                   "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs}.get(op)
+                   "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs,
+                   "jevEffort": self.jev_effort}.get(op)
         require(handler, f"Unknown operation {op}")
         return handler(project, req)
 
@@ -1741,7 +1848,7 @@ class Flow:
             "models": models,
             "switches": {"lead": lead_on(state), "reviewer": reviewer_on(state),
                          "devops": state.get("devopsOn", True), "docs": state.get("docsOn", True),
-                         "ci": state.get("ciOn", True)},
+                         "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state)},
             "docsPaths": docs_owns(state),
             "guarded": list(state.get("guarded") or []),
             "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
@@ -1788,6 +1895,9 @@ class Flow:
             result = self.apply_guarded(config, state, item)
             paths = result["guarded"]
             note = f"From the dashboard: set guarded paths to {', '.join(paths) if paths else 'none'}."
+        elif op == "jevEffort":
+            result = self.apply_jev_effort(config, state, item)
+            note = f"From the dashboard: turned Jev's effort choice {'on' if result['jevEffort'] else 'off'}."
         elif op == "quiet":
             result = self.apply_quiet(config, state, item)
             note = f"From the dashboard: set quiet minutes to {result['quietMinutes']}."
@@ -2286,6 +2396,20 @@ class Flow:
         """The user turns DevOps on or off for plans that start from now on; running plans keep the mode they started with."""
         text(req.get("authorization"), "authorization (the user's own words)")
         return self.transact(project, lambda config, state: self.apply_devops(config, state, req), "devops")
+
+    @staticmethod
+    def apply_jev_effort(config, state, req):
+        """Apply a validated jevEffort switch change to state: workers that start from now on are sized by Jev, or not.
+        One already started keeps its effort."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        state["jevEffortOn"] = on
+        return {"jevEffort": on}
+
+    def jev_effort(self, project, req):
+        """The user turns Jev's choice of the implementer's and reviewer's effort by task level on or off."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_jev_effort(config, state, req), "jevEffort")
 
     @staticmethod
     def apply_docs(config, state, req):
@@ -3208,9 +3332,11 @@ class Flow:
         # limit narrowed it, is advised afresh.
         stale = kept.get("limit") or kept.get("narrowed")
         lists = t3_lists()[0]
-        if (spent or stale) and role_of(task) in (*AUTHORS, "reviewer"):
+        if (spent or stale or self.sizing(state, role_of(task), task)) and role_of(task) in (*AUTHORS, "reviewer"):
             advice = self.advise(config, state, role_of(task), described(task), lists, spent, task=task)
         kept = {} if stale else kept
+        if advice and not advice.get(role_of(task)):  # Jev's sizing alone keeps the model advice the task had.
+            advice = {**kept, **advice}
         # Neither of the pair has capacity: the new implementer waits for the first reset, as a new task does.
         out = role_of(task) == "implementer" and paired(config, state, "implementer", lists, task) \
             and not pair_options(config, lists, spent)
@@ -3772,7 +3898,7 @@ class Flow:
                            **{role: role_model(config, state, role) for role in ROLES}},
                 "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
-                "ci": state.get("ciOn", True), "guarded": state.get("guarded") or [],
+                "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state), "guarded": state.get("guarded") or [],
                 "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
                 "skips": {"plans": {name: ["docs"] for name, p in state["plans"].items() if p.get("skipDocs")},
                           "tasks": {t["id"]: list(t["skips"]) for t in state["tasks"].values() if t.get("skips")}},
@@ -3827,8 +3953,9 @@ class Flow:
     def add_worker(self, config, state, role, plan, task_id, choice=None):
         """The model comes from the task's pick, else the project's setting for the role, else the default; advice (it
         names one of the options) replaces it where left open, as after an implementer's review rounds. The effort is the
-        task's, else the pair model's, else the project's, else the default: Jev sets none, and a worker taking over runs
-        at its own model's effort.
+        task's, else the pair model's, else the project's, else the default, and a worker taking over runs at its own
+        model's effort. With the jevEffort switch on, an implementer or reviewer the user set no effort for runs at
+        Jev's sizing of the task instead (sized_effort): a new author of the task never below its last one.
         Advice marked "limit" stands in for a model that cannot start now, the user's own included; without it, the best
         scored of the options does, and with none, the worker starts on its own model.
         A model the user picked runs on the provider they picked it from; any other runs on its first route among the
@@ -3871,9 +3998,25 @@ class Flow:
         worker = {"id": next_id(state, "w"), "token": secrets.token_hex(16), "role": role, "plan": plan, "task": task_id,
                   "model": model, "effort": effort, "modelSource": source, "childThreadId": None,
                   "taskIds": [], "state": "prepared", "job": None, "path": None}
+        # With the jevEffort switch on and no effort of the user's, Jev's sizing of the task for this role sets it: the
+        # one the task keeps (so every worker of it runs at the same), else the one just asked.
+        sizing = None
+        if jev_effort_on(state) and role in SIZED and task is not None and not effort_picked(state, role, task, model):
+            sizing = (task.get("jev") or {}).get(role) or choice.get("sizing")
+        last = state["workers"].get(task.get("implementer")) if task and role in AUTHORS else None
+        prior = last["effort"] if last and last["role"] in AUTHORS and last["id"] != worker["id"] else None
+
+        def sized(effort, offered):
+            found, level = sized_effort(role, task, sizing, offered, prior)
+            if not found:
+                return effort
+            task.setdefault("jev", {})[role] = {"level": sizing["level"], "effort": sizing["effort"]}
+            worker.update(effortSource="jev", level=level)
+            return found
         if source == "pick":
             if effort not in EFFORTS and effort not in (model_pick.get("efforts") or []):
                 effort = config["defaults"][role + "Effort"]
+            effort = sized(effort, model_pick.get("efforts") or [])
             worker["effort"] = effort
             worker["entry"] = {"provider": model_pick.get("provider", GOOSE), "roles": [role], "thinking": model_pick.get("thinking", False)}
         else:
@@ -3884,7 +4027,10 @@ class Flow:
             offered = ((lists or {}).get(route["provider"]) or {}).get(route["model"]) or []
             if effort not in EFFORTS and effort not in offered:
                 effort = config["defaults"][role + "Effort"]
+            effort = sized(effort, offered)
             worker.update({k: v for k, v in placed(config, model, route, effort, lists).items() if v})
+        if task is not None and choice.get("jevCall"):
+            task.setdefault("jevCalls", []).append(dict(choice["jevCall"]))
         if standing:
             worker["standsInFor"] = standing
             line = (f"{standing} is at its usage limit, so a new {'DevOps' if role == 'devops' else NAMES.get(role, role)} runs on "
@@ -3900,35 +4046,77 @@ class Flow:
     def advise(self, config, state, role, context, lists, spent, task=None):
         """Jev's advice for one new worker, {} without any. Jev replaces the role's model, the user's or the default,
         only while it cannot start now (the default's later routes come first): then with a stand-in among the options
-        (see options()), marked "limit". Nothing stands in for an implementer on the pair (paired())."""
+        (see options()), marked "limit". Nothing stands in for an implementer on the pair (paired()).
+        With the jevEffort switch on, the same one call also sizes the task and picks the worker's effort ("sizing"),
+        and an implementer or reviewer whose model can start asks Jev for that alone: once per task and role (the task
+        keeps it), and never when the user set the effort."""
+        sizing = self.sizing(state, role, task)
         if paired(config, state, role, lists, task):
-            return {}
+            own = pair_options(config, lists, spent) or {m: routes(config["models"][m], m)[0] for m in PAIR
+                                                          if m in config["models"]}
+            return self.size(config, state, role, context, own, lists, sizing)
         model, provider = usual(config, state, role, task)
         picked = bool(active_model_pick(state, role, task))
         found = options(config, role, lists, spent)
         if in_turns(state, role, task):  # Out only when neither of the pair can start; it stands in for the one whose turn it is.
             model = turn(state, found)
         out = at_limit(spent, model, provider) if picked else model not in found
-        if not out:
-            return {}
-        found = {m: route for m, route in found.items() if m != model}
-        if not found:
-            return {}  # Nothing else can start, so the worker waits for the reset on its own model.
-        choice = self.ask_jev(config, state, role, context, found)
-        return {**choice, "limit": model} if choice else {}
+        others = {m: route for m, route in found.items() if m != model}
+        if not out or not others:  # With no other, the worker waits for the reset on its own model.
+            item = config["models"].get(model)
+            route = found.get(model) or (routes(item, model)[0] if item else
+                                         {"provider": provider, "model": model, "paid": provider == GOOSE})
+            return self.size(config, state, role, context, {model: route}, lists, sizing)
+        if sizing:
+            sizing = {**sizing, "efforts": effort_options(lists, others)}
+        choice = self.ask_jev(config, state, role, context, others, sizing=sizing if sizing and sizing["efforts"] else None)
+        return {**choice, "limit": model} if choice.get(role) else choice
 
-    def ask_jev(self, config, state, role, context, found):
-        """Jev's choice among the options found, {role: model}; {} when Jev gives no answer or names another."""
-        known = self.records(role)
-        weighed = {**config, "models": {m: {**config["models"][m], "route": route, "record": known.get(m)}
+    @staticmethod
+    def sizing(state, role, task):
+        """What Jev is asked to size for a new worker, or None: with the jevEffort switch on, for a task's implementer
+        or reviewer whose task has no sizing for the role yet, while the user set no effort for it."""
+        if not (jev_effort_on(state) and role in SIZED and task is not None) or ((task.get("jev") or {}).get(role)):
+            return None
+        if effort_picked(state, role, task):
+            return None
+        return {"map": dict(JEV_EFFORT_MAP)}
+
+    def size(self, config, state, role, context, own, lists, sizing):
+        """Jev's sizing alone, for a worker whose model is set ({model: route} it may start on): {} without sizing, or
+        when none of them takes an effort."""
+        efforts = effort_options(lists, own) if sizing else []
+        if not efforts:
+            return {}
+        return self.ask_jev(config, state, role, context, own, sizing={**sizing, "efforts": efforts}, choose=False)
+
+    def ask_jev(self, config, state, role, context, found, sizing=None, choose=True):
+        """Jev's choice among the options found, {role: model}; no model when Jev gives no answer or names another.
+        With sizing, a valid answer adds "sizing": {"level", "effort"}; an invalid one counts as a Jev failure in
+        health, and the worker starts at the effort it would have without Jev. Each answered call adds "jevCall":
+        {"role", "usage"}, Jev's own usage ("unknown" when it gave none), for the task's record."""
+        known = self.records(role) if choose else {}
+        weighed = {**config, "models": {m: {**(config["models"].get(m) or {}), "route": route, "record": known.get(m)}
                                         for m, route in found.items()}}
         try:
-            choice = self.jev(weighed, context, role) or {}
-            health.ok(self.path.parent, "jev")
+            answer = (self.jev(weighed, context, role, sizing=sizing, choose=choose) if sizing
+                      else self.jev(weighed, context, role)) or {}
         except Exception as error:  # noqa: BLE001 - Jev is advice; the worker starts without it
             health.failed(self.path.parent, "jev", error)
             return {}
-        return {role: choice[role]} if choice.get(role) in found else {}
+        choice = {role: answer[role]} if choose and answer.get(role) in found else {}
+        if sizing:
+            sized = answer.get("sizing") or {}
+            if sized.get("level") in JEV_EFFORT_MAP and sized.get("effort") in sizing["efforts"]:
+                choice["sizing"] = {"level": sized["level"], "effort": sized["effort"]}
+                health.ok(self.path.parent, "jev")
+            else:
+                health.failed(self.path.parent, "jev", f"Jev gave no valid level and effort for the {role}: {sized}")
+        else:
+            health.ok(self.path.parent, "jev")
+        if sizing or jev_effort_on(state):
+            choice["jevCall"] = {"role": role, "usage": answer.get("usage") or "unknown"}
+        return choice
 
     def delegate(self, config, state, worker, title, role, isolation, brief):
         call_id = f"{worker['id']}-start"
@@ -3946,7 +4134,8 @@ class Flow:
             plan["started"], plan["devops"], plan["docs"] = True, state.get("devopsOn", True), state.get("docsOn", True)
             count = sum(1 for t in state["tasks"].values() if t["plan"] == plan["plan"])
             state["tell"].append(f"Plan {plan['plan']} started: {count} task{'s' if count != 1 else ''}.")
-        task["choice"] = choice or {}
+        # The advice a restart may reuse: a sizing and a call already counted stay with the task.
+        task["choice"] = {k: v for k, v in (choice or {}).items() if k not in ("sizing", "jevCall")}
         worker = self.add_worker(config, state, maker(task), task["plan"], task["id"], choice)
         worker["job"] = {"kind": "implement", "reported": False, "nudged": 0}
         task["implementer"] = worker["id"]
@@ -3986,6 +4175,9 @@ class Flow:
         proj_effort = ((state.get("picks") or {}).get("reviewer") or {}).get("effort")
         effort = task_effort or proj_effort
         effort = effort if effort in EFFORTS else config["defaults"]["reviewerEffort"]  # Not a level only one model has.
+        if worker.get("effortSource") == "jev":  # Jev's sizing of the task holds on the other model too.
+            offered = ((lists or {}).get(others[best]["provider"]) or {}).get(others[best]["model"]) or []
+            effort = sized_effort("reviewer", task, (task.get("jev") or {}).get("reviewer"), offered)[0] or effort
         worker.update({k: v for k, v in placed(config, best, others[best], effort, lists).items() if v})
         worker.update(modelSource="family", otherThan=author["model"],
                       otherRole=NAMES.get(author["role"], author["role"]))
@@ -4525,6 +4717,8 @@ class Flow:
             require(task["rev"] == rev, "The task changed during your review; end your turn")
             self.reported(state, worker, task)
             task.setdefault("reviews", []).append({"sha": sha, "verdict": verdict, "model": worker["model"],
+                                                   "effort": worker.get("effort"),
+                                                   **({"level": worker["level"]} if worker.get("level") else {}),
                                                    **({"lessons": lessons} if lessons else {})})
             task.pop("returned", None)
             if verdict == "approve":
@@ -5574,7 +5768,8 @@ def started_line(state, worker):
             r["paid"] for r in routes(MODELS.get(worker["model"]) or {}, worker["model"]))
         why = f"{why}; {FIXED_PAID if fixed else PAID}" if why else FIXED_PAID if fixed else PAID
     model = worker["model"] + (f" through {worker['via']}" if worker.get("via") else "")
-    return f"{role} for {what} started on {model} at {worker['effort']}" + (f" ({why})." if why else ".")
+    effort = worker["effort"] + (f", Jev's effort for a {worker['level']} task" if worker.get("effortSource") == "jev" else "")
+    return f"{role} for {what} started on {model} at {effort}" + (f" ({why})." if why else ".")
 
 
 def closing(worker, task):

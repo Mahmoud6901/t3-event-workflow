@@ -1,5 +1,7 @@
 """Jev's advice for one new worker of the delegated PR workflow: its model, as a stand-in while the role's own model has
-no route with capacity, or as another model for a task restarted after its review rounds. Jev sets no effort.
+no route with capacity, or as another model for a task restarted after its review rounds. While the project's jevEffort
+switch is on, Jev also sizes an implementer's or reviewer's task as small, medium or large and picks the effort its
+model runs at (sizing); otherwise Jev sets no effort.
 
 The harness owns the workflow and its defaults. This module only builds one request, validates one response and keeps
 the valid choices; anything missing or invalid is left to the harness (flow.default_jev), which then takes the best
@@ -117,22 +119,53 @@ INSTRUCTIONS = (
     "way. Choose even when uncertain, and report your confidence honestly.")
 
 
-def build_request(config, context, purpose="task", role="implementer"):
+LEVELS = {
+    "small": "small and contained: a fix or tweak in a few places, with a clear finish",
+    "medium": "between small and large",
+    "large": "large: a feature across many files, a migration, a long investigation or many steps",
+}
+LEVEL_INSTRUCTIONS = (
+    "Size this task for its {role} from the task itself, not from how long its brief is or the rules every task of its "
+    "plan repeats. A task that touches security, data loss, migrations, auth, sync or money is large, whatever its "
+    "size.")
+EFFORT_INSTRUCTIONS = (
+    "Choose the reasoning effort the {role} runs at for this task. The usual effort for each level is: {usual}. Follow "
+    "it unless the task itself gives a clear reason for another. A task that touches security, data loss, migrations, "
+    "auth, sync or money takes the large level's effort or more. Report your confidence honestly.")
+
+
+def build_request(config, context, purpose="task", role="implementer", sizing=None, choose=True):
     """The Jev request for one role of one task. Raises ValueError for another purpose or role, or a context JSON
-    cannot hold. Each option's spec may carry its route and its record line (flow.Flow.ask_jev adds them)."""
+    cannot hold. Each option's spec may carry its route and its record line (flow.Flow.ask_jev adds them).
+
+    choose asks for the role's model among the options, as it always has. sizing, when given, also asks for the task's
+    level and the effort to run at: {"efforts": the efforts offered, "map": {level: its usual effort}}. Without choose
+    the request holds the sizing questions alone, for a worker whose model is already set."""
     if purpose != "task":
         raise ValueError("purpose must be 'task'")
     if role not in ROLES:
         raise ValueError(f"role is one of {', '.join(ROLES)}")
+    if not choose and not sizing:
+        raise ValueError("ask for the model, the sizing or both")
     try:
         context = json.loads(json.dumps(context, ensure_ascii=False))
     except (TypeError, ValueError):
         raise ValueError("context must be JSON serializable") from None
     questions, scores, known = {}, _scores(), cards()
-    options = {model_id: _label(model_id, spec, scores, known.get(model_id) or {})
-               for model_id, spec in _eligible(config, role).items()}
-    # No lean toward the defaults or toward the cheaper: Jev weighs every option by what it can do for this task.
-    questions[role] = _choice(INSTRUCTIONS.format(role=role, meaning=_meaning(scores)), options)
+    if choose:
+        options = {model_id: _label(model_id, spec, scores, known.get(model_id) or {})
+                   for model_id, spec in _eligible(config, role).items()}
+        # No lean toward the defaults or toward the cheaper: Jev weighs every option by what it can do for this task.
+        questions[role] = _choice(INSTRUCTIONS.format(role=role, meaning=_meaning(scores)), options)
+    if sizing:
+        efforts = [e for e in sizing.get("efforts") or [] if isinstance(e, str) and e]
+        usual = sizing.get("map") or {}
+        if not efforts or set(usual) != set(LEVELS):
+            raise ValueError("sizing names the efforts offered and the usual effort of each level")
+        questions["level"] = _choice(LEVEL_INSTRUCTIONS.format(role=role), dict(LEVELS))
+        questions["effort"] = _choice(
+            EFFORT_INSTRUCTIONS.format(role=role, usual=", ".join(f"{level} {usual[level]}" for level in LEVELS)),
+            {effort: f"{effort} reasoning effort" for effort in dict.fromkeys(efforts)})
     return {"model": config.get("jev", {}).get("model"), "state": {"purpose": purpose, "context": context},
             "questions": questions}
 
@@ -293,16 +326,17 @@ def _answer(envelope, key, expected_options):
     return choice, float(confidence)
 
 
-def evaluate(config, context, purpose="task", response=None, role="implementer"):
+def evaluate(config, context, purpose="task", response=None, role="implementer", sizing=None, choose=True):
     """Jev's valid choice for one role of one task: {"status", "source", "selectedModels", ...}. A
-    failed request or an invalid response gives status "unavailable" with a reason and no choices.
+    failed request or an invalid response gives status "unavailable" with a reason and no choices. With sizing (see
+    build_request) the result also holds "level" and "effort", each None when its answer is missing or invalid.
 
     Supplying ``response`` skips networking and marks the result as a simulation (tests and previews).
     """
     source = "simulation" if response is not None else "jev"
     empty = {"purpose": purpose, "source": source, "selectedModels": {}}
     try:
-        payload = build_request(config, context, purpose, role)
+        payload = build_request(config, context, purpose, role, sizing=sizing, choose=choose)
     except ValueError:
         return {"status": "unavailable", "reason": "invalid_context", **empty}
     if response is None:
@@ -313,8 +347,9 @@ def evaluate(config, context, purpose="task", response=None, role="implementer")
         return {"status": "unavailable", "reason": "invalid_response_model", **empty}
     # No confidence threshold: every valid answer applies; a missing or invalid one is left to the harness.
     parsed = {key: _answer(response, key, question["criteria"]) for key, question in payload["questions"].items()}
-    models = {role: parsed[role][0]} if parsed[role][0] is not None else {}
-    return {"status": "decided", **empty, "selectedModels": models,
+    models = {role: parsed[role][0]} if role in parsed and parsed[role][0] is not None else {}
+    sized = {"level": parsed["level"][0], "effort": parsed["effort"][0]} if sizing else {}
+    return {"status": "decided", **empty, "selectedModels": models, **sized,
             "confidence": {key: answer[1] for key, answer in parsed.items()},
             "jevModel": config.get("jev", {}).get("model"), "jevUsage": response.get("usage"),
             "transport": response.get("_harnessTransport", {})}

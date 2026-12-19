@@ -70,7 +70,18 @@ paid. It sizes the change from the task, fits the strengths and weaknesses to it
 outweigh scores and claims once it holds several tasks of that size. Without Jev's answer (no key, Jev
 unreachable, an invalid reply, or a model it was not offered), the best-scored option stands in. New
 workers go back to your model or the default when the limit resets. For the implementer pair, Jev
-stands in only while T3 runs neither Opus nor Neon. Jev never sets an effort.
+stands in only while T3 runs neither Opus nor Neon. Jev sets no effort unless you turn on its effort
+choice.
+
+**Jev's effort choice** (off by default; the `jevEffort` switch on the dashboard, or ask the
+orchestrator) lets Jev size each task as small, medium or large when its implementer or reviewer starts,
+and pick the effort that worker runs at: usually medium for small, high for medium and xhigh for large
+(`JEV_EFFORT_MAP` in `scripts/flow.py`). Jev is asked once per task and role, and every later worker of
+the task runs at the same effort, so a fix round or a new review keeps it; a worker taking a task over
+never runs below the last one. A reviewer never runs below high, and a task whose name, note or paths
+touch security, data loss, migrations, auth, sync or money is always large. Your own effort pick for the
+task, the role or a pair model wins. When Jev gives no valid answer, the worker starts at the effort it
+would have without it, and status counts the failure. The start line names Jev's effort and the level.
 
 When the reviewer asks for changes on an implementer's task for the third time, the other of the pair
 takes it over by itself, on the same PR: Neon from Opus, Opus from Neon. Its new implementer is told why
@@ -200,6 +211,12 @@ lines (added plus deleted), large is more than 12 files or more than 600 lines, 
 A dropped task counts under its PR's size when it was last seen, or as unknown without a PR. Jev reads
 each model's record as a line such as "small: 12 tasks, 10 approved first time, 1.2 review rounds on
 average, 1 blocked". A record that cannot be written fails nothing; `t3-workflow status` reports it.
+
+A second table, `effort`, counts the same outcomes by model, role, size, the level Jev sized the task at
+(`unsized` while its effort choice was off) and the effort the worker ran at. The author's row also
+counts Jev's calls on the task and the input and output tokens Jev reported; a call that reported none
+counts as unknown usage, never as zero. Comparing tasks of the same sizes before and after turning
+Jev's effort choice on shows whether quality held and what Jev's own calls cost.
 
 ## Cards and scores
 

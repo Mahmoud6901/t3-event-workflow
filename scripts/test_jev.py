@@ -7,6 +7,8 @@ import flow
 import jev
 
 CONFIG = {"models": flow.MODELS, "defaults": flow.DEFAULTS, "jev": {"model": "jev-1.13.0"}}
+USAGE = {"input_tokens": 20, "output_tokens": 10}
+SIZING = {"efforts": ["low", "medium", "high", "xhigh"], "map": dict(flow.JEV_EFFORT_MAP)}
 
 
 def envelope(payload, choices):
@@ -110,20 +112,52 @@ class TaskAdviceTests(unittest.TestCase):
         answer = envelope(payload, {"implementer": "gpt-6.2-astra"})
         with patch.object(jev, "_fetch", return_value=(answer, None)):
             choice = flow.default_jev(CONFIG, {"request": "Fix the login typo"})
-        self.assertEqual(choice, {"implementer": "gpt-6.2-astra"})
+        self.assertEqual(choice, {"implementer": "gpt-6.2-astra", "usage": USAGE})
         answer = envelope({"questions": {"implementer": {"criteria": {"made-up/model": "?"}}}}, {"implementer": "made-up/model"})
         with patch.object(jev, "_fetch", return_value=(answer, None)):
             choice = flow.default_jev(CONFIG, {"request": "Fix the login typo"})
-        self.assertEqual(choice, {})
+        self.assertEqual(choice, {"usage": USAGE})
         payload = jev.build_request(CONFIG, {}, "task", "reviewer")
         with patch.object(jev, "_fetch", return_value=(envelope(payload, {"reviewer": "gemini-4-neon"}), None)):
             choice = flow.default_jev(CONFIG, {"request": "Fix the login typo"}, "reviewer")
-        self.assertEqual(choice, {"reviewer": "gemini-4-neon"})
+        self.assertEqual(choice, {"reviewer": "gemini-4-neon", "usage": USAGE})
 
     def test_an_unreachable_service_is_reported_so_the_defaults_stand_with_a_health_problem(self):
         with patch.object(jev, "_fetch", return_value=(None, "connection_error")):
             with self.assertRaisesRegex(RuntimeError, "connection_error"):
                 flow.default_jev(CONFIG, {})
+
+    def test_sizing_asks_for_the_level_and_an_effort_among_those_offered_beside_the_model(self):
+        payload = jev.build_request(CONFIG, {"request": "Fix the login typo"}, "task", "reviewer", sizing=SIZING)
+        self.assertEqual(set(payload["questions"]), {"reviewer", "level", "effort"})
+        self.assertEqual(set(payload["questions"]["level"]["criteria"]), {"small", "medium", "large"})
+        self.assertEqual(list(payload["questions"]["effort"]["criteria"]), SIZING["efforts"])
+        effort = payload["questions"]["effort"]["instructions"]
+        self.assertIn("small medium, medium high, large xhigh", effort)
+        self.assertIn("unless the task itself gives a clear reason", effort)
+        for words in ("security", "data loss", "migrations", "auth", "sync", "money"):
+            self.assertIn(words, payload["questions"]["level"]["instructions"])
+        asked = json.dumps({key: payload["questions"][key] for key in ("level", "effort")}).lower()
+        for words in ("token", "cheap", "save", "cost", "wasteful"):
+            self.assertNotIn(words, asked)
+        alone = jev.build_request(CONFIG, {}, "task", "implementer", sizing=SIZING, choose=False)
+        self.assertEqual(set(alone["questions"]), {"level", "effort"}, "a model already set is not asked again")
+        with self.assertRaises(ValueError):
+            jev.build_request(CONFIG, {}, "task", "implementer", choose=False)
+        with self.assertRaises(ValueError):
+            jev.build_request(CONFIG, {}, "task", "implementer", sizing={"efforts": [], "map": SIZING["map"]})
+
+    def test_a_valid_sizing_is_kept_and_an_invalid_one_comes_back_empty(self):
+        payload = jev.build_request(CONFIG, {}, "task", sizing=SIZING, choose=False)
+        answer = envelope(payload, {"level": "small", "effort": "medium"})
+        with patch.object(jev, "_fetch", return_value=(answer, None)):
+            choice = flow.default_jev(CONFIG, {"request": "Fix the login typo"}, sizing=SIZING, choose=False)
+        self.assertEqual(choice, {"sizing": {"level": "small", "effort": "medium"}, "usage": USAGE})
+        answer = envelope({"questions": {"level": {"criteria": {"tiny": "?"}}, "effort": {"criteria": {"max": "?"}}}},
+                          {"level": "tiny", "effort": "max"})
+        with patch.object(jev, "_fetch", return_value=(answer, None)):
+            choice = flow.default_jev(CONFIG, {}, sizing=SIZING, choose=False)
+        self.assertEqual(choice["sizing"], {"level": None, "effort": None}, "max was not offered")
 
     def test_another_purpose_is_refused(self):
         with self.assertRaises(ValueError):

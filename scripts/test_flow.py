@@ -4039,7 +4039,8 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(snap["fixed"]["branch"], "main")
             self.assertEqual(snap["fixed"]["requiredChecks"], ["acceptance"])
             self.assertEqual(snap["fixed"]["checks"][0]["name"], "tests")
-            self.assertEqual(snap["switches"], {"lead": True, "reviewer": True, "devops": True, "docs": True, "ci": True})
+            self.assertEqual(snap["switches"], {"lead": True, "reviewer": True, "devops": True, "docs": True, "ci": True,
+                                            "jevEffort": False})
             self.assertEqual(snap["docsPaths"], ["README.md", "site/", "AGENTS.md", "docs/lessons.md"])
             self.assertEqual(snap["guarded"], ["db/"])
             self.assertEqual(snap["quietMinutes"], 25)
@@ -5725,6 +5726,225 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(stopped_pick["ok"], stopped_pick)
         self.assertEqual(stopped_pick["restarting"], [])
         self.assertEqual(self.orchestrator("next")["calls"], [])
+
+
+    # Jev's effort choice: the jevEffort switch, off by default.
+
+    def sizer(self, config, context, role, sizing=None, choose=True):
+        """Jev with its effort choice: the role's model as advise answers it, and the level and effort size_answer
+        gives for the task (by its name, else "*"). Each call is kept in self.sized as (role, task, asked for a model)."""
+        self.sized = [*getattr(self, "sized", []), (role, context.get("request"), choose)]
+        if getattr(self, "jev_down", False):
+            raise RuntimeError("Jev gave no advice: connection_error")
+        answer = {role: self.jev_answer[role]} if choose and role in self.jev_answer else {}
+        if sizing:
+            self.offered = list(sizing["efforts"])
+            answer["sizing"] = dict(self.size_answer.get((role, context.get("request")))
+                                    or self.size_answer.get(context.get("request")) or self.size_answer["*"])
+        return {**answer, "usage": {"input_tokens": 20, "output_tokens": 10}}
+
+    def jev_effort(self, level="small", effort="medium", **answers):
+        """Jev's effort choice on, Jev answering level and effort for every task but those named in answers."""
+        self.advise = self.sizer
+        self.size_answer = {"*": {"level": level, "effort": effort}, **answers}
+        turned = self.orchestrator("jevEffort", on=True, authorization="Let Jev choose the effort.")
+        self.assertTrue(turned["ok"], turned)
+        self.assertEqual(turned["jevEffort"], True)
+
+    @staticmethod
+    def effort_of(call):
+        """The effort a delegate call starts its worker at, whatever its provider calls the option."""
+        options = call["arguments"]["target"]["options"]
+        return next(options[key] for key in ("effort", "reasoningEffort", "thought_level", "thinking_effort") if key in options)
+
+    def sized_review(self, task="Fix the login typo", owns=("src/",), **sizing):
+        """One task queued under Jev's effort choice, implemented and in review. Returns (implementer, reviewer, tree)."""
+        self.bind()
+        self.jev_effort(**sizing)
+        self.queue(task, owns=owns)
+        (call,) = self.start()
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        return call, review, tree
+
+    def jev_failures(self):
+        return health.read(health.record(self.db.parent, "jev")).get("failures", 0)
+
+    def test_with_jevs_effort_choice_off_every_worker_starts_at_its_usual_effort_and_jev_is_not_asked(self):
+        self.advise = self.sizer
+        self.size_answer = {"*": {"level": "small", "effort": "low"}}
+        call, review, _ = self.to_review()
+        self.assertEqual((self.effort_of(call), self.effort_of(review)), ("xhigh", "xhigh"))
+        self.assertEqual(getattr(self, "sized", []), [], "Jev is asked only for a stand-in at a usage limit")
+        self.assertIs(self.status()["jevEffort"], False)
+        self.assertNotIn("jev", self.stored()["tasks"]["t1"])
+        self.assertEqual(self.jev_failures(), 0)
+
+    def test_jev_sizes_each_task_and_its_implementer_runs_at_the_levels_usual_effort(self):
+        self.bind()
+        self.jev_effort(**{"Fix the footer typo": {"level": "small", "effort": "medium"},
+                           "Add the footer links": {"level": "medium", "effort": "high"},
+                           "Build the footer editor": {"level": "large", "effort": "xhigh"}})
+        self.queue("Fix the footer typo", "Add the footer links", "Build the footer editor")
+        calls = self.start()
+        found = {next(t for t in ("typo", "links", "editor") if t in c["arguments"]["title"]): self.effort_of(c) for c in calls}
+        self.assertEqual(found, {"typo": "medium", "links": "high", "editor": "xhigh"})
+        self.assertEqual(sorted(choose for _, _, choose in self.sized), [False] * 3, "the pair's model is set; Jev sizes alone")
+        self.assertEqual(self.offered, list(flow.EFFORTS), "every effort while T3's lists are not here")
+        self.assertIn("Implementer for Fix the footer typo (M30) started on claude-opus-5-5 at medium, Jev's effort for a "
+                      "small task (taking turns with gemini-4-neon).", self.last_done["tell"])
+        kept = self.stored()["tasks"]
+        self.assertEqual({t["task"]: t["jev"]["implementer"] for t in kept.values()},
+                         {"Fix the footer typo": {"level": "small", "effort": "medium"},
+                          "Add the footer links": {"level": "medium", "effort": "high"},
+                          "Build the footer editor": {"level": "large", "effort": "xhigh"}})
+        self.assertIs(self.status()["jevEffort"], True)
+
+    def test_jevs_effort_offer_is_the_efforts_the_workers_model_takes(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.jev_effort()
+        self.queue("Fix the footer typo")
+        self.start()
+        self.assertEqual(self.offered, ["low", "medium", "high", "xhigh", "max"], "Opus or Neon, as T3 lists them")
+
+    def test_a_reviewer_never_runs_below_high_whatever_jev_picks(self):
+        call, review, _ = self.sized_review(level="small", effort="medium")
+        self.assertEqual((self.effort_of(call), self.effort_of(review)), ("medium", "high"))
+        self.assertEqual(self.stored()["tasks"]["t1"]["jev"]["reviewer"], {"level": "small", "effort": "medium"})
+        self.assertIn("Reviewer for Fix the login typo (M30) started on gpt-6.2-astra at high, Jev's effort for a small "
+                      "task (the default).", self.last_done["tell"])
+
+    def test_a_task_touching_security_data_loss_migrations_auth_sync_or_money_is_large(self):
+        for name, owns in (("Rotate the session secret for security", ("src/",)), ("Add the user table", ("db/migrations/",)),
+                           ("Sync the drafts", ("src/",)), ("Fix the OAuth callback", ("src/",)),
+                           ("Show the refund total", ("src/",)), ("Guard against data loss on save", ("src/",))):
+            with self.subTest(name):
+                task = {"task": name, "owns": list(owns)}
+                self.assertTrue(flow.risky(task))
+                self.assertEqual(flow.sized_effort("implementer", task, {"level": "small", "effort": "low"}, []),
+                                 ("xhigh", "large"))
+        for name in ("Fix the login typo", "Rename the author field", "Add the footer links"):
+            self.assertFalse(flow.risky({"task": name, "owns": ["src/"]}), name)
+        call, review, _ = self.sized_review(task="Store payments in cents", level="small", effort="medium")
+        self.assertEqual((self.effort_of(call), self.effort_of(review)), ("xhigh", "xhigh"))
+        self.assertIn("at xhigh, Jev's effort for a large task", " ".join(self.last_done["tell"]))
+
+    def test_your_effort_pick_for_the_task_the_role_or_a_pair_model_wins_over_jev(self):
+        self.bind()
+        self.jev_effort(level="large", effort="xhigh")
+        self.assertTrue(self.orchestrator("pick", role="reviewer", effort="low", authorization="Review at low.")["ok"])
+        self.assertTrue(self.orchestrator("pick", role="implementer", efforts={"claude-opus-5-5": "medium"},
+                                          authorization="Opus at medium.")["ok"])
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertEqual((call["arguments"]["target"]["model"], self.effort_of(call)), ("claude-opus-5-5", "medium"))
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertEqual(self.effort_of(review), "low", "the user's pick is below the reviewer's floor and still wins")
+        self.assertEqual([role for role, _, _ in self.sized], ["implementer"], "nothing to ask for the reviewer")
+        self.assertNotIn("reviewer", self.stored()["tasks"]["t1"].get("jev", {}))
+        self.assertNotIn("Jev's effort", " ".join(self.last_done["tell"]))
+        self.assertEqual(flow.sized_effort("reviewer", {"task": "x"}, {"level": "small", "effort": "low"}, []),
+                         ("high", "small"))
+
+    def test_a_task_pick_of_effort_wins_over_jev_too(self):
+        self.bind()
+        self.jev_effort(level="large", effort="xhigh")
+        self.queue("Fix the login typo")
+        self.assertTrue(self.orchestrator("pick", role="implementer", task="Fix the login typo", effort="low",
+                                          authorization="This one at low.")["ok"])
+        (call,) = self.start()
+        self.assertEqual(self.effort_of(call), "low")
+        self.assertEqual(getattr(self, "sized", []), [])
+
+    def test_when_jev_fails_or_answers_badly_the_worker_starts_at_its_usual_effort_and_health_counts_it(self):
+        self.bind()
+        self.jev_effort(level="tiny", effort="medium")
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertEqual(self.effort_of(call), "xhigh")
+        self.assertEqual(self.jev_failures(), 1)
+        self.assertNotIn("jev", self.stored()["tasks"]["t1"])
+        self.size_answer["*"] = {"level": "small", "effort": "ultra"}  # Not an effort it was offered.
+        self.jev_down = False
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertEqual(self.effort_of(review), "xhigh")
+        self.assertEqual(self.jev_failures(), 2)
+        self.jev_down = True
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
+                                    "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        self.start()  # The fix goes to the same implementer.
+        self.implement(call, "export const name = 2;\n", 7, lesson=True)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (again,) = self.start()
+        self.assertEqual(self.effort_of(again), "xhigh")
+        self.assertEqual(self.jev_failures(), 3)
+        self.assertEqual([p["part"] for p in self.status()["problems"]], ["jev"])
+
+    def test_fix_rounds_keep_the_sessions_effort_and_each_new_review_reuses_the_tasks_sizing(self):
+        call, review, tree = self.sized_review(level="medium", effort="high")
+        self.assertEqual([role for role, _, _ in self.sized], ["implementer", "reviewer"])
+        self.size_answer["*"] = {"level": "large", "effort": "xhigh"}  # Asked again, Jev would answer otherwise.
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
+                                    "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        (fix,) = self.start()
+        self.assertEqual((fix["tool"], fix["arguments"]["threadId"]), ("t3_thread_send", f"child-{call['worker']}"),
+                         "the fix round runs in the same session, at the effort it started at")
+        worker, token, tree = self.implement(call, "export const name = 2;\n", 7, lesson=True)
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (second,) = self.start()
+        self.assertNotEqual(second["worker"], review["worker"])
+        self.assertEqual(self.effort_of(second), "high")
+        self.assertEqual([role for role, _, _ in self.sized], ["implementer", "reviewer"], "Jev is not asked again")
+
+    def test_a_worker_taking_a_task_over_keeps_its_sizing_and_never_runs_below_the_last_one(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        call, review, tree = self.sized_review(level="small", effort="medium")
+        self.assertEqual((call["arguments"]["target"]["model"], self.effort_of(call)), ("claude-opus-5-5", "medium"))
+        self.edited_state(lambda state: state["workers"][call["worker"]].update(effort="high"))  # It ran higher.
+        self.rounds(call, review, tree, 3)
+        _, fresh = self.start()
+        self.assertEqual((fresh["arguments"]["target"]["model"], self.effort_of(fresh)), ("gemini-4-neon", "high"))
+        self.assertEqual([role for role, _, _ in self.sized].count("implementer"), 1, "no new question at a takeover")
+
+    def test_the_record_counts_each_task_by_jevs_level_and_effort_with_jevs_own_calls(self):
+        call, review, tree = self.sized_review(level="small", effort="medium")
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes", "--lesson", LESSON,
+                                    "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix the login typo")["ok"])
+        rows = record.effort_counts(self.db.parent / "record.sqlite3")
+        mine = {(r["role"], r["level"], r["effort"]): r for r in rows}
+        self.assertEqual(set(mine), {("implementer", "small", "medium"), ("reviewer", "small", "high")})
+        author = mine["implementer", "small", "medium"]
+        self.assertEqual((author["tasks"], author["dropped"], author["rounds"]), (1, 1, 1))
+        self.assertEqual((author["jev_calls"], author["jev_input_tokens"], author["jev_output_tokens"],
+                          author["jev_unknown_usage"]), (2, 40, 20, 0), "both of Jev's calls on the task")
+        self.assertEqual((mine["reviewer", "small", "high"]["rounds"], mine["reviewer", "small", "high"]["jev_calls"]), (1, 0))
+
+    def test_with_the_switch_off_the_record_counts_tasks_as_unsized_at_the_effort_they_ran_at(self):
+        self.to_review()
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix the login typo")["ok"])
+        rows = record.effort_counts(self.db.parent / "record.sqlite3")
+        self.assertEqual({(r["model"], r["role"], r["level"], r["effort"], r["jev_calls"]) for r in rows},
+                         {("claude-opus-5-5", "implementer", "unsized", "xhigh", 0)})
+
+    def test_the_dashboard_turns_jevs_effort_choice_on_and_off_and_status_shows_it(self):
+        self.bind()
+        self.assertIs(self.status()["jevEffort"], False)
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        self.addCleanup(engine.close)
+        for on in (True, False):
+            changed = engine.dashboard(PROJECT, {"changes": [{"op": "jevEffort", "on": on}]})
+            self.assertTrue(all(r["ok"] for r in changed["results"]), changed)
+            self.assertIs(self.status()["jevEffort"], on)
+            self.assertIs(engine.settings(PROJECT)["switches"]["jevEffort"], on)
+        refused = self.orchestrator("jevEffort", on="yes", authorization="Turn it on.")
+        self.assertFalse(refused["ok"])
 
 
 class QuotaTests(unittest.TestCase):

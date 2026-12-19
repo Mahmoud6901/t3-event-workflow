@@ -5,7 +5,7 @@
 
   const ROLES = ["lead", "implementer", "reviewer", "devops", "docs"];
   const MODEL_ROLES = ["orchestrator", ...ROLES];
-  const SWITCHES = ["lead", "reviewer", "devops", "docs", "ci"];
+  const SWITCHES = ["lead", "reviewer", "devops", "docs", "ci", "jevEffort"];
   const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
   const FINISHED_STATES = new Set(["merged", "dropped", "unchanged"]);
   const WORKING_STATES = new Set(["implementing", "reviewing", "merging"]);
@@ -187,6 +187,7 @@
     if (key === "devops") return t("switch.devops");
     if (key === "docs") return t("switch.docs");
     if (key === "ci") return t("switch.ci");
+    if (key === "jevEffort") return t("switch.jevEffort");
     return key;
   }
 
@@ -196,6 +197,7 @@
     if (key === "devops") return t("switch.devopsDesc");
     if (key === "docs") return t("switch.docsDesc");
     if (key === "ci") return t("switch.ciDesc");
+    if (key === "jevEffort") return t("switch.jevEffortDesc");
     return "";
   }
 
@@ -767,7 +769,7 @@
       if (op.action === "pause") return tn("change.control.pause", { project: bdiAuto(pName) });
       return tn("change.control.resume", { project: bdiAuto(pName) });
     }
-    if (op.op === "lead" || op.op === "reviewer" || op.op === "devops" || op.op === "ci") {
+    if (op.op === "lead" || op.op === "reviewer" || op.op === "devops" || op.op === "ci" || op.op === "jevEffort") {
       return op.on ? tn("change.switchOn", { name: switchLabel(op.op) }) : tn("change.switchOff", { name: switchLabel(op.op) });
     }
     if (op.op === "docs") {
