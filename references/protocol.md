@@ -151,7 +151,7 @@ exactly as given, `mode` included.
 
 | Worker | Command | What it does |
 |---|---|---|
-| Implementer | `worker pr --pr N` | Checks PR N, its Decisions section and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success it goes to review, unless a docs PR changes only `AGENTS.md`. |
+| Implementer | `worker pr --pr N` | Checks PR N (Decisions, task paths, secrets) and this checkout, then runs the project's checks here. A failed check refuses, with the output; on success it goes to review, unless a docs PR changes only `AGENTS.md`. |
 | Implementer | `worker stuck --why "…"` | Blocks the task with a question for the user |
 | Implementer | `worker waits --on "<task>" --why "…"` | Waits for that task's code; the same implementer carries on once it merges |
 | Implementer, Docs, DevOps | `worker saved [--branch B]` | After a model-change save prompt, checks B on GitHub (optional for DevOps with no branch), records it, and hands over |

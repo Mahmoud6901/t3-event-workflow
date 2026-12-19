@@ -963,6 +963,62 @@ def check_lessons(tree, pr, task):
                 require(items.count(line) == 1, f"Include each new lesson exactly once in {LESSONS}.")
 
 
+# What worker pr refuses in a PR's added lines: the shapes of real keys and tokens. A value marked EXAMPLE, or one with
+# few distinct characters (a placeholder such as sk-ant-xxxx...), is taken for a made-up test value.
+SECRETS = (("a private key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")),
+           ("an AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+           ("a GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})")),
+           ("a Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{20,}")),
+           ("a Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+           ("an Anthropic or OpenAI key", re.compile(r"\bsk-(?:ant-[a-z0-9]+-|proj-)?[A-Za-z0-9_-]{32,}")),
+           ("a Stripe live key", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{20,}")))
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def secret_in(text):
+    """What the text holds that looks like a real key or token (one of SECRETS), else None."""
+    for what, shape in SECRETS:
+        for found in shape.finditer(text):
+            if "example" not in found[0].lower() and (what == "a private key" or len(set(found[0])) >= 12):
+                return what
+    return None
+
+
+def leaked(tree, pr):
+    """The first added line of the PR that holds what looks like a real key or token: (file, line, what), else None."""
+    base = git(tree, "merge-base", f"origin/{pr['base']}", pr["head"])
+    diff = git(tree, "diff", "--no-color", "--no-ext-diff", "-U0", base, pr["head"], strip=False)
+    path, line, before = None, 0, ""
+    for text_line in diff.splitlines():
+        header, before = before.startswith("--- ") and text_line.startswith("+++ "), text_line
+        if header:  # A file's header; an added line that itself starts with "++ " is content.
+            path = text_line[4:].removeprefix("b/")
+        elif (hunk := HUNK.match(text_line)):
+            line = int(hunk[1])
+        elif text_line.startswith("+"):
+            if (what := secret_in(text_line)):
+                return path, line, what
+            line += 1
+    return None
+
+
+def check_scope(tree, pr, task):
+    """worker pr's own checks before the reviewer: the PR changes only files under the task's paths (a pipeline fix's
+    paths are its DevOps worker's to judge), and adds nothing that looks like a real key or token."""
+    owns = task.get("owns") or []
+    if owns and task.get("kind") != "pipeline":
+        outside = [f for f in dict.fromkeys([*pr["files"], *pr.get("renamedFrom", [])]) if not owned(f, owns)]
+        require(not outside, (
+            f"PR #{pr['number']} changes files outside this task's paths ({', '.join(owns)}): {listed(outside)}. Take "
+            f"those changes out of the PR, push, and run this again. If the task cannot be done without them, run "
+            f"worker stuck with --why naming the files and why."))
+    found = leaked(tree, pr)
+    require(not found, found and (
+        f"PR #{pr['number']} adds what looks like {found[2]} at {found[0]} line {found[1]}. Take it out of the branch "
+        f"(it must not reach the PR's diff), push, and run this again; if it is real, tell the user it needs rotating. "
+        f"A made-up test value can carry EXAMPLE in it."))
+
+
 def review_fix(task):
     """What the implementer is told when the reviewer asked for changes."""
     return {"kind": "review", "detail": f"The reviewer asked for changes on PR #{task['pr']}."}
@@ -4670,6 +4726,8 @@ class Flow:
             f"new body to a file, run gh pr edit {args['pr']} --body-file <that file>, then run this again."))
         tree = self.checkout(config, args.get("path") or Path.cwd(), pr)
         check_lessons(tree, pr, task or {})
+        if task:  # worker pr; a DevOps pipeline fix's first PR has no task yet.
+            check_scope(tree, pr, task)
         evidence = self.run_checks(config, project, name, tree, pr["head"], attempt)
         if not evidence["passed"]:
             raise Refused("Checks failed; fix them, push, and run this again:\n" + "\n".join(

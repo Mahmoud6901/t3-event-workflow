@@ -1899,8 +1899,10 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.hub.merged, [9, 7])
 
     def outside(self):
-        """An approved PR that also changes package.json, outside the task's src/. Returns (implementer call, ask)."""
-        call, review, tree = self.to_review(files=("src/login.ts", "package.json"))
+        """An approved PR that also changes package.json, outside the task's src/: worker pr refuses that, so the PR
+        gains it after worker pr checked it, and the orchestrator's rule still asks. Returns (implementer call, ask)."""
+        call, review, tree = self.to_review()
+        self.hub.prs[7]["files"] = ["src/login.ts", "package.json"]
         self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "approve",
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         step = self.orchestrator("next")
@@ -1910,6 +1912,60 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(ask["options"], ["merge", "back", "drop"])
         self.assertEqual(self.orchestrator("next")["ask"], [], "a question is asked once")
         return call, ask
+
+    def test_worker_pr_refuses_files_outside_the_tasks_paths_before_any_review(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7, files=("src/login.ts", "package.json"))
+        refused = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertFalse(refused["ok"])
+        self.assertIn("changes files outside this task's paths (src/): package.json", refused["error"])
+        self.assertIn("worker stuck", refused["error"])
+        self.assertEqual(self.stored()["tasks"]["t1"]["state"], "implementing")
+        self.hub.prs[7]["files"] = ["src/login.ts"]  # The change taken out and pushed again.
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        self.assertEqual(self.stored()["tasks"]["t1"]["state"], "review_needed")
+
+    def test_worker_pr_refuses_a_renamed_file_that_left_the_tasks_paths(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7)
+        self.hub.prs[7]["renamedFrom"] = ["lib/login.ts"]
+        refused = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertIn("lib/login.ts", refused["error"])
+
+    def test_worker_pr_refuses_what_looks_like_a_real_secret_and_never_echoes_it(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        token_value = "ghp_" + "aB3dE5fG7hJ9" * 3  # Built here, so no key-shaped text sits in this file.
+        worker, token, tree = self.implement(call, f'export const name = 1;\nexport const key = "{token_value}";\n', 7)
+        refused = self.worker("pr", worker, token, "--pr", "7", path=tree)
+        self.assertFalse(refused["ok"])
+        self.assertIn("looks like a GitHub token at src/login.ts line 2", refused["error"])
+        self.assertNotIn(token_value, refused["error"])
+        self.assertEqual(self.stored()["tasks"]["t1"]["state"], "implementing")
+        for value in ("AKIA" + "IOSFODNN7EXAMPLE", "sk-ant-api03-" + "x" * 40):  # A documented example, a placeholder.
+            (tree / "src" / "login.ts").write_text(f'export const name = 1;\nexport const key = "{value}";\n')
+            git(tree, "commit", "-am", "A made-up value")
+            git(tree, "push")
+            self.hub.open(7, f"t3/{worker}", ["src/login.ts"])
+            self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"], value)
+            self.edited_state(lambda state: state["tasks"]["t1"].update(state="implementing"))
+
+    def test_the_secret_shapes_worker_pr_refuses(self):
+        first = flow.secret_in
+        key = "Zq8" + "Wm4Rt7Yp2Kd9Lx5Nv3Bc6Hj1Fg0Ts8"  # Built here, so no key-shaped text sits in this file.
+        self.assertEqual(first("-----BEGIN RSA " + "PRIVATE KEY-----"), "a private key")
+        self.assertEqual(first("AKIA" + "Q7W2E9R4T6Y1U3I5"), "an AWS access key")
+        self.assertEqual(first("sk-" + "ant-api03-" + key + key), "an Anthropic or OpenAI key")
+        self.assertEqual(first("xox" + "b-" + key), "a Slack token")
+        self.assertEqual(first("AIza" + key + "abc"), "a Google API key")
+        self.assertEqual(first("sk" + "_live_" + key), "a Stripe live key")
+        for harmless in ("sk-learn", "ghp_" + "x" * 36, "AKIA" + "IOSFODNN7EXAMPLE", "const skip = true;"):
+            self.assertIsNone(first(harmless), harmless)
 
     def test_files_outside_the_tasks_paths_are_asked_about_and_merge_hands_it_to_devops(self):
         _, ask = self.outside()
@@ -1932,8 +1988,10 @@ class FlowTests(unittest.TestCase):
         self.assertIn("Plan M30 done: 0 merged, 1 dropped.", step["tell"])
 
     def guarded_ask(self, files, **binding):
-        """An approved PR changing files; returns (implementer call, the one ask next puts)."""
-        call, review, tree = self.to_review(files=files, **binding)
+        """An approved PR changing files (one outside the task's src/ gained after worker pr checked it); returns
+        (implementer call, the one ask next puts)."""
+        call, review, tree = self.to_review(files=tuple(f for f in files if f.startswith("src/")), **binding)
+        self.hub.prs[7]["files"] = list(files)
         self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "approve",
                                     "--sha", git(tree, "rev-parse", "HEAD"))["ok"])
         step = self.orchestrator("next")

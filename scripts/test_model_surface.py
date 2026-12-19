@@ -45,8 +45,10 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # Lessons in AGENTS.md, reviewer commands and fix PRs need 354 more for the orchestrator, 196 for the implementer,
 # 384 for the reviewer, 38 for DevOps, 41 for the lead and 311 for docs.
 # Default branch fixes add 398 for the orchestrator, 170 for the implementer and 96 for the reviewer.
-# Raised on 2026-12-19: the orchestrator's by 200 for the jevEffort switch (its row and one line in protocol.md).
-BUDGET = {"orchestrator": 21812, "implementer": 3626, "reviewer": 3360, "devops": 3428, "lead": 2265,
+# Raised on 2026-12-19: the orchestrator's by 200 for the jevEffort switch (its row and one line in protocol.md), and
+# the reviewer's by 97 for naming each check (Correctness first) and when Docs and Conflicts apply. The orchestrator's
+# by 10 more for worker pr's own path and secret checks in its row.
+BUDGET = {"orchestrator": 21822, "implementer": 3626, "reviewer": 3457, "devops": 3428, "lead": 2265,
           "docs": 3379}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.
@@ -103,6 +105,17 @@ class ModelSurfaceTests(unittest.TestCase):
         for role, budget in BUDGET.items():
             size = sum(len(read(REFERENCES / name)) for name in ROLE_DOCS[role]) + len(FIXED_CONTEXT.get(role, ""))
             self.assertLessEqual(size, budget, f"{role} reads {size} characters; its budget is {budget}")
+
+    def test_the_reviewer_checks_correctness_first_and_leaves_mechanical_checks_to_worker_pr(self):
+        checks = read(REFERENCES / "reviewer.md").split("2. **Check what matters**", 1)[1].split("3. **Try it**", 1)[0]
+        names = re.findall(r"^   - \*\*(\w[\w ]*)", checks, re.M)
+        self.assertEqual(names, ["Correctness", "Scope", "Tests", "Lessons", "Public types", "Placeholders",
+                                 "Decisions", "Docs", "Conflicts"])
+        self.assertIn("`worker pr` already refused paths outside the task,\n   obvious secrets and missing lessons", checks)
+        self.assertIn("**Docs**, only when the task owns doc updates", checks)
+        self.assertIn("**Conflicts**, only after a merge or rebase that resolved one", checks)
+        self.assertNotIn("appears once", checks, "worker pr counts the lessons")
+        self.assertIsNone(re.search(r"\b(?:MUST|NEVER|IMPORTANT)\b", checks))
 
     def test_every_op_the_docs_and_fixed_text_name_exists(self):
         ops = known_ops()

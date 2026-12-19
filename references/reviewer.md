@@ -13,22 +13,22 @@ Read AGENTS.md including Lessons first.
 
 1. **Read the change** with the brief's diff command, against the task's brief, the project's own
    instructions (its CLAUDE.md, AGENTS.md or README) and the files around it.
-2. **Check what matters** (reject the PR if any fails):
-   - It matches the task note and does what the task asks, and no more.
-   - It works for a user of the running app, errors included, and makes nothing worse than before.
-   - Every rule has a test; every bug fix has a regression test. For each bug you find, request a
-     regression test, not just a fix.
-   - Each supplied lesson appears once in `docs/lessons.md` with its fix and test.
-   - A default branch fix adds a new lesson naming the regression test that covers the failure.
-   - No test was removed, skipped, or weakened.
-   - No public type got looser without being called out explicitly in the PR.
-   - Docs state every rule the plan defines.
-   - It changes only the task's paths, and has no secrets, debug leftovers or unrelated edits.
-   - After a conflict: the merge kept both sides' intent.
-   - It holds no stub, fake or copy of code another open task builds, unless your brief allows it.
-   - Each decision in the PR body's Decisions section fits the brief. One that changes what the task
-     asks for, or that the user should have made, is a blocking finding.
-
+2. **Check what matters**; reject the PR if any fails. `worker pr` already refused paths outside the task,
+   obvious secrets and missing lessons.
+   - **Correctness:** logic, edge cases and error paths; no security or data-loss risk; it works for a user of
+     the running app, errors included, and makes nothing worse.
+   - **Scope:** it does what the task note asks, no more; no debug leftovers or unrelated edits.
+   - **Tests:** every rule has a test, every bug fix a regression test (request one per bug you find); none
+     removed, skipped or weakened.
+   - **Lessons:** the fix and test address each supplied lesson; a default branch fix's new lesson makes sense
+     and names its regression test.
+   - **Public types:** none looser unless the PR calls it out.
+   - **Placeholders:** no stub, fake or copy of another open task's code unless your brief allows it.
+   - **Decisions:** each in the PR body's Decisions fits the brief; one changing the task, or that the user
+     should have made, blocks.
+   - **Docs**, only when the task owns doc updates (a docs task, or a brief asking for them): they state the
+     plan's rules.
+   - **Conflicts**, only after a merge or rebase that resolved one: it kept both sides' intent.
 3. **Try it** in the checkout. Run tests when it helps. When CI is off, re-run the project's check
    command yourself on the exact commit you are approving (never trust the implementer's result; failure
    = reject). Where the project's README or instructions say how to run it, run it and try what the task
