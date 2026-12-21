@@ -165,7 +165,9 @@ stops the dashboard server and removes it all again. Every file it edits is back
 | `~/.local/share/applications/t3-workflow-dashboard.desktop` (Linux) | The same, as a desktop entry (plus an executable copy on the desktop when a desktop folder exists) |
 
 The hooks record a worker's end from T3's notice of it. If they miss one, as they did once when T3 reworded
-its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once.
+its notice, the watcher records it 10 minutes after the notice and wakes the orchestrator once. T3 leaves no
+notice when a worker is stopped, by you or by an agent, so the watcher also reads that from T3 after 10 minutes. The
+stopped worker is not started again: its task is blocked until you say restart or drop it.
 
 The watcher also wakes the orchestrator for a worker quiet for the binding's quiet minutes (30 by
 default, and you can change them later), which is replaced once, and for a worker that has waited 15

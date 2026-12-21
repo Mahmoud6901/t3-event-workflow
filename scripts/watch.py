@@ -11,8 +11,9 @@ on without the approval, once per job (Flow.move_on); it keeps its thread and it
 paused binding moves nobody on: the wait is only told to the user.
 A worker whose run ended is not watched: T3 wakes the orchestrator for that, and its hook records the end. An end the
 hook missed (T3 reworded its notice, say) is recorded once its notice is LATE old, and the orchestrator is woken once
-for it (Flow.late_wake). An orchestrator whose own turn stopped at its usage limit is woken once that limit resets,
-when work waits for it (Flow.stall_wake). For a plan without DevOps it also wakes the orchestrator once per merge step
+for it (Flow.late_wake). So is the end of a worker whose run was interrupted in T3, which leaves no notice of that. An
+orchestrator whose own turn stopped at its usage limit is woken once that limit resets, when work waits for it
+(Flow.stall_wake). For a plan without DevOps it also wakes the orchestrator once per merge step
 the harness can take (see Flow.merge_wake), and once when a quota some work waits for resets (Flow.reset_wake).
 It checks merged commits in the background for active bindings and wakes the orchestrator for failures (Flow.ci_wake).
 At most once every sweep.SWEEP_MINUTES per binding, whatever its control state, it removes the worktrees of the
@@ -175,9 +176,21 @@ def notice(native, thread_id, task, after=None):
     return None
 
 
+def stop(native, thread_id, task, after=None):
+    """The end of a `task` interrupted in T3, which leaves no notice of it: (status, no text, when), or None. The status
+    is "stopped" when T3 names who stopped it (the user or an agent), else "interrupted" (T3 itself went down, say). A
+    worker that went on afterwards has not ended. With `after`, only a later end counts."""
+    row = native.execute("SELECT completed_at, json_extract(payload_json, '$.result') FROM "
+                         "orchestration_v2_projection_subagents WHERE subagent_id=? AND status='interrupted'", (task,)).fetchone()
+    if not row or not row[0] or (after and instant(row[0]) <= instant(after)) or activity(native, thread_id)[0]:
+        return None
+    by_hand = "\nStopped by " in f"\n{row[1] or ''}"
+    return "stopped" if by_hand else "interrupted", None, row[0]
+
+
 def repair(engine, native, now=None):
-    """Each working worker whose latest run's end the hook did not record, though T3's notice of it has been on the
-    orchestrator's thread for LATE, gets it recorded, marked late. Returns those workers."""
+    """Each working worker whose latest run's end the hook did not record gets it recorded, marked late, once LATE has
+    passed since T3's notice of it on the orchestrator's thread, or since T3 interrupted it. Returns those workers."""
     now = now or datetime.now(timezone.utc)
     recorded = []
     for project, config, state in engine.projects():
@@ -190,7 +203,7 @@ def repair(engine, native, now=None):
             marks = [m.get("ended") for m in (worker.get("movedOn"), worker.get("modelChange"))
                      if isinstance(m, dict) and m.get("taskId") == task and m.get("ended")]
             after = max(marks, key=instant) if marks else None
-            found = notice(native, config["orchestrator"], task, after)
+            found = notice(native, config["orchestrator"], task, after) or stop(native, worker["childThreadId"], task, after)
             if not found or now - instant(found[2]) < LATE:
                 continue
             status, words, written = found
@@ -373,7 +386,7 @@ def main():
                         for worker in waits(engine, native, t3_send):
                             log(f"told the orchestrator {worker} waits for the user's approval")
                         for worker in repair(engine, native):
-                            log(f"recorded the end of {worker}'s run, which the hook missed")
+                            log(f"recorded the end of {worker}'s run, which the workflow had missed")
                         for project in lates(engine, t3_send):
                             log(f"woke {project}'s orchestrator for workers' ends recorded late")
                         for project in stalls(engine, native, t3_send):

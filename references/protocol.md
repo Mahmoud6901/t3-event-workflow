@@ -116,7 +116,7 @@ The hook runs `ended` for each "Delegated task …" notice; you never do.
 | `confirmed` | Ready to merge | `worker take` |
 | `merging` | DevOps holds it (or `next`, without DevOps) | `worker merge`, `worker failed`, `worker update` |
 | `pipeline_wait` | Waits for DevOps's pipeline fix to merge | That fix's merge |
-| `blocked` | A question for the user, its worker ended twice without reporting or went quiet twice, or review rounds ran out | `answer`, `restart`, or a drop |
+| `blocked` | A question for the user, its worker twice went quiet or ended early, or was stopped, or review rounds ran out | `answer`, `restart`, or a drop |
 | `merged`, `dropped`, `unchanged` | Finished | |
 
 **The confirmation rule**, which `next` applies to each approved task:

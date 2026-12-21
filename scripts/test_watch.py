@@ -48,7 +48,9 @@ class WatchTests(unittest.TestCase):
                 CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT, updated_at TEXT);
                 CREATE TABLE orchestration_v2_projection_runtime_requests (
                     runtime_request_id TEXT, thread_id TEXT, node_id TEXT, provider_turn_id TEXT, kind TEXT, status TEXT,
-                    created_at TEXT, resolved_at TEXT, payload_json TEXT);""")
+                    created_at TEXT, resolved_at TEXT, payload_json TEXT);
+                CREATE TABLE orchestration_v2_projection_subagents (
+                    subagent_id TEXT, status TEXT, completed_at TEXT, payload_json TEXT);""")
             db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 'child', 'running', ?)", (at(0),))
         self.moved(1)
         self.sent = []
@@ -202,6 +204,38 @@ class WatchTests(unittest.TestCase):
         self.op("next")
         self.assertEqual(self.repair(42), ([], []))
         self.assertEqual(self.sent, [])
+
+    def interrupted(self, minutes, words):
+        """The child's run was interrupted at START + minutes, of which T3 leaves no notice."""
+        with closing(sqlite3.connect(self.native_path)) as db, db:
+            db.execute("UPDATE orchestration_v2_projection_runs SET status='interrupted'")
+            db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES ('task-1', 'interrupted', ?, ?)",
+                       (at(minutes), json.dumps({"result": words})))
+
+    def test_a_worker_someone_stopped_in_t3_is_recorded_and_its_task_waits_for_the_user(self):
+        for words in ("Running the tests.\n\nStopped by user", "Stopped by an agent: No plan is needed.\nIt is done directly."):
+            with self.subTest(words):
+                self.setUp()
+                self.interrupted(30, words)
+                self.assertEqual(self.repair(35), ([], []))
+                self.assertEqual(self.repair(41), ([self.worker], [PROJECT]))
+                self.assertEqual(self.repair(45), ([], []), "recorded once, woken once")
+                step = self.op("next")
+                self.assertEqual(step["calls"], [], "it is not started again against their will")
+                self.assertIn("Fix the login typo (M30) is blocked: its implementer was stopped in T3. Say restart to give "
+                              "it a new implementer, or drop it.", step["tell"])
+
+    def test_a_worker_t3_interrupted_by_itself_is_asked_to_finish(self):
+        self.interrupted(30, "Waiting for the full checks to finish.")
+        self.assertEqual(self.repair(41), ([self.worker], [PROJECT]))
+        (nudge,) = self.op("next")["calls"]
+        self.assertEqual(nudge["tool"], "t3_thread_send")
+
+    def test_a_stopped_worker_that_went_on_is_not_recorded_as_ended(self):
+        self.interrupted(30, "Stopped by user")
+        with closing(sqlite3.connect(self.native_path)) as db, db:
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('run-2', 'child', 'running', ?)", (at(32),))
+        self.assertEqual(self.repair(60), ([], []))
 
     def test_an_end_the_hook_recorded_is_left_alone(self):
         self.ended(30)
@@ -427,6 +461,8 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(self.op("next")["calls"], [])
         self.ended(18, "Delegated task task-1 (M30: Fix the login typo) in child thread child [interrupted]:")
         self.assertEqual(self.repair(40), ([], []), "the watcher does not record that notice late either")
+        self.interrupted(18, "Stopped by an agent")
+        self.assertEqual(self.repair(40), ([], []), "nor the interruption the workflow asked for itself")
         self.assertTrue(self.op("ended", taskId="task-1", status="completed", at=at(45))["new"])
         (nudge,) = self.op("next")["calls"]
         self.assertEqual((nudge["tool"], nudge["arguments"]["mode"]), ("t3_thread_send", "queue"),

@@ -3494,7 +3494,8 @@ class Flow:
     def settle(self, state, worker, waits=None):
         """A worker's run ended. One that owes nothing rests (an idle DevOps waits for a follow-up). One that owes its
         closing command is asked once to finish; the next time, its task is blocked and you are told. One whose run
-        stopped at its model's quota is not asked: a follow-up would stop the same way, so its work goes back."""
+        stopped at its model's quota is not asked: a follow-up would stop the same way, so its work goes back. Nor is
+        one that someone stopped in T3: asking would start it again against their will, so its task is blocked at once."""
         if worker["state"] == "cancelled":
             return
         worker["state"] = "idle"
@@ -3512,8 +3513,8 @@ class Flow:
             if entry.get("worker") == worker["id"]:
                 entry["state"] = "idle"
             return
-        job = worker["job"]
-        if job.get("nudged", 0) < NUDGES:
+        job, by_hand = worker["job"], worker["ended"]["status"] == "stopped"
+        if job.get("nudged", 0) < NUDGES and not by_hand:
             job["nudged"] = job.get("nudged", 0) + 1
             self.send(state, worker, "nudge", "\n".join([
                 "Your run ended before you reported. Finish the job, then run: " + closing(worker, task),
@@ -3522,9 +3523,10 @@ class Flow:
         task["blockedFrom"], task["blockedWorker"] = task["state"], worker["id"]
         task.pop("devops", None)
         name = NAMES.get(worker["role"], worker["role"])
-        self.move(task, "blocked", f"its {name} ended twice without reporting")
-        state["tell"].append(f"{task['task']} ({task['plan']}) is blocked: its {name} ended twice without "
-                             f"reporting. Say restart to give it a new {name}, or drop it.")
+        why = f"its {name} was stopped in T3" if by_hand else f"its {name} ended twice without reporting"
+        self.move(task, "blocked", why)
+        state["tell"].append(f"{task['task']} ({task['plan']}) is blocked: {why}. Say restart to give it a new {name}, "
+                             "or drop it.")
 
     def put_back(self, state, worker, task, wait):
         """The worker's run stopped at its model's quota: it goes, and its work goes back to where `next` starts a new
@@ -5188,7 +5190,7 @@ class Flow:
         if state["control"] != "active" or not due or state.get("lateWoken") == key:
             return {"send": False}
         return {"send": True, "key": key, "message": (
-            "use t3 workflow: workers finished, and the workflow had missed T3's notices of it; they are recorded now. "
+            "use t3 workflow: workers finished or were stopped, and the workflow had missed it; that is recorded now. "
             "Run t3-workflow '{\"op\":\"next\"}' and carry on.")}
 
     def stall_wake(self, project, run):
