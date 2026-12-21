@@ -2347,6 +2347,26 @@ html[data-theme="light"] .save-bar {
   flex-wrap: wrap;
 }
 
+.picker-check {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border-hover);
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.picker-item.is-selected .picker-check {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.picker-check + .picker-item-name {
+  margin-inline-end: auto;
+}
+
 .picker-item-name {
   font-size: 13px;
   font-weight: 500;

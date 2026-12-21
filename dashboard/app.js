@@ -510,15 +510,18 @@
     return false;
   }
 
-  function pairModelsFor(snap) {
-    const pair = snap && snap.models && snap.models.implementer && snap.models.implementer.pair;
-    return pair ? Object.keys(pair) : [];
+  // The models that take turns as the project's implementer: the ones chosen, else the shipped pair.
+  function pairModelsFor(pid) {
+    const chosen = effectiveFieldValue(pid, "roleModel:implementer");
+    if (Array.isArray(chosen)) return chosen;
+    const snap = app.settingsById[pid];
+    return (snap && snap.models && snap.models.implementer && snap.models.implementer.shippedPair) || [];
   }
 
   function allPairModels(pids) {
     const seen = [];
     for (const pid of pids) {
-      for (const m of pairModelsFor(app.settingsById[pid])) {
+      for (const m of pairModelsFor(pid)) {
         if (!seen.includes(m)) seen.push(m);
       }
     }
@@ -538,7 +541,7 @@
     if (key.startsWith("roleModel:")) {
       const role = key.slice("roleModel:".length);
       const info = snap.models && snap.models[role];
-      return info && info.modelSource === "pick" ? info.model : "default";
+      return info && info.modelSource === "pick" ? info.models || info.model : "default";
     }
     if (key.startsWith("roleEffort:")) {
       const role = key.slice("roleEffort:".length);
@@ -626,6 +629,16 @@
     }
   }
 
+  // A model that no longer takes turns keeps no staged effort.
+  function dropStrayPairEfforts(pids) {
+    for (const pid of pids) {
+      const members = pairModelsFor(pid);
+      for (const key of Object.keys(app.staged[pid] || {})) {
+        if (key.startsWith("pairEffort:") && !members.includes(key.slice("pairEffort:".length))) clearProjectField(pid, key);
+      }
+    }
+  }
+
   function clearAllStaged() {
     app.staged = {};
     app.applyAllRoles = {};
@@ -657,9 +670,9 @@
         : { model: "", modelSource: "default", effort: "", effortSource: "default" });
     const stagedModel = effectiveFieldValue(pid, "roleModel:" + role);
     const stagedEffort = effectiveFieldValue(pid, "roleEffort:" + role);
-    const isPair = role === "implementer" && stagedModel === "default";
+    const isPair = role === "implementer" && (stagedModel === "default" || Array.isArray(stagedModel));
     const modelSource = stagedModel !== "default" ? "project" : "default";
-    const modelValue = stagedModel !== "default" ? stagedModel : isPair ? info.models || pairModelsFor(snap) : info.model;
+    const modelValue = isPair ? pairModelsFor(pid) : stagedModel !== "default" ? stagedModel : info.model;
     const effortSource = stagedEffort !== "default" ? "project" : "default";
     const effortValue =
       role === "orchestrator"
@@ -686,6 +699,7 @@
     } else if (proj.modelSource === "project") {
       modelValue = proj.modelValue;
       modelSource = "project";
+      isPair = proj.isPair;
     } else {
       modelValue = proj.modelValue;
       modelSource = "default";
@@ -711,6 +725,7 @@
   // ---------- building operations & localized descriptions ----------
   function describePickDetail(op) {
     const parts = [];
+    if (op.models) parts.push(tn("change.pickPartModels", { list: bdiLtr(op.models.join(", ")) }));
     if (Object.prototype.hasOwnProperty.call(op, "model")) {
       if (op.model === "default") {
         parts.push(
@@ -807,7 +822,7 @@
     return el("span", { text: op.op });
   }
 
-  function buildRoleApplyAllItem(pid, snap, role) {
+  function buildRoleApplyAllItem(pid, role) {
     const effModel = effectiveFieldValue(pid, "roleModel:" + role);
     const effEffort = effectiveFieldValue(pid, "roleEffort:" + role);
     const keys = ["roleModel:" + role, "roleEffort:" + role];
@@ -815,10 +830,11 @@
       const op = effModel === "default" ? { op: "pick", role, model: "default" } : { op: "pick", role, model: effModel, effort: effEffort };
       return { op, keys, applyAllRole: role, meta: {} };
     }
-    const op = { op: "pick", role, model: effModel, effort: effEffort };
-    if (role === "implementer" && effModel === "default") {
+    const several = Array.isArray(effModel);
+    const op = { op: "pick", role, [several ? "models" : "model"]: effModel, effort: effEffort };
+    if (role === "implementer" && (several || effModel === "default")) {
       const pairObj = {};
-      for (const pm of pairModelsFor(snap)) {
+      for (const pm of pairModelsFor(pid)) {
         const pk = "pairEffort:" + pm;
         keys.push(pk);
         pairObj[pm] = effectiveFieldValue(pid, pk);
@@ -876,7 +892,7 @@
         const pairKeys = [];
         const pairObj = {};
         if (role === "implementer") {
-          for (const pm of pairModelsFor(snap)) {
+          for (const pm of pairModelsFor(pid)) {
             const pk = "pairEffort:" + pm;
             if (Object.prototype.hasOwnProperty.call(st, pk)) {
               pairKeys.push(pk);
@@ -888,7 +904,7 @@
           const op = { op: "pick", role };
           const keys = [];
           if (hasM) {
-            op.model = st[mk];
+            op[Array.isArray(st[mk]) ? "models" : "model"] = st[mk];
             keys.push(mk);
           }
           if (hasE) {
@@ -959,7 +975,7 @@
       const sourcePid = pids[0];
       const sourceSnap = app.settingsById[sourcePid];
       if (sourceSnap) {
-        const allItems = allRoles.map((role) => buildRoleApplyAllItem(sourcePid, sourceSnap, role));
+        const allItems = allRoles.map((role) => buildRoleApplyAllItem(sourcePid, role));
         requests.push({ allProjects: true, changes: allItems.map((x) => x.op) });
         const boundIds = ((app.state && app.state.projects) || []).map((p) => p.id);
         const targetIds = boundIds.length ? boundIds.slice() : [sourcePid];
@@ -1350,11 +1366,22 @@
     if (catalogKnown()) search.focus();
   }
 
+  // The project's implementer takes as many models as the user likes; every other choice is one model.
+  function picksSeveral(ctx) {
+    return !ctx.isTask && ctx.role === "implementer";
+  }
+
+  function pickedModels(ctx) {
+    return ctx.mixed ? [] : [].concat(ctx.currentModel).filter((m) => m !== "default");
+  }
+
   function renderModelPickerList() {
     const body = $("model-dialog-body");
     body.textContent = "";
     const ctx = app.pickerContext;
     if (!ctx) return;
+    const several = picksSeveral(ctx);
+    const picked = pickedModels(ctx);
 
     if (!catalogKnown()) {
       const box = el("div", { class: "notice-box" }, [
@@ -1398,6 +1425,8 @@
       );
     }
 
+    if (several) body.appendChild(el("p", { class: "field-hint", text: t("picker.severalNote") }));
+
     // Group by provider in catalog order; approved models first in each group.
     const groups = new Map();
     for (const entry of app.catalog.models || []) {
@@ -1421,7 +1450,7 @@
       section.appendChild(el("h3", { class: "picker-group-title" }, bdiLtr(provider)));
 
       for (const entry of entries) {
-        const isSelected = !ctx.mixed && ctx.currentModel === entry.model;
+        const isSelected = picked.includes(entry.model);
         const effortsText =
           entry.efforts && entry.efforts.length
             ? tn("picker.efforts", { list: bdiLtr(entry.efforts.join(", ")) })
@@ -1432,10 +1461,13 @@
           {
             type: "button",
             class: "picker-item" + (isSelected ? " is-selected" : ""),
-            onclick: () => chooseModelFromPicker(entry.model),
+            "aria-pressed": several ? String(isSelected) : null,
+            "data-model": entry.model,
+            onclick: () => (several ? toggleModelInPicker(entry.model) : chooseModelFromPicker(entry.model)),
           },
           [
             el("div", { class: "picker-item-head" }, [
+              several ? el("span", { class: "picker-check", "aria-hidden": "true", text: isSelected ? "✓" : "" }) : null,
               el("span", { class: "picker-item-name" }, bdiLtr(entry.model)),
               entry.approved ? el("span", { class: "badge badge-active", text: t("picker.approved") }) : null,
             ]),
@@ -1447,6 +1479,27 @@
       }
       body.appendChild(section);
     }
+  }
+
+  // Adds or removes one of the implementer's models; the dialog stays open for the next one.
+  function toggleModelInPicker(model) {
+    const ctx = app.pickerContext;
+    const picked = pickedModels(ctx);
+    const next = picked.includes(model) ? picked.filter((m) => m !== model) : picked.concat(model);
+    ctx.mixed = false;
+    ctx.currentModel = next.length > 1 ? next : next[0] || "default";
+    const pids = activeProjectIds();
+    setSharedField(pids, "roleModel:implementer", ctx.currentModel);
+    const offered = next.length === 1 ? offeredEffortsFor(next[0], false) : null;
+    if (offered && offered.length === 0) clearSharedField(pids, "roleEffort:implementer");
+    dropStrayPairEfforts(pids);
+    render();
+    const body = $("model-dialog-body");
+    const top = body.scrollTop;
+    renderModelPickerList();
+    body.scrollTop = top;
+    const again = [...body.querySelectorAll("[data-model]")].find((b) => b.dataset.model === model);
+    if (again) again.focus({ preventScroll: true });
   }
 
   function chooseModelFromPicker(modelValue) {
@@ -1465,6 +1518,7 @@
     } else {
       const pids = activeProjectIds();
       setSharedField(pids, "roleModel:" + ctx.role, modelValue);
+      if (ctx.role === "implementer") dropStrayPairEfforts(pids);
       if (modelValue === "default" && ctx.role === "orchestrator") {
         clearSharedField(pids, "roleEffort:" + ctx.role);
       } else if (modelValue !== "default") {
@@ -2513,13 +2567,16 @@
     const sameModelDisplay = displays.every((d) => deepEqual(d.modelValue, displays[0].modelValue) && d.modelSource === displays[0].modelSource);
     const sameEffortDisplay = displays.every((d) => d.effortValue === displays[0].effortValue && d.effortSource === displays[0].effortSource);
 
-    const isPairMode = role === "implementer" && !modelState.mixed && modelState.value === "default";
+    const severalChosen = Array.isArray(modelState.value);
+    const isPairMode = role === "implementer" && !modelState.mixed && (severalChosen || modelState.value === "default");
     const isOrchUnset = role === "orchestrator" && !modelState.mixed && modelState.value === "default";
 
     // Build model value node
     let modelValueNode;
     if (modelState.mixed || !sameModelDisplay) {
       modelValueNode = el("span", { class: "badge badge-mixed", text: t("field.mixed") });
+    } else if (severalChosen) {
+      modelValueNode = bdiLtr(modelState.value.join(" / "));
     } else if (isPairMode) {
       modelValueNode = tn("models.defaultPair", { models: bdiLtr((displays[0].modelValue || []).join(" / ")) });
     } else if (isOrchUnset) {
@@ -2547,6 +2604,7 @@
               text: t("field.undo"),
               onclick: () => {
                 clearSharedField(pids, "roleModel:" + role);
+                if (role === "implementer") dropStrayPairEfforts(pids);
                 render("roleModel:" + role);
               },
             })
@@ -2671,7 +2729,7 @@
 
     row.appendChild(el("div", { class: "model-row-top" }, [roleCol, modelField, effortField]));
 
-    // Implementer pair efforts sub-panel when implementer is using the default pair
+    // One effort per model while several take turns as the implementer.
     if (isPairMode && pairList.length) {
       const pairBox = el("div", { class: "pair-box" });
       pairBox.appendChild(el("p", { class: "field-hint", text: t("models.pairNote") }));
@@ -4118,9 +4176,14 @@
     $("save-confirm-btn").addEventListener("click", () => confirmSave());
 
     $("model-search").addEventListener("input", () => renderModelPickerList());
-    $("model-close-btn").addEventListener("click", () => {
-      $("model-dialog").close();
+    $("model-close-btn").addEventListener("click", () => $("model-dialog").close());
+    // However it was closed (the page already shows the choice): the focus goes back to where it was opened.
+    $("model-dialog").addEventListener("close", () => {
+      if ($("model-dialog").open) return; // The event comes a frame later; the dialog may be open again by then.
+      const ctx = app.pickerContext;
       app.pickerContext = null;
+      const opener = ctx && document.querySelector(`[data-focus-id="${CSS.escape(ctx.focusId)}"]`);
+      if (opener) opener.focus();
     });
 
     $("leave-stay-btn").addEventListener("click", () => {

@@ -96,6 +96,7 @@ def sample_projects():
                         "modelSource": "default",
                         "effort": "xhigh",
                         "effortSource": "default",
+                        "shippedPair": ["claude-opus-5-5", "gemini-4-neon"],
                         "pair": {
                             "claude-opus-5-5": {"effort": "xhigh", "effortSource": "default", "ownEffort": False},
                             "gemini-4-neon": {"effort": "high", "effortSource": "pick", "ownEffort": True},
@@ -192,6 +193,7 @@ def sample_projects():
                         "modelSource": "default",
                         "effort": "xhigh",
                         "effortSource": "default",
+                        "shippedPair": ["claude-opus-5-5", "gemini-4-neon"],
                         "pair": {
                             "claude-opus-5-5": {"effort": "xhigh", "effortSource": "default", "ownEffort": False},
                             "gemini-4-neon": {"effort": "xhigh", "effortSource": "default", "ownEffort": False},
@@ -278,7 +280,7 @@ class DemoBackend:
 
     DEFAULTS = {
         "lead": ("claude-fable-5-2", "high"),
-        "implementer": (["gpt-6.2-astra", "claude-opus-5-5"], "xhigh"),
+        "implementer": (["claude-opus-5-5", "gemini-4-neon"], "xhigh"),
         "reviewer": ("gemini-4-neon", "xhigh"),
         "devops": ("claude-sonnet-5-5", "high"),
         "docs": ("moonshotai/kimi-k3.1-pro", "high"),
@@ -467,7 +469,7 @@ class DemoBackend:
             if task_id is not None and t["id"] != task_id:
                 continue
             tp = (t.get("picks") or {}).get(role) or {}
-            if role == "implementer" and not tp.get("model") and role_info.get("modelSource") == "default":
+            if role == "implementer" and not tp.get("model") and role_info.get("models"):
                 pair = role_info.get("pair") or {}
                 pair_models = role_info.get("models") or list(pair.keys())
                 if w["model"] in pair_models:
@@ -570,6 +572,11 @@ class DemoBackend:
             return {"ok": False, "error": f"Unknown role: {role}"}
         info = snap["models"][role]
         default_model, default_effort = self.DEFAULTS[role]
+        if "models" in item:
+            if role != "implementer" or not all(self._catalog_model(m) for m in item["models"]):
+                return {"ok": False, "error": f"T3 cannot run {', '.join(item['models'])} for the {role}"}
+            info.pop("model", None)
+            info["models"], info["modelSource"] = list(item["models"]), "pick"
         if "model" in item:
             if item["model"] in (None, "", "default"):
                 info["modelSource"] = "default"
@@ -597,6 +604,9 @@ class DemoBackend:
             offered = entry["efforts"] if entry else []
             if offered and info["effort"] not in offered:
                 return {"ok": False, "error": f"{info['model']} takes the effort {', '.join(offered)}, not {info['effort']}"}
+        if role == "implementer":
+            info["pair"] = {m: info["pair"].get(m) or {"effort": info["effort"], "effortSource": info["effortSource"],
+                                                       "ownEffort": False} for m in info.get("models") or default_model}
         if "efforts" in item and role == "implementer":
             for pm, val in (item["efforts"] or {}).items():
                 if pm not in info.get("pair", {}):
@@ -729,7 +739,7 @@ class DashboardPagesTests(unittest.TestCase):
                 for reduced in (False, True):
                     with self.subTest(reduced=reduced):
                         args = [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
-                                "--window-size=1440,900", "--virtual-time-budget=12000", "--dump-dom",
+                                "--window-size=1440,900", "--virtual-time-budget=20000", "--dump-dom",
                                 f"--user-data-dir={root / str(reduced)}"]
                         if sys.platform.startswith("linux"):
                             # CI containers often lack user namespaces and a large /dev/shm.

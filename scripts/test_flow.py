@@ -2152,10 +2152,10 @@ class FlowTests(unittest.TestCase):
         (review,) = self.start()
         return review, tree
 
-    def taken_over(self, caches, first, other):
+    def taken_over(self, caches, first, other, **binding):
         """A task on `first` that came back from review 3 times while `other` of the pair had capacity. Returns the new
         implementer's call."""
-        call, review, tree = self.to_review()
+        call, review, tree = self.to_review(**binding)
         self.assertEqual(call["arguments"]["target"]["model"], first)
         self.t3_caches(**caches)
         self.rounds(call, review, tree, 3)
@@ -4031,6 +4031,85 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(self.status()["models"]["implementer"],
                          {"models": list(flow.PAIR), "modelSource": "default", "effort": "xhigh", "effortSource": "default"})
 
+    # Several implementer models of the user's own.
+
+    CREW = ["gpt-6.2-astra", "claude-opus-5-5", "gemini-4-neon"]
+
+    def crew(self, *models, **fields):
+        picked = self.orchestrator("pick", role="implementer", models=list(models), authorization="Use these.", **fields)
+        self.assertTrue(picked["ok"], picked)
+        return picked
+
+    def test_the_users_several_implementer_models_take_turns_and_clearing_them_brings_the_pair_back(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.crew(*self.CREW, "gpt-6.2-astra", efforts={"gemini-4-neon": "low"})
+        self.assertEqual(self.status()["models"]["implementer"], {
+            "models": self.CREW, "modelSource": "pick", "effort": "xhigh", "effortSource": "default",
+            "efforts": {"gpt-6.2-astra": "xhigh", "claude-opus-5-5": "xhigh", "gemini-4-neon": "low"}})
+        self.queue("Task A", "Task B", "Task C", "Task D")
+        calls = self.start()
+        self.assertEqual([c["arguments"]["target"]["model"] for c in calls], [*self.CREW, "gpt-6.2-astra"])
+        self.assertEqual(calls[2]["arguments"]["target"]["options"], {"thought_level": "low"})
+        self.assertIn("Implementer for Task A (M30) started on gpt-6.2-astra at xhigh (taking turns with 2 other models).",
+                      self.last_done["tell"])
+        # Neon no longer takes turns, so it keeps no effort of its own.
+        self.crew("gpt-6.2-astra", "claude-opus-5-5")
+        self.assertNotIn("efforts", self.status()["models"]["implementer"])
+        self.assertTrue(self.orchestrator("pick", role="implementer", model="default", authorization="Back.")["ok"])
+        self.assertEqual(self.status()["models"]["implementer"],
+                         {"models": list(flow.PAIR), "modelSource": "default", "effort": "xhigh", "effortSource": "default"})
+
+    def test_several_models_are_only_for_the_projects_implementer_and_one_alone_is_its_model(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.bind(picks={"implementer": {"models": self.CREW}})
+        self.assertEqual(self.status()["models"]["implementer"]["models"], self.CREW)
+        self.queue("Task A")
+        say = {"authorization": "Use these."}
+        for fields in ({"role": "reviewer", "models": self.CREW}, {"role": "orchestrator", "models": self.CREW},
+                       {"role": "implementer", "models": self.CREW, "task": "Task A"},
+                       {"role": "implementer", "models": []}, {"role": "implementer", "models": ["gpt-6.2-astra", "no-such"]},
+                       {"role": "implementer", "models": self.CREW, "model": "gpt-6.2-astra"},
+                       {"role": "implementer", "efforts": {"gpt-6.2-sol": "high"}}):
+            self.assertFalse(self.orchestrator("pick", **fields, **say)["ok"], fields)
+        self.crew("gpt-6.2-astra")
+        self.assertEqual(self.status()["models"]["implementer"],
+                         {"model": "gpt-6.2-astra", "modelSource": "pick", "effort": "xhigh", "effortSource": "default"})
+
+    def test_chosen_models_at_their_limits_leave_tasks_to_the_rest_and_with_none_left_a_task_waits(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"codex": SPENT})
+        self.bind()
+        self.crew("gpt-6.2-astra", "gemini-4-neon")
+        self.queue("Task A", "Task B")
+        self.assertEqual([c["arguments"]["target"]["model"] for c in self.start()], ["gemini-4-neon"] * 2)
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"codex": SPENT, "antigravity": SPENT})
+        self.assertTrue(self.orchestrator("queue_edit", plan="M30", tasks=[{"task": "Task C", "brief": "Add it."}])["ok"])
+        self.assertEqual(self.start(), [], "Opus has capacity, but it is not one of the user's models")
+        self.assertTrue(any(line.startswith("Task C (M30) waits until") for line in self.last_step["tell"]))
+
+    def test_a_chosen_model_with_no_subscription_route_runs_paid_and_an_unapproved_one_where_it_was_picked(self):
+        self.t3_caches(goose=GOOSE_LIST + PAID_LIST, antigravity=ANTIGRAVITY_LIST)
+        self.bind()
+        self.crew("google/gemini-4-carbon", "gpt-6.1-sol", "anthropic/claude-sonnet-4", "claude-opus-5-5")
+        self.queue("Task A", "Task B", "Task C", "Task D")
+        calls = self.start()
+        self.assertEqual([(c["arguments"]["target"]["providerInstanceId"], c["arguments"]["target"]["model"]) for c in calls],
+                         [("acpRegistry_goose", "google/gemini-4-carbon"), ("codex", "gpt-6.1-sol"),
+                          ("acpRegistry_goose", "anthropic/claude-sonnet-4"), ("claudeAgent", "claude-opus-5-5")])
+        paid = [line for line in self.last_done["tell"] if "OpenRouter" in line]
+        self.assertEqual(len(paid), 2, self.last_done["tell"])
+        self.assertFalse([line for line in paid if "at their limits" in line], "the user chose them; no limit did")
+        self.assertEqual(self.crew("gpt-6.1-sol", "google/gemini-4-carbon", "anthropic/claude-sonnet-4",
+                                   "claude-opus-5-5")["restarting"], [], "each worker is still on one of them")
+        restarting = self.crew("gpt-6.1-sol", "claude-opus-5-5")["restarting"]
+        self.assertEqual({r["oldModel"] for r in restarting}, {"google/gemini-4-carbon", "anthropic/claude-sonnet-4"})
+        self.assertLessEqual({r["newModel"] for r in restarting}, {"gpt-6.1-sol", "claude-opus-5-5"})
+
+    def test_after_three_review_rounds_another_of_the_chosen_models_that_can_start_takes_over(self):
+        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.taken_over({"antigravity": ANTIGRAVITY_LIST[:1], "usage": {"claudeAgent": SPENT}}, "gpt-6.2-astra",
+                        "gemini-4-neon", picks={"implementer": {"models": self.CREW}})
+
     # Quiet minutes.
 
     def test_quiet_changes_quiet_minutes_within_bounds_for_the_watchers_next_pass(self):
@@ -5516,6 +5595,16 @@ class FlowTests(unittest.TestCase):
                          "efforts": ["low", "medium", "high", "xhigh"], "effort": "low"},
         }), encoding="utf-8")
         self.assertEqual(self.status()["models"]["reviewer"]["model"], "claude-sonnet-5-5")
+
+        # Several implementer models seed too, with or without T3's lists; an effort for another model is left out.
+        crew = [{"model": m, "provider": p, "thinking": True, "efforts": ["low", "high", "xhigh"]}
+                for m, p in (("gpt-6.2-astra", "codex"), ("gemini-4-neon", "antigravity"))]
+        saved = {"models": crew, "pairEfforts": {"gemini-4-neon": "low", "claude-opus-5-5": "low"}}
+        for lists in (flow.t3_lists()[0], None):
+            seeded = flow.seed_pick_from_default("implementer", saved, flow.DEFAULTS, lists)
+            self.assertEqual([m["model"] for m in seeded["models"]], ["gpt-6.2-astra", "gemini-4-neon"])
+            self.assertEqual(seeded["pairEfforts"], {"gemini-4-neon": "low"})
+        self.assertEqual(flow.seed_pick_from_default("implementer", {"models": ["broken"]}, flow.DEFAULTS, None), {})
 
         # A broken model-defaults.json is tolerated cleanly on init for a new project.
         defaults_path.write_text("{broken json", encoding="utf-8")

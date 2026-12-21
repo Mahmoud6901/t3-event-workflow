@@ -83,7 +83,8 @@ RISKY = re.compile(r"\b(?:secur(?:e|ity)|data[ -]loss|migrat(?:e|es|ed|ing|ion|i
 # The implementers that share the tasks while the user has no model of their own for the role: each new one runs on
 # the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
 # every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
-# them at all do other models stand in. The first is the implementer's default in the binding.
+# them at all do other models stand in. The first is the implementer's default in the binding. The user may name other
+# models for it, as many as they like (crew()): "the pair" below then means those.
 PAIR = ("gpt-6.2-astra", "claude-opus-5-5")
 # Defaults earlier versions shipped, which a binding they made still stores: each moves to this version's default.
 SHIPPED = {"reviewer": ("claude-opus-5-5", "gpt-6.2-astra"), "docs": ("gemini-4-neon",)}
@@ -238,7 +239,7 @@ def placed(config, model, route, effort, lists):
     """A worker's model on a route: its entry for T3, its effort as that route takes it, the route's provider when it is
     not the model's first, and whether it is paid."""
     offered = ((lists or {}).get(route["provider"]) or {}).get(route["model"]) or []
-    first = routes(config["models"].get(model) or {}, model)[0]
+    first = routes(config["models"].get(model) or route, model)[0]
     return {"model": model, "effort": fit(effort, offered),
             "entry": {"provider": route["provider"], "model": route["model"], "thinking": bool(offered)},
             "via": None if (route["provider"], route["model"]) == (first["provider"], first["model"])
@@ -501,7 +502,7 @@ def out_until(config, state, role, spent, lists, task=None):
     limits keep them out (that worker starts as before). An implementer on the pair waits while neither of them has
     capacity, whichever limits keep them out (pair_until)."""
     if paired(config, state, role, lists, task):
-        return None if pair_options(config, lists, spent) else pair_until(config, state, lists)
+        return None if pair_options(config, state, lists, spent) else pair_until(config, state, lists)
     model, provider = usual(config, state, role, task)
     able = {(r["model"], r["provider"]) for m, item in config["models"].items() if role in item.get("roles", [])
             for r in routes(item, m) if runs(lists, r["model"], r["provider"]) is not False}
@@ -533,52 +534,71 @@ def usual(config, state, role, task=None):
 
 
 def in_turns(state, role, task=None):
-    """Whether a new worker in the role runs on one of the pair: an implementer, while neither task nor project picked a model."""
+    """Whether a new worker in the role runs on one of the pair: an implementer, while neither task nor project picked
+    a single model."""
     return role == "implementer" and not active_model_pick(state, role, task)
+
+
+def crew_picks(state):
+    """The several models the user chose for the implementer, {model: its pick}; {} when they chose none or one."""
+    return {m["model"]: m for m in ((state.get("picks") or {}).get("implementer") or {}).get("models") or []}
+
+
+def crew(state):
+    """The models that take turns as the implementer: the ones the user chose, else the shipped pair."""
+    return list(crew_picks(state)) or list(PAIR)
+
+
+def crew_routes(config, state, model):
+    """Where one of the pair may run: its subscription routes. One the user chose that has none runs on its paid route,
+    and one that is not approved runs on the provider they picked it from."""
+    found = routes(config["models"].get(model) or {"provider": crew_picks(state).get(model, {}).get("provider")}, model)
+    return [r for r in found if not r["paid"]] or found
 
 
 def turn(state, found):
     """The one of the pair a new implementer runs on: of those among the options found (both when neither is), the one
     holding fewer unfinished tasks; on a tie, the one that did not start the last implementer of the pair; else the
     first. So tasks that start together are split, and tasks that run one after another alternate."""
-    held, last = dict.fromkeys(PAIR, 0), None
+    members = crew(state)
+    held, last = dict.fromkeys(members, 0), None
     for worker in sorted(state["workers"].values(), key=lambda w: int(w["id"][1:])):
-        if worker["role"] != "implementer" or worker["model"] not in PAIR:
+        if worker["role"] != "implementer" or worker["model"] not in members:
             continue
         last = worker["model"]
         task = state["tasks"].get(worker["task"]) or {}
         if worker["state"] != "cancelled" and task.get("implementer") == worker["id"] and task.get("state") not in FINISHED:
             held[worker["model"]] += 1
-    able = [m for m in PAIR if m in found] or list(PAIR)
-    return min(able, key=lambda m: (held[m], m == last, PAIR.index(m)))
+    able = [m for m in members if m in found] or members
+    return min(able, key=lambda m: (held[m], m == last, members.index(m)))
 
 
-def pair_runs(config, lists):
-    """The ones of the pair T3 runs on a subscription route (both while T3's lists are not here to check)."""
-    return [m for m in PAIR if any(not r["paid"] and runs(lists, r["model"], r["provider"]) is not False
-                                   for r in routes(config["models"].get(m) or {}, m))]
+def pair_runs(config, state, lists):
+    """The ones of the pair T3 runs (crew_routes); all of them while T3's lists are not here to check."""
+    return [m for m in crew(state) if any(runs(lists, r["model"], r["provider"]) is not False
+                                          for r in crew_routes(config, state, m))]
 
 
 def paired(config, state, role, lists, task=None):
     """Whether a new worker in the role runs on the pair alone: an implementer left open, while T3 runs one of
     the pair. While T3 runs neither, the role's stand-ins serve it as they serve every other role."""
-    return in_turns(state, role, task) and bool(pair_runs(config, lists))
+    return in_turns(state, role, task) and bool(pair_runs(config, state, lists))
 
 
-def pair_options(config, lists, spent):
-    """What a new implementer on the pair may start on now: {model: its first subscription route T3 runs that has
-    capacity}. A paid route never counts: nothing is paid for an implementer on the pair."""
+def pair_options(config, state, lists, spent):
+    """What a new implementer on the pair may start on now: {model: its first route T3 runs that has capacity}
+    (crew_routes: a paid route counts only for a model the user chose that has no other)."""
     found = {}
-    for m in PAIR:
-        free = [r for r in routes(config["models"].get(m) or {}, m) if not r["paid"]
-                and runs(lists, r["model"], r["provider"]) is not False and not at_limit(spent or {}, r["model"], r["provider"])]
+    for m in crew(state):
+        free = [r for r in crew_routes(config, state, m) if runs(lists, r["model"], r["provider"]) is not False
+                and not at_limit(spent or {}, r["model"], r["provider"])]
         if free:
             found[m] = free[0]
     return found
 
 
 def pair_until(config, state, lists):
-    """When the first of the pair comes back from its usage limits: of the pair's subscription routes T3 runs, the one
+    """When the first of the pair comes back from its usage limits: of the pair's routes (crew_routes) T3 runs, the one
     whose limits (a quota a run stopped at, a window T3 shows full) all reset first. A limit that names no reset counts
     as one at the next half hour, so the wait is told once and looked at again then. None when no limit is known."""
     at = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -587,9 +607,9 @@ def pair_until(config, state, lists):
     limits += [(limit["provider"], limit.get("model", key), instant(limit["until"]))
                for key, limit in (state.get("limits") or {}).items() if not passed(limit["until"])]
     ends = []
-    for m in PAIR:
-        for r in routes(config["models"].get(m) or {}, m):
-            if r["paid"] or runs(lists, r["model"], r["provider"]) is False:
+    for m in crew(state):
+        for r in crew_routes(config, state, m):
+            if runs(lists, r["model"], r["provider"]) is False:
                 continue
             keep = [until or soon for provider, covered, until in limits if provider == r["provider"] and covered in r["model"]]
             if keep:
@@ -1043,11 +1063,11 @@ def pair_effort(config, state, model):
 
 
 def model_efforts(model, lists):
-    """The efforts T3 offers for an approved model on its first route T3 runs (subscription routes first), or None
-    when T3's lists are absent or do not list it."""
+    """The efforts T3 offers for a model on its first route T3 runs (subscription routes first), or None when T3's
+    lists are absent or do not list it. A model that is not approved has one route: the first provider that lists it."""
     if lists is None:
         return None
-    item = MODELS.get(model) or {}
+    item = MODELS.get(model) or {"provider": next((p for p in PROVIDERS if model in lists.get(p, {})), None)}
     for r in sorted(routes(item, model), key=lambda r: r["paid"]):
         if r["model"] in lists.get(r["provider"], {}):
             return list(lists[r["provider"]][r["model"]])
@@ -1058,13 +1078,14 @@ def role_model(config, state, role):
     """What a new worker in this role starts on: the user's model and effort where set, else the defaults. Jev stands in
     for a model that is at its usage limit, except for the pair. The effort here is the role's: with the jevEffort switch
     on, Jev picks one per task when its worker starts (sized_effort). An implementer the user left open
-    runs on the pair in turns, so it shows both ("models"), and each pair model's effort when any has its own."""
+    runs on the pair in turns, so it shows them all ("models"), and each one's effort when any has its own. So does one
+    the user chose several models for, as their pick."""
     pick = (state.get("picks") or {}).get(role) or {}
-    model = {"models": list(PAIR)} if in_turns(state, role) else {"model": pick.get("model") or config["defaults"][role]}
+    model = {"models": crew(state)} if in_turns(state, role) else {"model": pick.get("model") or config["defaults"][role]}
     pair_efforts = pick.get("pairEfforts") or {}
-    efforts = {"efforts": {m: pair_effort(config, state, m) for m in PAIR}} if in_turns(state, role) and pair_efforts else {}
+    efforts = {"efforts": {m: pair_effort(config, state, m) for m in crew(state)}} if in_turns(state, role) and pair_efforts else {}
     return {**model, **efforts,
-            "modelSource": "pick" if pick.get("model") else "default",
+            "modelSource": "pick" if pick.get("model") or pick.get("models") else "default",
             "effort": pick.get("effort") or config["defaults"][role + "Effort"],
             "effortSource": "pick" if pick.get("effort") else "default"}
 
@@ -1078,7 +1099,7 @@ def task_role_model(config, state, task, role):
     elif proj_pick.get("model"):
         model, model_source = {"model": proj_pick["model"]}, "pick"
     elif in_turns(state, role, task):
-        model, model_source = {"models": list(PAIR)}, "default"
+        model, model_source = {"models": crew(state)}, "pick" if proj_pick.get("models") else "default"
     else:
         model, model_source = {"model": config["defaults"][role]}, "default"
     if task_pick.get("effort"):
@@ -1088,7 +1109,7 @@ def task_role_model(config, state, task, role):
     else:
         effort, effort_source = config["defaults"][role + "Effort"], "default"
     pair_efforts = proj_pick.get("pairEfforts") or {}
-    efforts = ({"efforts": {m: pair_effort(config, state, m) for m in PAIR}}
+    efforts = ({"efforts": {m: pair_effort(config, state, m) for m in crew(state)}}
                if in_turns(state, role, task) and pair_efforts and not task_pick.get("effort") else {})
     return {**model, **efforts, "modelSource": model_source, "effort": effort, "effortSource": effort_source}
 
@@ -1105,7 +1126,7 @@ def effort_picked(state, role, task, model=None):
     proj_pick = (state.get("picks") or {}).get(role) or {}
     pair = proj_pick.get("pairEfforts") or {}
     return bool(task_pick.get("effort") or proj_pick.get("effort")
-                or (role == "implementer" and model in PAIR and not proj_pick.get("model") and pair.get(model)))
+                or (role == "implementer" and model in crew(state) and not proj_pick.get("model") and pair.get(model)))
 
 
 def risky(task):
@@ -1165,6 +1186,15 @@ def orchestrator_model(state):
     return {"model": "set in T3", "modelSource": "default", "effort": None, "effortSource": "default"}
 
 
+def t3_model(model, lists):
+    """The user's pick of one model T3 runs, on the first provider that lists it, with the efforts T3 offers there."""
+    require(lists is not None, "T3's model lists are not on this computer, so no model can be picked")
+    provider = next((p for p in PROVIDERS if model in lists.get(p, {})), None)
+    require(provider, f"T3 cannot run {model}; search what it can with the models operation")
+    efforts = list(lists[provider][model])
+    return {"model": model, "provider": provider, "thinking": bool(efforts), "efforts": efforts}
+
+
 def settle_orchestrator_pick(current, raw, lists):
     """The orchestrator's setting after the user's choice: any model T3 lists and an effort it offers, or {} when
     cleared. Kept apart from worker picks (ROLES)."""
@@ -1177,13 +1207,8 @@ def settle_orchestrator_pick(current, raw, lists):
         if raw["model"] in CLEAR:
             pick.clear()
         else:
-            model = text(raw["model"], "picks.orchestrator.model")
-            require(lists is not None, "T3's model lists are not on this computer, so no model can be picked")
-            provider = next((p for p in PROVIDERS if model in lists.get(p, {})), None)
-            require(provider, f"T3 cannot run {model}; search what it can with the models operation")
-            efforts = list(lists[provider][model])
-            pick.update(model=model, provider=provider, thinking=bool(efforts), efforts=efforts)
-            if "effort" not in raw and pick.get("effort") and pick["effort"] not in efforts:
+            pick.update(t3_model(text(raw["model"], "picks.orchestrator.model"), lists))
+            if "effort" not in raw and pick.get("effort") and pick["effort"] not in pick["efforts"]:
                 pick.pop("effort", None)
     if "effort" in raw:
         pick.pop("effort", None)
@@ -1240,46 +1265,62 @@ def seed_pick_from_default(role, saved, defaults, lists):
         if role not in ROLES:
             return {}
         raw = {k: saved[k] for k in ("model", "effort") if k in saved}
+        several = saved.get("models") if role == "implementer" else None
+        if several:
+            raw["models"] = [m["model"] for m in several]
         pair = saved.get("pairEfforts") if role == "implementer" else None
+        if isinstance(pair, dict):  # Only for models that still take turns.
+            pair = {m: e for m, e in pair.items() if m in ([x["model"] for x in several] if several else PAIR)}
         pick = {}
         if lists is not None:
             if raw:
                 pick = settle_pick(role, {}, raw, defaults, lists)
             if isinstance(pair, dict) and pair:
-                settled_pair = settle_pair_efforts({}, pair, lists)
+                settled_pair = settle_pair_efforts({}, pair, lists, list(pair))
                 if settled_pair:
                     pick["pairEfforts"] = settled_pair
         else:
             if "model" in raw and raw["model"] not in CLEAR:
                 pick = _copy_stored_model_pick(saved)
+            elif several:
+                copies = [_copy_stored_model_pick(m) for m in several]
+                if not all(copies):
+                    return {}
+                pick = {"models": copies}
+                if saved.get("effort") in EFFORTS:
+                    pick["effort"] = saved["effort"]
             elif "effort" in raw and raw["effort"] not in CLEAR:
                 pick = settle_pick(role, {}, {"effort": raw["effort"]}, defaults, None)
             if isinstance(pair, dict) and pair:
-                settled_pair = settle_pair_efforts({}, pair, None)
+                settled_pair = settle_pair_efforts({}, pair, None, list(pair))
                 if settled_pair:
                     pick["pairEfforts"] = settled_pair
         return pick
-    except Refused:
+    except (Refused, TypeError, KeyError, AttributeError):
         return {}
 
 
 def settle_pick(role, current, raw, defaults, lists, fallback_offered=None):
     """A role's setting after the user's choice. Its model (one T3 runs) and its effort are separate: a choice names one
-    or both and keeps the other, and "default" clears one. {} when neither is set."""
+    or both and keeps the other, and "default" clears one. {} when neither is set. The implementer also takes several
+    `models`, which take turns; one alone is its model."""
     require(role in ROLES, f"picks are for {', '.join(ROLES)}")
-    raw = raw if isinstance(raw, dict) else {"model": raw}
+    raw = dict(raw) if isinstance(raw, dict) else {"models" if isinstance(raw, list) else "model": raw}
+    pick, several = dict(current or {}), None
+    if "models" in raw:
+        require(role == "implementer", f"Only the implementer takes several models; the {role} takes one")
+        require("model" not in raw, "Name model or models, not both")
+        require(isinstance(raw["models"], list) and raw["models"], "models lists at least one model")
+        several = list(dict.fromkeys(text(m, f"picks.{role}.models") for m in raw.pop("models")))
+        raw["model"] = several[0]
     require("model" in raw or "effort" in raw, f"picks.{role} names a model, an effort or both")
-    pick = dict(current or {})
     if "model" in raw:
-        for key in ("model", "provider", "thinking", "efforts"):
+        for key in ("model", "models", "provider", "thinking", "efforts"):
             pick.pop(key, None)
-        if raw["model"] not in CLEAR:
-            model = text(raw["model"], f"picks.{role}.model")
-            require(lists is not None, "T3's model lists are not on this computer, so no model can be picked")
-            provider = next((p for p in PROVIDERS if model in lists.get(p, {})), None)
-            require(provider, f"T3 cannot run {model}; search what it can with the models operation")
-            efforts = list(lists[provider][model])
-            pick.update(model=model, provider=provider, thinking=bool(efforts), efforts=efforts)
+        if several and len(several) > 1:
+            pick["models"] = [t3_model(m, lists) for m in several]
+        elif raw["model"] not in CLEAR:
+            pick.update(t3_model(text(raw["model"], f"picks.{role}.model"), lists))
     if "effort" in raw:
         pick.pop("effort", None)
         if raw["effort"] not in CLEAR:
@@ -1298,12 +1339,13 @@ def settle_pick(role, current, raw, defaults, lists, fallback_offered=None):
     return pick
 
 
-def settle_pair_efforts(current, raw_efforts, lists):
-    """Per-model efforts for the implementer pair: each value is an effort T3 offers for that model, or 'default'."""
+def settle_pair_efforts(current, raw_efforts, lists, members):
+    """Per-model efforts for the models that take turns as the implementer (`members`): each value is an effort T3
+    offers for that model, or 'default'."""
     require(isinstance(raw_efforts, dict) and raw_efforts, "efforts maps a pair model to its effort")
     out = dict(current or {})
     for model, val in raw_efforts.items():
-        require(model in PAIR, f"efforts only accepts the implementer pair ({', '.join(PAIR)}), not {model}")
+        require(model in members, f"efforts only accepts the implementer's models ({', '.join(members)}), not {model}")
         if val in CLEAR:
             out.pop(model, None)
             continue
@@ -1339,7 +1381,7 @@ def pick_warnings(config, state, role, task=None, lists=None, spent=None):
             return [usual(config, state, "docs")[0]]
         if active_model_pick(state, "implementer", t):
             return [usual(config, state, "implementer", t)[0]]
-        return pair_runs(config, lists) or list(PAIR)
+        return pair_runs(config, state, lists) or crew(state)
 
     def check_task(t):
         if t["state"] in FINISHED or unreviewed_reason(state, t):
@@ -1371,7 +1413,7 @@ def pick_warnings(config, state, role, task=None, lists=None, spent=None):
         else:
             authors = ([usual(config, state, "implementer")[0]]
                        if ((state.get("picks") or {}).get("implementer") or {}).get("model")
-                       else (pair_runs(config, lists) or list(PAIR)))
+                       else (pair_runs(config, state, lists) or crew(state)))
         for impl_model in authors:
             if family(impl_model) == family(rev_model):
                 alt = alt_for(impl_model)
@@ -1397,11 +1439,13 @@ def dashboard_pick_note(req, result):
     parts = []
     if "model" in req:
         parts.append("default model" if req["model"] in CLEAR else f"model {req['model']}")
+    if "models" in req:
+        parts.append(f"models {', '.join(req['models'])}")
     if "effort" in req:
         parts.append("default effort" if req["effort"] in CLEAR else f"effort {req['effort']}")
     if "efforts" in req:
         pairs = ", ".join(f"{m}={'default' if v in CLEAR else v}" for m, v in req["efforts"].items())
-        parts.append(f"pair efforts ({pairs})")
+        parts.append(f"efforts per model ({pairs})")
     detail = ", ".join(parts)
     if req.get("task") is not None:
         return f"From the dashboard: set {result['name']} ({result['plan']}) {role} to {detail}."
@@ -1719,7 +1763,8 @@ class Flow:
         if lists is not None:  # Every role must start on something this T3 runs, and Jev advises only among those.
             models = {**config, "models": approved()}
             for role in ROLES:
-                if state["picks"].get(role, {}).get("model") or (role == "docs" and not state["docsOn"]):
+                picked = state["picks"].get(role, {})
+                if picked.get("model") or picked.get("models") or (role == "docs" and not state["docsOn"]):
                     continue
                 model = config["defaults"][role]
                 if role not in SPARE:
@@ -1850,11 +1895,12 @@ class Flow:
             if role == "implementer":
                 pick = (state.get("picks") or {}).get("implementer") or {}
                 pair_efforts = pick.get("pairEfforts") or {}
+                info["shippedPair"] = list(PAIR)  # What clearing the user's own models goes back to.
                 info["pair"] = {
                     m: {"effort": pair_effort(config, state, m),
                         "effortSource": "pick" if (m in pair_efforts or pick.get("effort")) else "default",
                         "ownEffort": m in pair_efforts}
-                    for m in PAIR}
+                    for m in crew(state)}
             models[role] = info
         plans = [{"name": name, "status": plan["status"], "devops": devops_on(state, name),
                   "docs": docs_on(state, name), "skipDocs": bool(plan.get("skipDocs")),
@@ -2030,11 +2076,12 @@ class Flow:
         return {**res, "wake": wake}
 
     def apply_pick(self, config, state, req, lists):
-        """Apply a validated pick change to state (for a role, the implementer pair's efforts, or a single task)."""
+        """Apply a validated pick change to state (for a role, the efforts of the implementer's models, or a single task)."""
         role = req.get("role")
         if req.get("task") is not None:
             require(role in ("implementer", "reviewer"), "A task pick is for implementer or reviewer")
-            require("efforts" not in req, "efforts is for the implementer pair, not a single task")
+            require("efforts" not in req and "models" not in req, "models and efforts are for the project's implementer; "
+                    "a single task takes one model")
             raw = {key: req[key] for key in ("model", "effort") if key in req}
             require(raw, "Name a model, an effort or both")
             task = state["tasks"][self.task_id(state, text(req.get("task"), "task"))]
@@ -2058,7 +2105,7 @@ class Flow:
             return {"task": task["id"], "name": task["task"], "plan": task["plan"], "role": role,
                     **task_role_model(config, state, task, role), "warn": warns, "restarting": restarting}
         if role == "orchestrator":
-            require("efforts" not in req, "efforts is only for the implementer pair")
+            require("efforts" not in req and "models" not in req, "models and efforts are only for the implementer")
             raw = {key: req[key] for key in ("model", "effort") if key in req}
             require(raw, "Name a model, an effort or both")
             picks = state.setdefault("picks", {})
@@ -2073,11 +2120,11 @@ class Flow:
                 note = "Cleared the orchestrator pick; the thread keeps whatever model it has."
             return {"role": "orchestrator", **orchestrator_model(state), "warn": [], "note": note, "restarting": []}
         require(role in ROLES, f"role is one of {', '.join(ROLES)}, or orchestrator")
-        raw = {key: req[key] for key in ("model", "effort") if key in req}
+        raw = {key: req[key] for key in ("model", "models", "effort") if key in req}
         has_efforts = "efforts" in req
         require(raw or has_efforts, "Name a model, an effort or both")
         if has_efforts:
-            require(role == "implementer", "efforts is only for the implementer pair")
+            require(role == "implementer", "efforts is only for the implementer's models")
         picks = state.setdefault("picks", {})
         if "model" in raw and raw["model"] in CLEAR:
             model = config["defaults"][role]
@@ -2091,7 +2138,9 @@ class Flow:
         saved_pair = current.pop("pairEfforts", None)
         pick = settle_pick(role, current, raw, config["defaults"], lists) if raw else current
         if has_efforts:
-            saved_pair = settle_pair_efforts(saved_pair, req["efforts"], lists)
+            saved_pair = settle_pair_efforts(saved_pair, req["efforts"], lists, crew({"picks": {role: pick}}))
+        # A model that no longer takes turns keeps no effort of its own.
+        saved_pair = {m: e for m, e in (saved_pair or {}).items() if m in crew({"picks": {role: pick}})}
         if saved_pair:
             pick["pairEfforts"] = saved_pair
         if pick:
@@ -2103,21 +2152,20 @@ class Flow:
         return {"role": role, **role_model(config, state, role), "warn": warns, "restarting": restarting}
 
     def pick(self, project, req):
-        """The user's later change to a role's model, its effort, the implementer pair's efforts, or a single task's
+        """The user's later change to a role's model (the implementer's `models`), its effort, each one's, or a single task's
         implementer/reviewer choice; "default" (or no value) puts one back. Any working worker whose effective model
         or effort changed saves its work (when it writes a branch) and restarts on the new one."""
         text(req.get("authorization"), "authorization (the user's own words)")
         lists, _ = t3_lists()
         return self.transact(project, lambda config, state: self.apply_pick(config, state, req, lists), "pick")
 
-    def _route_effort(self, config, model, role, effort, lists, spent, pair=False):
+    def _route_effort(self, config, state, model, role, effort, lists, spent, pair=False):
         """The effort a non-picked model actually runs at on the route add_worker picks for it."""
-        item = config["models"].get(model)
-        if not item:
+        if not pair and not config["models"].get(model):
             return effort
-        pool = pair_options(config, lists, spent) if pair else options(config, role, lists, spent)
-        route = pool.get(model) or next((r for r in routes(item, model) if runs(lists, r["model"], r["provider"])
-                                         and not (pair and r["paid"])), routes(item, model)[0])
+        pool = pair_options(config, state, lists, spent) if pair else options(config, role, lists, spent)
+        able = crew_routes(config, state, model) if pair else routes(config["models"][model], model)
+        route = pool.get(model) or next((r for r in able if runs(lists, r["model"], r["provider"])), able[0])
         offered = ((lists or {}).get(route["provider"]) or {}).get(route["model"]) or []
         if effort not in EFFORTS and effort not in offered:
             effort = config["defaults"][role + "Effort"]
@@ -2137,22 +2185,22 @@ class Flow:
             task_pick = ((task.get("picks") or {}).get("implementer")) or {}
             model_pick = active_model_pick(state, "implementer", task)
             if "models" in info:
-                if worker["model"] in PAIR:
+                if worker["model"] in crew(state):
                     raw_effort = task_pick.get("effort") or pair_effort(config, state, worker["model"])
-                    return worker["model"], self._route_effort(config, worker["model"], "implementer", raw_effort, lists, spent, pair=True)
+                    return worker["model"], self._route_effort(config, state, worker["model"], "implementer", raw_effort, lists, spent, pair=True)
                 pair = paired(config, state, "implementer", lists, task)
-                found = pair_options(config, lists, spent) if pair else options(config, "implementer", lists, spent)
-                new_model = turn(state, found or dict.fromkeys(pair_runs(config, lists) if pair else ()))
+                found = pair_options(config, state, lists, spent) if pair else options(config, "implementer", lists, spent)
+                new_model = turn(state, found or dict.fromkeys(pair_runs(config, state, lists) if pair else ()))
                 raw_effort = task_pick.get("effort") or pair_effort(config, state, new_model)
-                return new_model, self._route_effort(config, new_model, "implementer", raw_effort, lists, spent, pair=pair)
+                return new_model, self._route_effort(config, state, new_model, "implementer", raw_effort, lists, spent, pair=pair)
             new_model, raw_effort = info["model"], info["effort"]
             if model_pick:
                 if raw_effort not in EFFORTS and raw_effort not in (model_pick.get("efforts") or []):
                     raw_effort = config["defaults"]["implementerEffort"]
                 if same_standin(new_model, model_pick.get("provider", GOOSE)):
-                    return worker["model"], self._route_effort(config, worker["model"], "implementer", raw_effort, lists, spent)
+                    return worker["model"], self._route_effort(config, state, worker["model"], "implementer", raw_effort, lists, spent)
                 return new_model, raw_effort
-            return new_model, self._route_effort(config, new_model, "implementer", raw_effort, lists, spent)
+            return new_model, self._route_effort(config, state, new_model, "implementer", raw_effort, lists, spent)
 
         if role == "reviewer" and task is not None:
             info = task_role_model(config, state, task, "reviewer")
@@ -2162,7 +2210,7 @@ class Flow:
                 if target_effort not in EFFORTS and target_effort not in (model_pick.get("efforts") or []):
                     target_effort = config["defaults"]["reviewerEffort"]
             else:
-                target_effort = self._route_effort(config, target_model, "reviewer", target_effort, lists, spent)
+                target_effort = self._route_effort(config, state, target_model, "reviewer", target_effort, lists, spent)
             author = state["workers"].get(task.get("implementer"))
             if author and family(author["model"]) == family(target_model):
                 others = {m: route for m, route in options(config, "reviewer", lists, spent).items()
@@ -2177,7 +2225,7 @@ class Flow:
                     target_effort = placed(config, best, others[best], raw_eff, lists)["effort"]
                     return target_model, target_effort
             if model_pick and same_standin(target_model, model_pick.get("provider", GOOSE)):
-                return worker["model"], self._route_effort(config, worker["model"], "reviewer", target_effort, lists, spent)
+                return worker["model"], self._route_effort(config, state, worker["model"], "reviewer", target_effort, lists, spent)
             return target_model, target_effort
 
         info = role_model(config, state, role)
@@ -2187,9 +2235,9 @@ class Flow:
             if target_effort not in EFFORTS and target_effort not in (model_pick.get("efforts") or []):
                 target_effort = config["defaults"][role + "Effort"]
             if same_standin(target_model, model_pick.get("provider", GOOSE)):
-                return worker["model"], self._route_effort(config, worker["model"], role, target_effort, lists, spent)
+                return worker["model"], self._route_effort(config, state, worker["model"], role, target_effort, lists, spent)
             return target_model, target_effort
-        return target_model, self._route_effort(config, target_model, role, target_effort, lists, spent)
+        return target_model, self._route_effort(config, state, target_model, role, target_effort, lists, spent)
 
     def model_change_item(self, state, worker):
         """(whether this worker currently has an active unfinished job, its task or spec or None)."""
@@ -3396,7 +3444,7 @@ class Flow:
             advice = {**kept, **advice}
         # Neither of the pair has capacity: the new implementer waits for the first reset, as a new task does.
         out = role_of(task) == "implementer" and paired(config, state, "implementer", lists, task) \
-            and not pair_options(config, lists, spent)
+            and not pair_options(config, state, lists, spent)
 
         def change(config, state):
             task = state["tasks"][self.task_id(state, name)]
@@ -3635,24 +3683,22 @@ class Flow:
 
     def rounds_over(self, config, state, task):
         """The reviewer asked for changes REVIEW_ROUNDS times on the task (since it started, or since its takeover). Once
-        per task, the other of the pair takes an implementer's task over by rule, on the same PR: Opus from Astra, Astra
-        from Opus, and the one whose turn it is from a model outside the pair. While that one is at its usage limit, the
+        per task, another of the pair takes an implementer's task over by rule, on the same PR: the other of two, and of
+        more (or from a model outside the pair) the one whose turn it is, first of those that can start. While that one is at its usage limit, the
         implementer carries on and the takeover comes at the first return after the limit resets. Blocked for the user
         instead, told why: after REVIEW_ROUNDS more returns since the takeover, and at once for a docs task, a pipeline
-        fix, an implementer on the user's own model, or when T3 does not run the other at all."""
+        fix, an implementer on the user's own single model, or when T3 does not run the other at all."""
         author = state["workers"].get(task.get("implementer")) or {}
         label, name = f"{task['task']} ({task['plan']})", NAMES.get(maker(task), maker(task))
         lists, spent = t3_lists()[0], limits_now(state)
-        free = pair_options(config, lists, spent)
+        free = pair_options(config, state, lists, spent)
         task_model = ((task.get("picks") or {}).get("implementer") or {}).get("model")
         proj_model = ((state.get("picks") or {}).get("implementer") or {}).get("model")
-        can_takeover = (task_model in PAIR) if task_model else not proj_model
-        if author.get("model") in PAIR:
-            other = next((m for m in PAIR if m != author.get("model")), None)
-        elif task_model in PAIR:
-            other = next((m for m in PAIR if m != task_model), None)
-        else:
-            other = turn(state, free or dict.fromkeys(pair_runs(config, lists)))
+        members, running = crew(state), pair_runs(config, state, lists)
+        can_takeover = (task_model in members) if task_model else not proj_model
+        last = author.get("model") if author.get("model") in members else task_model
+        others = [m for m in members if m != last]
+        other = turn(state, [m for m in others if m in free] or [m for m in others if m in running] or others)
         back = f"it came back from review {REVIEW_ROUNDS} times"
         if task.get("takenOver"):
             why = f"it came back from review {REVIEW_ROUNDS} more times after the takeover"
@@ -3662,7 +3708,7 @@ class Flow:
             why = f"{back}, and a pipeline fix is not taken over"
         elif not can_takeover:
             why = f"{back}, and its implementer runs on your own model, so no other takes it over"
-        elif other not in pair_runs(config, lists):
+        elif other not in running:
             why = f"{back}, and T3 does not run {other} to take it over"
         elif other in free:
             task["rounds"], task["takenOver"] = 0, other
@@ -4020,7 +4066,7 @@ class Flow:
         A model the user picked runs on the provider they picked it from; any other runs on its first route among the
         options (see options()), at the effort that route takes. The worker keeps its model entry, so a later change
         never reaches a worker already started.
-        An implementer on the pair (paired()) runs on one of the pair and its subscription routes alone: the one whose
+        An implementer on the pair (paired()) runs on one of the pair and its own routes alone (crew_routes): the one whose
         turn it is, or the one the takeover after the review rounds names. Nothing stands in for it."""
         task = state["tasks"].get(task_id) if task_id else None
         task_pick = ((task or {}).get("picks") or {}).get(role) or {}
@@ -4029,12 +4075,14 @@ class Flow:
         choice = choice or {}
         lists, spent = t3_lists()[0], limits_now(state)
         pair = paired(config, state, role, lists, task)
-        found = pair_options(config, lists, spent) if pair else options(config, role, lists, spent)
+        found = pair_options(config, state, lists, spent) if pair else options(config, role, lists, spent)
         own, provider = usual(config, state, role, task)
         if in_turns(state, role, task):  # The one of the pair whose turn it is, or the other while it cannot start.
-            own = turn(state, found or dict.fromkeys(pair_runs(config, lists) if pair else ()))
-            provider = config["models"][own]["provider"]
-        advised = choice.get(role) if role in (config["models"].get(choice.get(role)) or {}).get("roles", []) else None
+            own = turn(state, found or dict.fromkeys(pair_runs(config, state, lists) if pair else ()))
+            provider = crew_routes(config, state, own)[0]["provider"]
+        named = choice.get(role)
+        advised = named if role in (config["models"].get(named) or {}).get("roles", []) or (
+            role == "implementer" and named in crew_picks(state)) else None
         if pair and not (advised in found and choice.get("source") == "takeover"):
             advised = None
         standing = None  # The model a stand-in stands in for.
@@ -4050,7 +4098,7 @@ class Flow:
             effort = pair_effort(config, state, model)
         elif task_pick.get("effort"):
             effort = task_pick["effort"]
-        elif role == "implementer" and model in PAIR and not proj_pick.get("model") and (proj_pick.get("pairEfforts") or {}).get(model):
+        elif role == "implementer" and model in crew(state) and not proj_pick.get("model") and (proj_pick.get("pairEfforts") or {}).get(model):
             effort = proj_pick["pairEfforts"][model]
         else:
             effort = proj_pick.get("effort") or config["defaults"][role + "Effort"]
@@ -4079,10 +4127,10 @@ class Flow:
             worker["effort"] = effort
             worker["entry"] = {"provider": model_pick.get("provider", GOOSE), "roles": [role], "thinking": model_pick.get("thinking", False)}
         else:
-            item = config["models"][model]
-            pool = pair_options(config, lists, spent) if source == "takeover" and model in PAIR else found
-            route = pool.get(model) or next((r for r in routes(item, model) if runs(lists, r["model"], r["provider"])
-                                             and not ((pair or source == "takeover") and r["paid"])), routes(item, model)[0])
+            pool = pair_options(config, state, lists, spent) if source == "takeover" and model in crew(state) else found
+            item = config["models"].get(model)
+            able = crew_routes(config, state, model) if pair or source == "takeover" or not item else routes(item, model)
+            route = pool.get(model) or next((r for r in able if runs(lists, r["model"], r["provider"])), able[0])
             offered = ((lists or {}).get(route["provider"]) or {}).get(route["model"]) or []
             if effort not in EFFORTS and effort not in offered:
                 effort = config["defaults"][role + "Effort"]
@@ -4111,8 +4159,8 @@ class Flow:
         keeps it), and never when the user set the effort."""
         sizing = self.sizing(state, role, task)
         if paired(config, state, role, lists, task):
-            own = pair_options(config, lists, spent) or {m: routes(config["models"][m], m)[0] for m in PAIR
-                                                          if m in config["models"]}
+            own = pair_options(config, state, lists, spent) or {m: crew_routes(config, state, m)[0]
+                                                                 for m in crew(state)}
             return self.size(config, state, role, context, own, lists, sizing)
         model, provider = usual(config, state, role, task)
         picked = bool(active_model_pick(state, role, task))
@@ -5820,13 +5868,14 @@ def started_line(state, worker):
     if worker.get("modelSource") == "limit":
         why = f"a stand-in for {worker.get('standsInFor') or 'a model at its usage limit'}"
     if worker.get("modelSource") == "turn":
-        why = f"{why} {next((m for m in PAIR if m != worker['model']), '')}".strip()
+        others = [m for m in crew(state) if m != worker["model"]]
+        why = f"{why} {others[0] if len(others) == 1 else f'{len(others)} other models'}"
     if worker.get("modelSource") == "family":
         why = f"a different family than the {worker['otherRole']}'s {worker['otherThan']}"
     if worker.get("paid") and worker.get("modelSource") != "pick":
-        # A default with no subscription route (the docs worker's) is paid by choice.
-        fixed = worker.get("modelSource") == "default" and all(
-            r["paid"] for r in routes(MODELS.get(worker["model"]) or {}, worker["model"]))
+        # A default with no subscription route (the docs worker's), or one of the user's own models, is paid by choice.
+        fixed = worker.get("modelSource") in ("default", "turn", "takeover") and all(
+            r["paid"] for r in routes(MODELS.get(worker["model"]) or worker.get("entry") or {}, worker["model"]))
         why = f"{why}; {FIXED_PAID if fixed else PAID}" if why else FIXED_PAID if fixed else PAID
     model = worker["model"] + (f" through {worker['via']}" if worker.get("via") else "")
     effort = worker["effort"] + (f", Jev's effort for a {worker['level']} task" if worker.get("effortSource") == "jev" else "")

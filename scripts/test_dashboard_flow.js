@@ -53,9 +53,11 @@
   }
   const request = window.fetch;
   const calls = [];
-  let snapshot, hold, single = false;
+  let snapshot, hold, saving, single = false;
   window.fetch = async (path, options) => {
-    check(!options.method || options.method === "GET", "Flow must be read-only");
+    check(!options.method || options.method === "GET" || (path === "/api/apply" && JSON.parse(options.body).dryRun),
+      "Flow must be read-only");
+    if (path === "/api/apply") saving = JSON.parse(options.body).requests;
     if (path.startsWith("/api/flow?")) {
       calls.push(path);
       if (hold) return hold;
@@ -164,6 +166,42 @@
   check(find(".projects-grid") && period === 10000, "Project list and settings refresh");
   find(".project-card a").click();
   await until(() => find(".summary-grid"), "Single editor");
+
+  // The implementer takes as many models as the user likes; the dialog stays open until it is closed.
+  const trigger = () => find('[data-focus-id="roleModel:implementer"]');
+  const option = (model) => find(`#model-dialog [data-model="${model}"]`);
+  const shown = () => trigger().textContent;
+  await until(trigger, "Implementer model");
+  check(document.querySelectorAll(".pair-item").length === 2, "The shipped pair");
+  trigger().click();
+  await until(() => option("gpt-6.2-sol"), "Model list");
+  for (const model of ["gpt-6.2-astra", "claude-opus-5-5", "gpt-6.2-sol"]) option(model).click();
+  check(find("#model-dialog").open && document.querySelectorAll('#model-dialog [aria-pressed="true"]').length === 3, "Three picked");
+  option("claude-opus-5-5").click();
+  option("claude-sonnet-5-5").click();
+  find("#model-dialog [data-close-dialog]").click();
+  check(shown().includes("gpt-6.2-astra / gpt-6.2-sol / claude-sonnet-5-5"), "Chosen models show");
+  check(document.querySelectorAll(".pair-item").length === 3, "One effort each");
+  const effort = find('[data-focus-id="pairEffort:gpt-6.2-sol"]');
+  effort.value = "medium";
+  effort.dispatchEvent(new Event("change"));
+  find("#save-btn").click();
+  await until(() => saving && find("#save-dialog").open, "Review changes");
+  check(JSON.stringify(saving[0].changes) === JSON.stringify([{ op: "pick", role: "implementer",
+    models: ["gpt-6.2-astra", "gpt-6.2-sol", "claude-sonnet-5-5"], efforts: { "gpt-6.2-sol": "medium" } }]), "One pick with its models");
+  check(!find("#save-dialog").textContent.includes("cannot"), "Not refused");
+  find("#save-cancel-btn").click();
+  trigger().click();
+  await until(() => option("gpt-6.2-sol"), "Model list again");
+  option("gpt-6.2-sol").click();
+  option("claude-sonnet-5-5").click();
+  find("#model-close-btn").click();
+  check(!find(".pair-item") && shown().includes("gpt-6.2-astra"), "One model is a plain choice");
+  trigger().click();
+  await until(() => option("gpt-6.2-astra"), "Model list for the default");
+  option("gpt-6.2-astra").click();
+  find("#model-close-btn").click();
+  check(document.querySelectorAll(".pair-item").length === 2, "None chosen is the default pair");
   find(".breadcrumb").click();
   check(find(".projects-grid"), "Projects breadcrumb");
   find("#nav-multi-btn").click();

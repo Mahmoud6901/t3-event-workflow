@@ -300,13 +300,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         if role == "orchestrator":
             return dict(settled) if settled.get("model") else {}
         out = dict(current or {})
-        if "model" in change:
-            for key in ("model", "provider", "thinking", "efforts"):
+        if "model" in change or "models" in change:
+            for key in ("model", "models", "provider", "thinking", "efforts"):
                 out.pop(key, None)
-            if change["model"] not in clear and settled.get("model"):
-                for key in ("model", "provider", "thinking", "efforts"):
-                    if key in settled:
-                        out[key] = settled[key]
+                if key in settled:
+                    out[key] = settled[key]
         if "effort" in change:
             out.pop("effort", None)
             if change["effort"] not in clear and settled.get("effort"):

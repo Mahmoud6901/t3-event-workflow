@@ -49,8 +49,12 @@ the first reset. Nothing stands in for them and nothing is paid, unless T3 runs 
 The other defaults are Gemini 4 Neon for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
-You can also set an effort for each model of the implementer pair, or choose a model or effort for one
-task's implementer or reviewer. A model you choose for the project's implementer replaces the pair.
+You can also choose a model or effort for one task's implementer or reviewer.
+
+For the project's implementer you can choose as many models as you like, and they replace the pair: they
+take turns, cover for each other at limits and take tasks over by the pair's rules, each at its own
+effort. "The pair" below means them. A model you choose that has no subscription route runs paid. If you
+choose only one model, nothing takes turns and nothing takes its tasks over.
 Setup checks which models your T3 can run, and asks you to pick one for any role it cannot start.
 
 A model can have more than one route. Opus 5.5 runs through Claude, then Antigravity, then goose on
@@ -84,7 +88,8 @@ task, the role or a pair model wins. When Jev gives no valid answer, the worker 
 would have without it, and status counts the failure. The start line names Jev's effort and the level.
 
 When the reviewer asks for changes on an implementer's task for the third time, the other of the pair
-takes it over by itself, on the same PR: Opus from Astra, Astra from Opus. Its new implementer is told why
+takes it over by itself, on the same PR: Opus from Astra, Astra from Opus (with more than two models, the
+one whose turn it is). Its new implementer is told why
 and reads the PR's comments, and you get one line saying so. While the other is at its limit, the
 implementer carries on, and the takeover comes at the first return after that limit resets. A task
 takes over once: 3 more returns block it, and you say restart (it starts afresh) or drop. A task whose
@@ -279,8 +284,8 @@ projects differ show **Mixed** and keep each project's own value unless you chan
 - **Controls:** **Activate**, **Pause**, **Resume** and **Stop**. Activate, pause and resume act right
   away; Stop also cancels running workers, so it goes through **Save**.
 - **Models:** **Model** and **Effort** for each worker (Lead, Implementer, Reviewer, DevOps and Docs
-  worker), **Implementer pair efforts**, and per-task implementer and reviewer choices under **Plans
-  and tasks**. The orchestrator's model is not set here; change it in T3 Code's own model picker.
+  worker), one or more models for the implementer with an effort each, and per-task implementer and
+  reviewer choices under **Plans and tasks**. The orchestrator's model is not set here; change it in T3 Code's own model picker.
 - **Switches and other settings:** Lead, Reviewer, DevOps, Docs worker and CI switches, plus **Docs
   paths**, **Guarded paths** and **Quiet minutes**.
 - **Skips:** **Skip reviewer** or **Skip DevOps** for a task, and **Skip docs worker for this plan**.

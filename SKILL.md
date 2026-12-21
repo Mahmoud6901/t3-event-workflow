@@ -30,7 +30,8 @@ once; with no model left with capacity, its task waits for the reset and then st
 
 The implementer pair alone implements, on their subscriptions: when one cannot start, the other takes
 every task, and with both at their limits a task waits for the first reset. Nothing stands in for them
-and nothing is paid, unless T3 runs neither of them at all.
+and nothing is paid, unless T3 runs neither of them at all. The user may choose any number of models for
+the implementer instead: they follow the same rules, and one with no subscription route runs paid.
 
 A project missing a check command, a real test, `.github/workflows/ci.yml` (on PRs and pushes), or the
 `AGENTS.md` check-command rule gets an automatic `Bootstrap` task first; unstarted plans wait for it.

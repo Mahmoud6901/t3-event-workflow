@@ -48,8 +48,8 @@ step 1:
 - Offer the efforts in the chosen model's `efforts` (none when it is empty). Without a chosen model,
   offer low, medium, high, xhigh or max.
 - A role runs on the model and effort the user chose, else the default: the implementer on GPT-6.2 Astra and
-  Opus 5.5 in turns at `xhigh` (each new one on the one with fewer unfinished tasks; a model the
-  user picks replaces the pair). Jev sets no effort while its effort choice (`jevEffort`, off by default) is off. A reviewer of the same family as the model that wrote its PR (its
+  Opus 5.5 in turns at `xhigh` (each new one on the one with fewer unfinished tasks; the
+  user's own `models`, one or more, replace the pair). Jev sets no effort while its effort choice (`jevEffort`, off by default) is off. A reviewer of the same family as the model that wrote its PR (its
   maker: Anthropic, OpenAI, Google) runs instead on the best-scored approved reviewer of another family.
 - A model runs on its first route with capacity (Opus: Claude, Antigravity, then goose). Paid goose
   routes are offered only while no subscription route has capacity, except for a default that runs only
@@ -59,7 +59,8 @@ step 1:
   cards, the record and the task's size. Without its answer, the best-scored one starts.
 - The pair alone implements, on their subscriptions: one at its limit leaves every task to the other,
   and with both at theirs the task waits for the first reset. Nothing stands in and nothing is paid,
-  unless T3 runs neither of them at all.
+  unless T3 runs neither of them at all. Several `models` of the user's follow the same rules, but one
+  with no subscription route runs paid.
 
 Add the choices to `init`, leaving out what the user skipped:
 `"picks":{"reviewer":{"model":"<model>","effort":"max"},"implementer":{"effort":"xhigh"}}`.
@@ -145,7 +146,8 @@ Tell the user:
 - the model and effort each role starts on, and that they can change either later with "use t3
   workflow: use <model> for the reviewer" or "use t3 workflow: use max effort for the implementer",
   or go back with "use t3 workflow: back to default for the reviewer"
-- that each model of the implementer pair can have its own effort, and that one task can have its own
+- that the implementer can have several models that take turns ("use t3 workflow: use <model>, <model>
+  and <model> for the implementer"), each with its own effort, and that one task can have its own
   model or effort for its implementer or reviewer: "use t3 workflow: use <model> for <task>'s reviewer"
 - that "use t3 workflow: turn the lead off" (or on) lets work of several tasks start without a spec,
   and "use t3 workflow: turn the reviewer off" (or on) lets PRs merge on their checks, unread
@@ -216,6 +218,6 @@ jobs:
 - The old `<project>-tracks` folders can go once their work is merged or dropped.
 
 A binding's fixed facts (repo, branch, required checks and local checks) are set at `init`. After setup,
-`pick` changes models and efforts (per role, per model of the implementer pair, or per task), `lead`,
+`pick` changes models and efforts (per role, per implementer model, or per task), `lead`,
 `reviewer`, `devops`, `docs` and `ci` turn those switches on or off, `skip` skips a step for one task or
 plan, `guarded` changes guarded paths, and `quiet` changes `quietMinutes`.

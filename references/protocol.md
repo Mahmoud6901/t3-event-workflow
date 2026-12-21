@@ -71,7 +71,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 - **pick** sets a role's model (from `models`), its effort, or both; the other stays. An effort is one of
   the model's `efforts`, or low to max alone. `"default"` puts one back. With `task`, it sets one task's
   `implementer` or `reviewer` (task, then project, then default; no `implementer` on a docs task). With
-  `efforts` on `implementer`, it sets each pair model's effort. With `role:"orchestrator"`, it queues
+  `models` on `implementer`, those replace the pair; `efforts` sets each one's. With `role:"orchestrator"`, it queues
   `t3_thread_configure` for your next turn; `"default"` clears the pick and keeps your current model.
   `warn` names a reviewer of another family that will run instead of a same-family pick. Any working worker
   whose effective model or effort changed is listed in `restarting` and replaced: branch-writing roles
