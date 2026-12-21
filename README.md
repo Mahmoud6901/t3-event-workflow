@@ -38,14 +38,15 @@ orchestrator runs on Claude Code (`claude`) or Codex (`codex`), so one of them m
 
 Only a model with an ability card in `assets/cards.json` is approved. The card says what the model is
 good and weak at in coding-agent work, from independent boards where they exist and from its maker
-otherwise, with the date its sources were read. Every approved model but Fable 5.2 can implement;
-Astra, Opus, Sonnet, Neon and Gemini 4 Carbon can review; Sonnet, Opus and Neon can run DevOps; Fable
-5.2 and Opus can lead; Kimi K3.1 Pro, Neon, Sonnet and Opus can write the docs. By default, GPT-6.2
-Astra and Opus 5.5 take turns as the implementers, at `xhigh` effort: each new implementer runs on the
-one that holds fewer unfinished tasks, so tasks that start together are split between them, and tasks
-that run one after another alternate. Only they implement, and only on their subscriptions: when one
-of them cannot start, the other takes every task, and when both are at their limits a task waits for
-the first reset. Nothing stands in for them and nothing is paid, unless T3 runs neither of them at all.
+otherwise, with the date its sources were read. Every approved model except Fable 5.2 can implement.
+GPT-6.2 Astra, Opus 5.5, Sonnet, Neon and Gemini 4 Carbon can review. Sonnet, Opus 5.5 and Neon can
+run DevOps. Fable 5.2 and Opus 5.5 can lead. Kimi K3.1 Pro, Neon, Sonnet and Opus 5.5 can write the docs.
+
+By default, GPT-6.3 Astra and Opus 5.6 take turns as implementers at `xhigh` effort. Each new task goes
+to the model with fewer unfinished tasks, so concurrent tasks split between them and sequential tasks
+alternate. The pair uses subscription routes only. When one model cannot start, the other takes every
+task. When both reach their limits, tasks wait for the first reset. Other models can stand in only
+if T3 runs neither model at all.
 The other defaults are Gemini 4 Neon for reviewers at `xhigh`, Sonnet 5.5 for DevOps at `high`, Fable 5.2
 for the lead at `high`, and Kimi K3.1 Pro for the docs worker at `high`. You can choose each role's
 model, its effort, or both, at setup or later: any model your T3 runs, at any effort T3 offers for it.
@@ -57,11 +58,11 @@ effort. "The pair" below means them. A model you choose that has no subscription
 choose only one model, nothing takes turns and nothing takes its tasks over.
 Setup checks which models your T3 can run, and asks you to pick one for any role it cannot start.
 
-A model can have more than one route. Opus 5.5 runs through Claude, then Antigravity, then goose on
-OpenRouter; Sonnet 5.5 through Claude, then Antigravity; Astra through Codex, then goose; Neon through
-Antigravity, then goose. A worker starts on the first route T3 runs that has capacity, at the nearest
-effort that route offers at or below the one asked for, and its start line names the route when it is
-not the first. Goose routes, and the models that run only on goose, are paid per token. They are offered
+GPT-6.3 Astra runs through Codex. Opus 5.6 and Sonnet 5.5 try Claude first, then Antigravity.
+Opus 5.5 also has a third route through goose on OpenRouter. GPT-6.2 Astra and Neon can use goose
+after Codex and Antigravity respectively. A worker starts on the first available route at the nearest
+effort that route offers at or below the one asked for. Its start line names any alternate route.
+Goose routes, and the models that run only on goose, are paid per token. They are offered
 only while no subscription route of an approved model for the role has capacity, never to the
 implementer pair, and the start line then says so. One goose model is chosen paid on purpose: Kimi K3.1 Pro. As the docs worker's default
 it runs whenever T3 runs it and it has capacity, and the start line says it is paid through OpenRouter.

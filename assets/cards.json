@@ -29,6 +29,22 @@
         "https://www.vals.ai/benchmarks/programbench"
       ]
     },
+    "claude-opus-5-6": {
+      "maker": "Anthropic",
+      "read": "2026-12-22",
+      "good_at": [
+        "multi-step coding and terminal tasks (Anthropic evaluations)",
+        "building interactive interfaces from visual requirements (maker's claim)"
+      ],
+      "weak_at": [
+        "may pause over minor side effects (maker's guidance)",
+        "can spend too long on builds and tests (maker's guidance)"
+      ],
+      "sources": [
+        "https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6",
+        "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-6"
+      ]
+    },
     "claude-opus-5-5": {
       "maker": "Anthropic",
       "read": "2026-11-23",
@@ -86,6 +102,22 @@
         "https://www.vals.ai/benchmarks/code-migration-v1-1",
         "https://www.vals.ai/benchmarks/swebench-multimodal",
         "https://www.vals.ai/benchmarks/programbench"
+      ]
+    },
+    "gpt-6.3-astra": {
+      "maker": "OpenAI",
+      "read": "2026-12-22",
+      "good_at": [
+        "complex changes following repository conventions (maker's claim)",
+        "revising an approach after a failed check (maker's claim)"
+      ],
+      "weak_at": [
+        "can omit blockers from completion reports (OpenAI evaluations)",
+        "may skip precautions during tool use (OpenAI AgentReplay)"
+      ],
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        "https://deploymentsafety.openai.com/gpt-6-3-astra"
       ]
     },
     "gpt-6.2-astra": {

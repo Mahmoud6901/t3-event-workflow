@@ -55,6 +55,12 @@ CODEX_LIST = [{"slug": s, "capabilities": {"optionDescriptors": [
     {"id": "reasoningEffort", "options": levels("low", "medium", "high", "xhigh", "max", "ultra")}]}}
               for s in ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra")]
 
+SHIPPED_CACHES = {
+    "claude": [*CLAUDE_LIST, {**CLAUDE_LIST[0], "slug": "claude-opus-5-6"}],
+    "codex": [*CODEX_LIST, {**CODEX_LIST[0], "slug": "gpt-6.3-astra"}],
+    "antigravity": ANTIGRAVITY_LIST,
+}
+
 SPENT = [{"id": "five_hour", "kind": "session", "usedPercent": 100, "resetsAt": "2999-01-01T00:00:00.000Z"}]
 # The end of a run stopped by its model's quota, as T3's wake notice gives it (2026-11-23).
 QUOTA_STOP = ("Antigravity stopped this turn because of an error.\n\nLast assistant message before the run failed:\n\n\n"
@@ -2180,38 +2186,50 @@ class FlowTests(unittest.TestCase):
 
     def test_this_version_ships_astra_and_opus_taking_turns_with_neon_reviewing(self):
         self.shipped()
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.t3_caches(**SHIPPED_CACHES)
         found = self.orchestrator("models")["defaults"]
-        self.assertEqual(found["implementer"], {"models": ["gpt-6.2-astra", "claude-opus-5-5"], "effort": "xhigh", "runs": True})
+        self.assertEqual(found["implementer"], {"models": ["gpt-6.3-astra", "claude-opus-5-6"], "effort": "xhigh", "runs": True})
         self.assertEqual(found["reviewer"], {"model": "gemini-4-neon", "effort": "xhigh", "runs": True})
         self.bind()
         self.queue("Fix the login typo", "Add a footer")
         astra, opus = self.start()
-        self.assertEqual(astra["arguments"]["target"], {"providerInstanceId": "codex", "model": "gpt-6.2-astra",
+        self.assertEqual(astra["arguments"]["target"], {"providerInstanceId": "codex", "model": "gpt-6.3-astra",
                                                         "options": {"reasoningEffort": "xhigh", "serviceTier": "default"}})
-        self.assertEqual(opus["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5",
+        self.assertEqual(opus["arguments"]["target"], {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-6",
                                                        "options": {"effort": "xhigh"}})
         self.assertEqual(self.last_done["tell"], [
-            "Implementer for Fix the login typo (M30) started on gpt-6.2-astra at xhigh (taking turns with claude-opus-5-5).",
-            "Implementer for Add a footer (M30) started on claude-opus-5-5 at xhigh (taking turns with gpt-6.2-astra)."])
+            "Implementer for Fix the login typo (M30) started on gpt-6.3-astra at xhigh (taking turns with claude-opus-5-6).",
+            "Implementer for Add a footer (M30) started on claude-opus-5-6 at xhigh (taking turns with gpt-6.3-astra)."])
 
     def test_neon_reviews_a_pr_by_the_shipped_pair(self):
         self.shipped()
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
+        self.t3_caches(**SHIPPED_CACHES)
         call, review, _ = self.to_review()
-        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.2-astra")
+        self.assertEqual(call["arguments"]["target"]["model"], "gpt-6.3-astra")
         self.assertEqual(review["arguments"]["target"], {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
                                                          "options": {"thought_level": "xhigh"}})
 
     def test_after_three_review_rounds_opus_takes_astras_task_over_on_the_same_pr(self):
         self.shipped()
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST)
-        self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "gpt-6.2-astra", "claude-opus-5-5")
+        self.t3_caches(**SHIPPED_CACHES)
+        self.taken_over(SHIPPED_CACHES, "gpt-6.3-astra", "claude-opus-5-6")
 
     def test_after_three_review_rounds_astra_takes_opus_task_over_on_the_same_pr(self):
         self.shipped()
-        self.t3_caches(antigravity=ANTIGRAVITY_LIST, usage={"codex": SPENT})  # Opus starts the task.
-        self.taken_over({"antigravity": ANTIGRAVITY_LIST}, "claude-opus-5-5", "gpt-6.2-astra")
+        self.t3_caches(**SHIPPED_CACHES, usage={"codex": SPENT})  # Opus starts the task.
+        self.taken_over(SHIPPED_CACHES, "claude-opus-5-6", "gpt-6.3-astra")
+
+    def test_older_implementer_default_updates_but_an_explicit_model_stays(self):
+        self.shipped()
+        self.t3_caches(**SHIPPED_CACHES)
+        self.bind()
+        self.stored_defaults(implementer="gpt-6.2-astra")
+        self.assertEqual(self.status()["models"]["implementer"]["models"], ["gpt-6.3-astra", "claude-opus-5-6"])
+        self.assertTrue(self.orchestrator("pick", role="implementer", model="claude-opus-5-5",
+                                          authorization="Keep Opus 5.5.")["ok"])
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertEqual(call["arguments"]["target"]["model"], "claude-opus-5-5")
 
     def test_an_older_bindings_shipped_reviewer_moves_to_neon_once_t3_runs_it_and_a_pick_stays(self):
         self.shipped()

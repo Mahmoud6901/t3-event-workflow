@@ -21,7 +21,7 @@
     }
   ],
   "defaults": {
-    "implementer": "gpt-6.2-astra",
+    "implementer": "gpt-6.3-astra",
     "implementerEffort": "xhigh",
     "reviewer": "gemini-4-neon",
     "reviewerEffort": "xhigh",

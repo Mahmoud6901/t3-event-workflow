@@ -47,11 +47,11 @@ step 1:
   shown. Offer only a model the list returned.
 - Offer the efforts in the chosen model's `efforts` (none when it is empty). Without a chosen model,
   offer low, medium, high, xhigh or max.
-- A role runs on the model and effort the user chose, else the default: the implementer on GPT-6.2 Astra and
-  Opus 5.5 in turns at `xhigh` (each new one on the one with fewer unfinished tasks; the
+- A role runs on the model and effort the user chose, else the default: the implementer on GPT-6.3 Astra and
+  Opus 5.6 in turns at `xhigh` (each new one on the one with fewer unfinished tasks; the
   user's own `models`, one or more, replace the pair). Jev sets no effort while its effort choice (`jevEffort`, off by default) is off. A reviewer of the same family as the model that wrote its PR (its
   maker: Anthropic, OpenAI, Google) runs instead on the best-scored approved reviewer of another family.
-- A model runs on its first route with capacity (Opus: Claude, Antigravity, then goose). Paid goose
+- A model runs on its first route with capacity (Opus 5.5 via Claude, Antigravity, then goose). Paid goose
   routes are offered only while no subscription route has capacity, except for a default that runs only
   on goose: the docs worker's Kimi K3.1 Pro, paid through OpenRouter. While a model has no route with
   capacity (T3 shows it spent, or a run stopped at its quota), Jev starts that role's new workers on an
@@ -112,7 +112,7 @@ In Codex's PowerShell, pipe a here-string instead, and keep the JSON ASCII (writ
 | `requiredChecks` | The CI check names that must pass before a merge |
 | `checks` | Local checks `worker pr` runs, each `{"name","argv","cwd","timeoutSeconds"}`. Give `argv` as a list, not shell text; `cwd` is relative to the project folder. |
 | `noChecksReason` | Why there are no local checks, when `checks` is empty |
-| `defaults` | Models and efforts without the user's choice: implementer GPT-6.2 Astra at `xhigh` (taking turns with Opus 5.5), reviewer Gemini 4 Neon at `xhigh`, DevOps Sonnet 5.5 at `high`, lead Fable 5.2 at `high`, docs worker Kimi K3.1 Pro at `high`. The implementer's model is always the shipped one; the user's own is a pick. |
+| `defaults` | Models and efforts without the user's choice: implementer GPT-6.3 Astra at `xhigh` (taking turns with Opus 5.6), reviewer Gemini 4 Neon at `xhigh`, DevOps Sonnet 5.5 at `high`, lead Fable 5.2 at `high`, docs worker Kimi K3.1 Pro at `high`. The implementer's model is always the shipped one; the user's own is a pick. |
 | `quietMinutes` | Minutes before a quiet worker is replaced (default 30). One that waited 15 minutes for the user's approval is told to go on without it instead. |
 | `picks` | The user's model and effort per role, from step 2 |
 | `devops` | `false` merges without a DevOps worker (default `true`), from step 2 |

@@ -48,10 +48,13 @@ SPARE = ("implementer", "lead", "docs")
 # (its own by default); `provider` is its first. One card and one family serve every route. A goose route is paid
 # per token through OpenRouter; the rest are subscriptions.
 MODELS = {
+    "claude-opus-5-6": {"provider": "claudeAgent", "roles": ["implementer"], "routes": [
+        {"provider": "claudeAgent"}, {"provider": ANTIGRAVITY}]},
     "claude-opus-5-5": {"provider": "claudeAgent", "roles": ["implementer", "reviewer", "devops", "lead", "docs"], "routes": [
         {"provider": "claudeAgent"}, {"provider": ANTIGRAVITY}, {"provider": GOOSE, "model": "anthropic/claude-opus-5.5"}]},
     "claude-sonnet-5-5": {"provider": "claudeAgent", "roles": ["implementer", "reviewer", "devops", "docs"], "routes": [
         {"provider": "claudeAgent"}, {"provider": ANTIGRAVITY}]},
+    "gpt-6.3-astra": {"provider": "codex", "roles": ["implementer"]},
     "gpt-6.2-astra": {"provider": "codex", "roles": ["implementer", "reviewer"], "routes": [
         {"provider": "codex"}, {"provider": GOOSE, "model": "openai/gpt-6.2-astra"}]},
     "gpt-6.2-sol": {"provider": "codex", "roles": ["implementer"]},
@@ -66,8 +69,14 @@ MODELS = {
     "moonshotai/kimi-k3.1-pro": {"provider": GOOSE, "roles": ["implementer", "docs"]},
     "qwen/qwen4-max": {"provider": GOOSE, "roles": ["implementer"]},
 }
+# The implementers that share the tasks while the user has no model of their own for the role: each new one runs on
+# the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
+# every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
+# them at all do other models stand in. The first is the implementer's default in the binding. The user may name other
+# models for it, as many as they like (crew()): "the pair" below then means those.
+PAIR = ("gpt-6.3-astra", "claude-opus-5-6")
 # The docs worker's default runs through goose alone, so it is paid per token.
-DEFAULTS = {"implementer": "gpt-6.2-astra", "implementerEffort": "xhigh",
+DEFAULTS = {"implementer": PAIR[0], "implementerEffort": "xhigh",
             "reviewer": "gemini-4-neon", "reviewerEffort": "xhigh", "devops": "claude-sonnet-5-5", "devopsEffort": "high",
             "lead": "claude-fable-5-2", "leadEffort": "high", "docs": "moonshotai/kimi-k3.1-pro", "docsEffort": "high"}
 # While the project's jevEffort switch is on (off by default), Jev sizes each task once for its implementer and once for
@@ -80,12 +89,6 @@ REVIEWER_FLOOR = "high"
 RISKY = re.compile(r"\b(?:secur(?:e|ity)|data[ -]loss|migrat(?:e|es|ed|ing|ion|ions)|auth(?:n|z|entication|orization"
                    r"|enticate[ds]?)?|oauth|sso|passwords?|credentials?|sync(?:s|ed|ing|hroni[sz]\w*)?|money"
                    r"|payments?|billing|invoices?|refunds?)\b", re.IGNORECASE)
-# The implementers that share the tasks while the user has no model of their own for the role: each new one runs on
-# the one holding fewer unfinished tasks. Only they implement then, on their subscriptions alone: one at its limit leaves
-# every task to the other, and with both at theirs the work waits for the first reset. Only while T3 runs neither of
-# them at all do other models stand in. The first is the implementer's default in the binding. The user may name other
-# models for it, as many as they like (crew()): "the pair" below then means those.
-PAIR = ("gpt-6.2-astra", "claude-opus-5-5")
 # Defaults earlier versions shipped, which a binding they made still stores: each moves to this version's default.
 SHIPPED = {"reviewer": ("claude-opus-5-5", "gpt-6.2-astra"), "docs": ("gemini-4-neon",)}
 QUIET_MINUTES = 30
