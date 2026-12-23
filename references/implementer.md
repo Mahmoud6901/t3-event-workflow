@@ -8,7 +8,9 @@ out of commits, PRs and comments.
 
 1. **Start from the latest main.** Your checkout was cut from the project folder, which can be
    behind, so run the brief's fetch and reset line first. Keep the checkout's branch name.
-   Read AGENTS.md including Lessons if present.
+   Read AGENTS.md including Lessons if present, and `docs/decisions.md` if present: the user's
+   decisions. They win over your brief and task note. Where they differ, follow the decision and name
+   it under Decisions.
 2. **Do the work** within your paths: follow the task note (`change`, `rules`, `tests`, `mustNotChange`),
    the Definition of done, and the project's instructions (its CLAUDE.md, AGENTS.md or README). Make the
    smallest change that does the task, in the style of the code around it, with existing commands and
@@ -50,9 +52,10 @@ Code another open task is still building comes from that task, once merged: comm
 
 ## Stuck
 
-Run `worker stuck --why "…"` only for what the user must decide: a product choice the brief leaves
-open, access you lack, or a step the brief does not name: a new dependency, a public API change, a
-database migration or a large refactor. Then end your turn. The answer comes as a follow-up.
+Run `worker stuck --why "…"` only for what the user must decide: a product choice the brief and
+`docs/decisions.md` leave open, access you lack, or a step the brief does not name: a new dependency,
+a public API change, a database migration, a large refactor, a step that costs money, or one that
+touches a live system or real data. Then end your turn. The answer comes as a follow-up.
 
 ## Never
 

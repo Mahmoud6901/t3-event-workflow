@@ -166,6 +166,8 @@
     "switch.ciDesc": "Require GitHub CI checks before merging; turn off when Actions cannot run.",
     "switch.jevEffort": "Jev's effort choice",
     "switch.jevEffortDesc": "Let Jev size each task and pick the implementer's and reviewer's effort for it; your own effort picks still win.",
+    "switch.decide": "Decide small points",
+    "switch.decideDesc": "Let the orchestrator answer small open points itself and tell you after; specs, guarded paths, dropped tasks, money and live systems still ask you.",
     "switch.on": "On",
     "switch.off": "Off",
 
@@ -524,6 +526,8 @@
     "switch.ciDesc": "اشتراط فحوصات GitHub CI قبل الدمج؛ أوقفه عند تعذّر تشغيل Actions.",
     "switch.jevEffort": "اختيار Jev للجهد",
     "switch.jevEffortDesc": "يقدّر Jev حجم كل مهمة ويختار جهد المُنفِّذ والمُراجِع لها؛ يبقى اختيارك أنت للجهد هو المعتمد.",
+    "switch.decide": "حسم النقاط الصغيرة",
+    "switch.decideDesc": "يحسم المنسّق النقاط الصغيرة المفتوحة بنفسه ثم يخبرك؛ أما المواصفات والمسارات المحمية وإسقاط المهام وما يكلّف مالًا أو يمسّ نظامًا حيًّا فتبقى بسؤالك.",
     "switch.on": "مُفعَّل",
     "switch.off": "مُعطَّل",
 

@@ -45,6 +45,11 @@ Keep `docs/lessons.md` too. If absent, start with just `# Lessons`. Never delete
 sync a short `## Lessons` in AGENTS.md from it, deduplicate by rule and mark a rule enforced only
 when you verify its test or lint rule.
 
+Where your paths cover it, keep `docs/decisions.md`: the user's settled answers, which win over a spec,
+a task note and older plans. Add each decision the plan's spec records as one dated line, in the
+user's words where the spec gives them. Never reword or remove an earlier one unless the spec says
+the user changed it.
+
 ## Fix rounds
 
 A follow-up wakes you with what to fix: a review, a conflict, a CI failure, or the user's answer. Fix it

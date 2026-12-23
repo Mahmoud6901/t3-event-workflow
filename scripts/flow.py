@@ -39,7 +39,8 @@ PROVIDERS = {"claudeAgent": ("Claude", "effort"), "codex": ("Codex", "reasoningE
 MATCHES = 20  # Models one search shows.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 ROLES = ("implementer", "reviewer", "devops", "lead", "docs")
-DASHBOARD_OPS = ("control", "pick", "lead", "reviewer", "devops", "docs", "ci", "jevEffort", "guarded", "quiet", "skip")
+DASHBOARD_OPS = ("control", "pick", "lead", "reviewer", "devops", "docs", "ci", "jevEffort", "decide", "guarded", "quiet",
+                 "skip")
 AUTHORS = ("implementer", "docs")  # Roles that write a task's PR in their own checkout.
 # Roles whose default may give way at setup to another approved model of the role that T3 runs.
 SPARE = ("implementer", "lead", "docs")
@@ -112,6 +113,7 @@ FINISHED = ("merged", "dropped", "unchanged")  # A docs task whose worker found 
 DOCS_PATHS = ["README.md", "CHANGELOG.md", "docs/"]  # What a docs task may change, unless the user names other paths.
 AGENTS = "AGENTS.md"  # The docs worker keeps this file at the repo's root whatever its paths, and creates it when missing.
 LESSONS = "docs/lessons.md"
+DECISIONS_FILE = "docs/decisions.md"  # The user's settled answers, where the project keeps them: they win over a plan's text.
 LESSON_CHARS = 400
 LESSON_ITEM = re.compile(r"^(?:[-+*]|\d+\.)\s+(\S.*)")
 KEEP_LESSONS = f"Never delete {LESSONS}. If missing, create it with just a # Lessons heading (empty list)."
@@ -1122,6 +1124,30 @@ def jev_effort_on(state):
     return state.get("jevEffortOn", False) is True
 
 
+def decide_on(state):
+    """Whether the orchestrator answers a small open point itself and tells the user after: on until the user turns it
+    off. A spec, a guarded path and a dropped task stay the user's either way."""
+    return state.get("decideOn", True) is not False
+
+
+HELD_BY = {"implementing": "implementer", "reviewing": "reviewer", "merging": "devops"}  # A task in progress, and who works on it.
+
+
+def holder(state, task):
+    """The worker that holds a task in progress, as status shows it: its id, role, state (working while a run of its is
+    going, as far as T3 told the harness) and T3 thread, and since when it is quiet once the watcher saw that. None
+    when no worker holds the task or its worker was cancelled, which is the fault status is read for. A merge the
+    harness makes itself needs no worker."""
+    if task["state"] == "merging" and task.get("merger") == "harness":
+        return {"role": "harness"}
+    worker = state["workers"].get(task.get(HELD_BY[task["state"]]))
+    if not worker or worker["state"] == "cancelled":
+        return None
+    quiet = (worker.get("quiet") or {}).get("since")
+    return {"id": worker["id"], "role": worker["role"], "state": worker["state"], "thread": worker.get("childThreadId"),
+            **({"quietSince": quiet} if quiet else {})}
+
+
 def effort_picked(state, role, task, model=None):
     """Whether the user set the effort a new worker in the role runs at: the task's pick, the project's, or the pair
     model's own."""
@@ -1723,7 +1749,7 @@ class Flow:
                    "queue_edit": self.queue_edit, "setup_github": self.setup_github, "pick": self.pick,
                    "lead": self.lead, "reviewer": self.reviewer, "skip": self.skip, "quiet": self.quiet_minutes,
                    "devops": self.devops, "ci": self.ci, "guarded": self.guarded, "spec": self.spec, "docs": self.docs,
-                   "jevEffort": self.jev_effort}.get(op)
+                   "jevEffort": self.jev_effort, "decide": self.decide}.get(op)
         require(handler, f"Unknown operation {op}")
         return handler(project, req)
 
@@ -1954,7 +1980,8 @@ class Flow:
             "models": models,
             "switches": {"lead": lead_on(state), "reviewer": reviewer_on(state),
                          "devops": state.get("devopsOn", True), "docs": state.get("docsOn", True),
-                         "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state)},
+                         "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state),
+                         "decide": decide_on(state)},
             "docsPaths": docs_owns(state),
             "guarded": list(state.get("guarded") or []),
             "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
@@ -2004,6 +2031,9 @@ class Flow:
         elif op == "jevEffort":
             result = self.apply_jev_effort(config, state, item)
             note = f"From the dashboard: turned Jev's effort choice {'on' if result['jevEffort'] else 'off'}."
+        elif op == "decide":
+            result = self.apply_decide(config, state, item)
+            note = f"From the dashboard: turned deciding small points without you {'on' if result['decide'] else 'off'}."
         elif op == "quiet":
             result = self.apply_quiet(config, state, item)
             note = f"From the dashboard: set quiet minutes to {result['quietMinutes']}."
@@ -2518,6 +2548,20 @@ class Flow:
         """The user turns Jev's choice of the implementer's and reviewer's effort by task level on or off."""
         text(req.get("authorization"), "authorization (the user's own words)")
         return self.transact(project, lambda config, state: self.apply_jev_effort(config, state, req), "jevEffort")
+
+    @staticmethod
+    def apply_decide(config, state, req):
+        """Apply a validated decide switch change to state: from now on the orchestrator answers small open points
+        itself (`own`), or puts every question to the user."""
+        on = req.get("on")
+        require(isinstance(on, bool), "on is true or false")
+        state["decideOn"] = on
+        return {"decide": on}
+
+    def decide(self, project, req):
+        """The user turns the orchestrator's own answers to small open points on or off."""
+        text(req.get("authorization"), "authorization (the user's own words)")
+        return self.transact(project, lambda config, state: self.apply_decide(config, state, req), "decide")
 
     @staticmethod
     def apply_docs(config, state, req):
@@ -3091,7 +3135,20 @@ class Flow:
                 else:
                     self.drop(state, task, "you dropped it")
                 result["dropped"] = task["id"]
-            if req.get("task"):
+            if req.get("task") and "owns" in req:
+                task = state["tasks"][self.task_id(state, text(req["task"], "task"))]
+                owns = req["owns"]
+                require(isinstance(owns, list) and owns and all(isinstance(o, str) and o.strip() for o in owns),
+                        f"{task['id']}: owns lists the paths it may change")
+                require(task["state"] in OPEN, f"{task['id']} is already {task['state']}")
+                require(task.get("kind", "task") == "task", f"{task['id']} is not a plan's task: its paths are fixed")
+                why = text(req.get("why"), "why (what the task needs the new paths for)")
+                kept = [path for path in (LESSONS,) if path in task["owns"]]  # A fix task keeps its lessons file.
+                task["owns"] = with_paths([o.strip() for o in owns], *kept)
+                self.move(task, task["state"], f"its paths are now {', '.join(task['owns'])}: {why}")
+                state["tell"].append(f"{task['task']} ({task['plan']}) may now change {', '.join(task['owns'])}: {why}")
+                result["owns"] = {"task": task["id"], "owns": task["owns"]}
+            if req.get("task") and ("after" in req or "owns" not in req):
                 task = state["tasks"][self.task_id(state, text(req["task"], "task"))]
                 require(task["state"] == "waiting", f"{task['id']} already started ({task['state']}); only a waiting "
                                                     "task's links can change")
@@ -3119,7 +3176,8 @@ class Flow:
                 result.setdefault("relinked", []).append({"plan": name, "dependsOn": depends})
             require(not (result.get("relinked") and waits_forever(state)),
                     "That link makes a loop: the tasks in it would wait for each other forever")
-            require(result, "queue_edit takes plans, tasks with plan, drop, task with after, or plan with dependsOn")
+            require(result, "queue_edit takes plans, tasks with plan, drop, task with after or owns, or plan with "
+                            "dependsOn")
             return result
         return self.transact(project, change, "queue_edit")
 
@@ -3423,7 +3481,11 @@ class Flow:
     def restart(self, project, req):
         """On your word: the task's current worker is cancelled and a new one in the same role takes over. With `spec`,
         the spec's lead."""
-        text(req.get("authorization"), "authorization (the user's own words)")
+        own = None if req.get("own") is None else text(req["own"], "own (what you saw: why no live worker holds the task)")
+        if own:
+            require(req.get("spec") is None, "A lead restarts on the user's own words, as authorization")
+        else:
+            text(req.get("authorization"), "authorization (the user's own words)")
         if req.get("spec") is not None:
             return self.restart_lead(project, text(req["spec"], "spec (the plan whose lead restarts)"))
         name = text(req.get("task"), "task")
@@ -3453,6 +3515,18 @@ class Flow:
             task = state["tasks"][self.task_id(state, name)]
             role = role_of(task)
             require(role, f"{task['id']} is {task['state']}; no worker of it can be restarted")
+            if own:  # Without the user's word: once per task, and never past a question that waits for them.
+                require(decide_on(state), "Deciding without the user is off for this project: a restart needs their "
+                                          "own words as authorization")
+                open_ask = next((a["id"] for a in state["asks"].values()
+                                 if a.get("task") == task["id"] and not a.get("answered")), None)
+                require(not open_ask, f"{task['id']} waits for the answer to {open_ask}: answer that, or put it to the user")
+                require(not task.get("ownRestart"), f"You restarted {task['id']} yourself once already; the next "
+                                                    f"restart needs the user's own words as authorization")
+                task["ownRestart"] = now()
+                state["tell"].append(f"Restarted without asking you: {task['task']} ({task['plan']}). Why: {own}")
+            else:
+                task.pop("ownRestart", None)
             old = state["workers"].get(task.get("blockedWorker") or task.get("implementer" if role in AUTHORS else role))
             if old and (role not in AUTHORS or old["role"] in AUTHORS):  # A pipeline fix's DevOps worker stays.
                 self.retire(state, old, "restarted on the user's word")
@@ -3605,6 +3679,8 @@ class Flow:
         """Your answer to a question from `ask`: merge, back or drop for a PR outside its paths; any words for a stuck
         implementer, which get sent to it."""
         ask_id, reply = text(req.get("ask"), "ask"), text(req.get("answer"), "answer")
+        own = None if req.get("own") is None else text(
+            req["own"], "own (the user's decision your answer follows, or why the point is small and easy to undo)")
         # The question after the review rounds is switched off since the automatic takeover replaced it; uncommenting
         # this block, the ones marked so below and their tests brings it back.
         # config, state = self.load(project)
@@ -3616,6 +3692,16 @@ class Flow:
         def change(config, state):
             ask = state["asks"].get(ask_id)
             require(ask and not ask.get("answered"), f"No open question {ask_id}")
+            if own:  # The orchestrator's answer, not the user's: only for a small open point, and the user is told.
+                require(decide_on(state), "Deciding without the user is off for this project: put the question to them")
+                require(ask["kind"] != "spec", "A spec is the user's to approve, drop or change: put it to them")
+                require(not ask.get("guarded"), "This PR changes guarded files, which only the user lets through: "
+                                                "put the question to them")
+                require(ask["kind"] != "outside" or reply != "drop", "Dropping a task is the user's call: put the "
+                                                                     "question to them")
+                ask["own"] = own
+                state["tell"].append(f"Decided without asking you ({ask_id}): {ask['question']} Answer: {reply}. "
+                                     f"Why: {own}")
             if ask["kind"] == "spec":
                 return self.answer_spec(state, ask, reply)
             task = state["tasks"][ask["task"]]
@@ -3996,7 +4082,8 @@ class Flow:
         return {"control": state["control"], "repo": config["github"]["repo"],
                 "plans": {name: p["status"] for name, p in state["plans"].items()},
                 "dependsOn": {name: p["dependsOn"] for name, p in state["plans"].items() if p["dependsOn"]},
-                "tasks": [{k: t.get(k) for k in ("id", "plan", "task", "state", "after", "unlinked", "needed", "pr", "head", "held", "skips")}
+                "tasks": [{**{k: t.get(k) for k in ("id", "plan", "task", "state", "after", "unlinked", "needed", "pr", "head", "held", "skips")},
+                           **({"worker": holder(state, t)} if t["state"] in HELD_BY else {})}
                           for t in state["tasks"].values()],
                 "specs": [{"plan": s["plan"], "state": s["state"], "lead": s.get("lead"),
                            "goal": (s.get("draft") or {}).get("goal"), **({"held": s["held"]} if s.get("held") else {})}
@@ -4006,7 +4093,8 @@ class Flow:
                            **{role: role_model(config, state, role) for role in ROLES}},
                 "lead": lead_on(state), "reviewer": reviewer_on(state), "devops": state.get("devopsOn", True),
                 "docs": {"on": state.get("docsOn", True), "paths": docs_owns(state)},
-                "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state), "guarded": state.get("guarded") or [],
+                "ci": state.get("ciOn", True), "jevEffort": jev_effort_on(state), "decide": decide_on(state),
+                "guarded": state.get("guarded") or [],
                 "quietMinutes": config.get("quietMinutes", QUIET_MINUTES),
                 "skips": {"plans": {name: ["docs"] for name, p in state["plans"].items() if p.get("skipDocs")},
                           "tasks": {t["id"]: list(t["skips"]) for t in state["tasks"].values() if t.get("skips")}},
@@ -5798,6 +5886,7 @@ def implementer_brief(config, state, task, worker):
                  f"{slash(ROOT / 'references' / 'docs.md')}.",
                  f"Task: {task['task']}.", f"Brief: {task['brief']}",
                  *([f"The plan's spec:\n{spec['text']}"] if spec else []),
+                 DECISIONS_LINE,
                  "Change no code, and create no changelog: update one only if it already exists.",
                  f"{AGENTS} at the repo's root is yours too: create it when the project has none. Always include "
                  f"{slash(ENGINEERING_RULES)} verbatim under \"## Shared engineering rules\" (project-specific rules go "
@@ -5811,7 +5900,8 @@ def implementer_brief(config, state, task, worker):
                  f"{slash(ROOT / 'references' / 'implementer.md')}.",
                  f"Plan: {task['plan']}. Task: {task['task']}.", f"Brief: {task['brief'] or task['task']}",
                  *([f"The plan's goal: {spec['goal']}"] if spec else []),
-                 *note_lines(task)]
+                 *note_lines(task),
+                 DECISIONS_LINE]
     ci_off = ([] if state.get("ciOn", True) else [
         "CI is off: run the project's check command before every commit and paste the result in the PR body; "
         "fix any failing check before handing over."])
@@ -5838,6 +5928,8 @@ def implementer_brief(config, state, task, worker):
 
 
 QUESTION = '"<your question>"'
+DECISIONS_LINE = (f"The user's decisions are in {DECISIONS_FILE} when the project has it. They win over this brief, the task "
+                  f"note and the spec.")
 WHY_UNCHANGED = '"<why the docs already match>"'
 
 
@@ -5930,15 +6022,19 @@ def wait_steps(config, state, task):
     if not state.get("ciOn", True):
         return "CI is off for this project, so nothing waits for it: run merge."
     extra = " Once CI passes on this bootstrap PR, run protect to enable branch protection, then run merge." if task.get("kind") == "bootstrap" else " When it passes, run merge."
-    return (f"Wait for CI: gh pr checks {task['pr']} --repo {config['github']['repo']} --watch --required."
-            f"{extra} If a check fails, follow devops.md: rerun a flaky one once, else run failed.")
+    checks = ", ".join(ci_checks(config, state)) or "its required checks"
+    return (f"Wait for CI. A new head's checks take a moment to appear, and none listed is not a pass: run gh pr checks "
+            f"{task['pr']} --repo {config['github']['repo']} --required until it lists {checks}, then add --watch."
+            f"{extra} If a check fails, follow devops.md: a time-out, or a failure in a file the PR does not touch, "
+            f"gets one rerun per separate failure; else run failed.")
 
 
 def devops_steps(config, task):
     if task["job"] == "triage":
         return (f"CI failed on PR #{task['pr']}: {', '.join(task.get('ciFailed') or [])}. Read the failed run "
                 f"(gh pr checks {task['pr']} --repo {config['github']['repo']}; gh run view <id> --log-failed) and "
-                f"follow devops.md: a flaky test gets one rerun and then merge; otherwise run failed with the cause.")
+                f"follow devops.md: a time-out, or a failure in a file the PR does not touch, gets one rerun per "
+                f"separate failure and then merge; otherwise run failed with the cause.")
     return f"Run update, then follow its next step."
 
 
@@ -5981,6 +6077,7 @@ def reviewer_brief(config, task, worker, spec=None, ci_on=True):
         *note_lines(task),
         *([f"The plan's spec, which this task serves; judge the change against it too:\n{spec['text']}"]
           if spec and task.get("kind") != "pipeline" else []),
+        DECISIONS_LINE,
         f"Paths it may change: {', '.join(task['owns'])}.",
         *([KEEP_LESSONS] if task.get("requiresLessons") and not task.get("ciFailure") else []),
         *lesson_lines(task, reviewing=True),
@@ -6069,6 +6166,8 @@ def lead_brief(config, state, spec, worker):
          f"{state['tasks'][spec['ciTask']]['brief']}" if spec.get("ciTask") else f"The user's request: {spec['request']}"),
         *([f"An earlier spec for it:\n{earlier['text']}"] if earlier else []),
         *[f"The user answered an earlier spec: {words}" for words in spec.get("answers") or []],
+        f"The user's decisions are in {DECISIONS_FILE} when the project has it. They win over the request and older plans: "
+        f"ask nothing it answers.",
         f"Read the project in {slash(config['workspace'])} and its instructions. Edit nothing there: no files, commits "
         f"or pushes.",
         *([f"Tasks already queued, which a task of yours may wait for by name in after: "

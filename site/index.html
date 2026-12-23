@@ -111,7 +111,7 @@
     <div class="notes notes-left">
       <button type="button" class="note" data-part="binding" aria-pressed="false"><span class="note-name">The binding</span><span class="note-text">Starts paused. Work begins only when you say to activate it, and you can pause, resume or stop it.</span></button>
       <button type="button" class="note" data-part="models" aria-pressed="false"><span class="note-name">Each role’s model</span><span class="note-text">Your pick, else the default. At a usage limit, Jev picks a stand-in from each model’s card, record and scores. Change a model or an effort with one sentence.</span></button>
-      <button type="button" class="note" data-part="asks" aria-pressed="false"><span class="note-name">Questions for you</span><span class="note-text">A merge outside a task’s paths or into a guarded path waits for your answer, and a blocked task for your restart or drop. The orchestrator never answers for you.</span></button>
+      <button type="button" class="note" data-part="asks" aria-pressed="false"><span class="note-name">Questions for you</span><span class="note-text">A spec and a merge into a guarded path wait for your answer. The orchestrator answers a small open point itself and tells you after, with a line that undoes it; anything that costs money, touches a live system or drops work still asks you, and one switch makes it ask you everything.</span></button>
     </div>
 
     <figure class="status-panel shutter" data-reveal>
@@ -367,7 +367,7 @@
         <ol class="bands">
           <li class="band"><span class="b-state">ci_failed</span><span class="b-what"><b>A required check failed</b><span>The task cannot merge. DevOps reads the failed run and decides whose failure it is.</span></span><span class="b-who">Harness</span></li>
           <li class="band"><span class="b-state">implementing</span><span class="b-what"><b>If the task’s code broke it</b><span>Back to the implementer, with the failing check and its cause.</span></span><span class="b-who">DevOps</span></li>
-          <li class="band"><span class="b-state">ci_failed</span><span class="b-what"><b>If a test is flaky</b><span>DevOps reruns the failed jobs once. A second failure counts as the pipeline’s.</span></span><span class="b-who">DevOps</span></li>
+          <li class="band"><span class="b-state">ci_failed</span><span class="b-what"><b>If a check times out or fails outside the PR</b><span>DevOps reruns the failed jobs, once for each separate failure. The same failure twice in the same place counts as the pipeline’s, or the task’s when the PR touches that file.</span></span><span class="b-who">DevOps</span></li>
           <li class="band is-end"><span class="b-state">pipeline_wait</span><span class="b-what"><b>If the pipeline broke it</b><span>DevOps fixes the pipeline in a PR of its own, reviewed like a task. The task waits for it.</span></span><span class="b-who">DevOps</span></li>
         </ol>
         <p class="case-tell">With DevOps off, every CI failure goes back to the implementer.</p>

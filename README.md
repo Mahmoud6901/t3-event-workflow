@@ -27,6 +27,22 @@ on the exact commit they approve, PRs merge only after the reviewer's local chec
 commit and are labeled `"ci-off: checked locally"`, and turning CI back on runs CI once on the default
 branch and queues a new task if it fails.
 
+**Nothing small waits for you.** An approved PR whose checks pass merges without your word. The
+orchestrator answers a small open point itself (a stuck worker's question, or a PR outside its task's
+paths, that a decision of yours already settles or that is easy to undo), then tells you it decided
+and gives one line that undoes it. A spec, a change under a guarded path, a dropped task, anything
+that costs money and anything that touches a live system or real data still ask you. The `decide`
+switch (on by default; on the dashboard, or say "ask me everything") turns this off. Every open
+question is settled before building starts, and a project keeps its settled answers in
+`docs/decisions.md`, which wins over a spec, a task note and older plans: every worker reads it first,
+and the docs worker adds each plan's decisions to it. Reviewers judge real cases only, and send a PR
+back only for a broken rule, something worse than before the PR, or a fault that shows when the
+project runs; the rest goes under `Follow-ups` for one later task. DevOps gives a time-out, or a
+failure in a file the PR does not touch, one rerun for each separate failure. Before it reports a
+task as in progress, the orchestrator checks that a live worker holds it, and restarts one that has
+none, once, by itself. A private repo can run its checks on your own computer, with a second runner
+for the PR that is merging: `references/setup.md` has the steps.
+
 Website: [mahmoud6901.github.io/t3-event-workflow](https://mahmoud6901.github.io/t3-event-workflow/)
 ([العربية](https://mahmoud6901.github.io/t3-event-workflow/ar/)).
 
@@ -287,8 +303,8 @@ projects differ show **Mixed** and keep each project's own value unless you chan
 - **Models:** **Model** and **Effort** for each worker (Lead, Implementer, Reviewer, DevOps and Docs
   worker), one or more models for the implementer with an effort each, and per-task implementer and
   reviewer choices under **Plans and tasks**. The orchestrator's model is not set here; change it in T3 Code's own model picker.
-- **Switches and other settings:** Lead, Reviewer, DevOps, Docs worker and CI switches, plus **Docs
-  paths**, **Guarded paths** and **Quiet minutes**.
+- **Switches and other settings:** Lead, Reviewer, DevOps, Docs worker, CI, Jev's effort choice and
+  **Decide small points** switches, plus **Docs paths**, **Guarded paths** and **Quiet minutes**.
 - **Skips:** **Skip reviewer** or **Skip DevOps** for a task, and **Skip docs worker for this plan**.
 - **One Save:** clicking **Save** opens **Review changes** first to show what will change (and any
   warnings or refused changes) before **Confirm and save**.

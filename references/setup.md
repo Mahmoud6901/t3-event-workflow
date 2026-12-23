@@ -160,7 +160,11 @@ Tell the user:
 - the guarded paths, if any, and that "use t3 workflow: guard <path>" (or stop guarding it) changes
   them
 - that when GitHub cannot run CI, as when its billing stops Actions, "use t3 workflow: turn CI off"
-  lets PRs merge on their local checks and review, and "turn CI on" brings CI back
+  lets PRs merge on their local checks and review, and "turn CI on" brings CI back; a private repo can
+  run its checks on their own computer instead ([CI on your own computer](#ci-on-your-own-computer))
+- that an approved PR whose checks pass merges without their word, and that you decide small open
+  points yourself and tell them after, with a line that undoes each; specs, guarded paths, dropped
+  tasks, money and live systems still ask them, and "use t3 workflow: ask me everything" turns it off
 - that the binding is paused, and work starts once they say "use t3 workflow: activate"; later,
   "use t3 workflow: pause" lets running workers finish their current step, while "use t3 workflow:
   stop" also cancels running workers, keeps tasks and PRs, and activating or resuming starts new
@@ -208,6 +212,32 @@ jobs:
       - run: echo "No deploy steps yet; they are written once the server is named." && exit 1
 ```
 
+## CI on your own computer
+
+Optional. When GitHub cannot run a private repo's checks, as when its billing stops Actions, the
+checks can run on the user's computer, and CI stays on. Offer it; set it up only on the user's word,
+since it installs a service on their computer. Never use it for a public repo: a pull request from a
+fork would run its code there.
+
+1. **A runner for the checks.** The user registers a self-hosted runner for the repo with a label of
+   its own, such as `ci`, and runs it as a service (GitHub: Settings, Actions, Runners, New self-hosted
+   runner). Its registration token is a secret: they paste it into the runner's setup, never into a
+   thread.
+2. **Point the checks at it.** A task that owns `.github/` changes each job in `ci.yml` to
+   `runs-on: [self-hosted, ci]`, and cancels a PR's older run when a new one starts. The check names
+   stay, so `requiredChecks` still match.
+3. **A lane for the merging PR.** One runner takes its jobs in order, so a merging PR waits behind
+   review-time runs. A second runner, labelled `merge`, takes only PRs that carry the label `merging`:
+
+   ```yaml
+   runs-on:
+     - self-hosted
+     - ${{ contains(github.event.pull_request.labels.*.name, 'merging') && 'merge' || 'ci' }}
+   ```
+
+   Create the label once (`gh label create merging --repo <owner/name>`). DevOps puts it on a PR
+   before it updates it, so the updated head's checks run on that lane.
+
 ## Moving from the old workflow
 
 - The first harness call after the upgrade moves every old binding aside, into the database's
@@ -219,5 +249,5 @@ jobs:
 
 A binding's fixed facts (repo, branch, required checks and local checks) are set at `init`. After setup,
 `pick` changes models and efforts (per role, per implementer model, or per task), `lead`,
-`reviewer`, `devops`, `docs` and `ci` turn those switches on or off, `skip` skips a step for one task or
+`reviewer`, `devops`, `docs`, `ci` and `decide` turn those switches on or off, `skip` skips a step for one task or
 plan, `guarded` changes guarded paths, and `quiet` changes `quietMinutes`.

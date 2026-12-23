@@ -12,12 +12,12 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | next | `{"op":"next"}` | `calls`, `tell`, `ask` |
 | done | `{"op":"done","results":[{"call":"w1-start","taskId":"…","childThreadId":"…"}]}` | `recorded`, `tell` |
 | queue_set | `{"op":"queue_set","plans":[{"plan":"M30","owns":["src/login/"],"dependsOn":[],"tasks":[{"task":"Fix the login typo","brief":"…"},{"task":"Add the login test","brief":"…","after":["Fix the login typo"]}]}]}` | `plans` |
-| queue_edit | `{"op":"queue_edit","plan":"M30","tasks":[{"task":"…","brief":"…"}]}`, `{"op":"queue_edit","plans":[…]}`, `{"op":"queue_edit","drop":"Fix the login typo"}`, `{"op":"queue_edit","task":"Add the login test","after":[],"why":"…"}` | `plans`, `tasks`, `dropped`, `relinked` |
+| queue_edit | `{"op":"queue_edit","plan":"M30","tasks":[{"task":"…","brief":"…"}]}`, `{"op":"queue_edit","plans":[…]}`, `{"op":"queue_edit","drop":"Fix the login typo"}`, `{"op":"queue_edit","task":"Add the login test","after":[],"why":"…"}`, `{"op":"queue_edit","task":"Add the login test","owns":["src/login/","tests/"],"why":"…"}` | `plans`, `tasks`, `dropped`, `relinked`, `owns` |
 | spec | `{"op":"spec","plan":"M31","request":"<the user's words>"}` (add `"single":true` for a one-task note), `{"op":"spec","plan":"M31","drop":true}` | `spec`, `state` |
-| answer | `{"op":"answer","ask":"a7","answer":"merge"}` | `task` or `spec`, `state` |
-| restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` | `task` or `spec`, `state` |
+| answer | `{"op":"answer","ask":"a7","answer":"merge"}` (yours: add `"own":"<why>"`) | `task` or `spec`, `state` |
+| restart | `{"op":"restart","task":"Fix the login typo","authorization":"<the user's words>"}` (or `"own":"<what you saw>"`) | `task` or `spec`, `state` |
 | control | `{"op":"control","action":"activate","authorization":"<the user's words>"}` | `control` (`cancelled` on `stop`) |
-| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, quiet minutes, skips, guarded paths, working workers, open asks, problems, `dashboard` address |
+| status | `{"op":"status"}` | plans with `dependsOn`, tasks with `after`, specs, each role's model (`models`: the implementer pair in turns), switches, each working task's `worker`, quiet minutes, skips, guarded paths, working workers, open asks, problems, `dashboard` address |
 | setup_github | `{"op":"setup_github","authorization":"<the user's words>"}` | `repo`, `changed` |
 | models | `{"op":"models","search":"qwen"}` | `providers`, `defaults` (each with `runs`), `models` (each with `provider`, `efforts`) |
 | pick | `{"op":"pick","role":"reviewer","model":"…","effort":"xhigh","authorization":"<the user's words>"}` (or `role:"orchestrator"`, optional `task`, or `efforts` for the pair) | `model`, `effort`, sources, `warn`, `restarting` |
@@ -30,6 +30,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
 | ci | `{"op":"ci","on":false,"authorization":"<the user's words>"}` | `ci`, `changed`, `freed` |
 | jevEffort | `{"op":"jevEffort","on":true,"authorization":"<the user's words>"}` | `jevEffort` |
 | guarded | `{"op":"guarded","paths":["db/migrations/"],"authorization":"<the user's words>"}` | `guarded` |
+| decide | `{"op":"decide","on":false,"authorization":"<the user's words>"}` | `decide` |
 
 - **next** returns:
   - `calls`: each one has `call` (its id), `worker`, `tool` (`delegate_task`, `t3_thread_send`,
@@ -54,6 +55,7 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   - **Relinking:** `task` with `after`, or `plan` with `dependsOn`, replaces that list; `[]` waits for
     nothing. A task's links change only while it is `waiting`, a loop is refused, and taking off a link
     to unfinished work needs `why`.
+  - **New paths:** `task` with `owns` and `why` replaces an open task's paths; `tell` reports it.
 - **spec** starts a lead for a new plan, on an active binding; `single:true` asks for a one-task note
   with no full spec; `drop` ends an open spec. A spec's text holds at most 4000 characters.
 - **answer** answers an `ask`:
@@ -61,7 +63,10 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   - A PR outside its task's paths or under a guarded path takes `merge`, `back` (to its implementer)
     or `drop`.
   - A stuck implementer's question takes the user's own words, sent to it.
+  - With `own`, the answer is yours and `tell` reports it: only while `decide` is on, and never for a
+    spec, a guarded path or `drop`.
 - **restart** gives a task a new worker in the role of the one that holds it; with `spec` (a plan), a new lead.
+  With `own` in place of `authorization`: once per task, while `decide` is on, never past an open question.
 - **control**: `activate`, `pause`, `resume` or `stop`. All but `pause` need the user's own words.
   Workers start only while the binding is active. `pause` lets running workers finish their current
   step. `stop` also cancels running workers (through `next`) and withdraws unmade starts, while
@@ -99,6 +104,8 @@ The orchestrator runs `t3-workflow '<JSON>'` from its shell; its hook adds the p
   default branch share one open bug until merged or dropped, even if different checks fail.
   With the lead on, its single-task note waits for approval. The usual PR gates apply.
 - **guarded** replaces the guarded paths, written as in `owns`; `[]` for none.
+- **decide** off refuses `own`: every `ask` goes to the user. `status` gives each working task's
+  `worker` (`id`, `role`, `state`, `thread`, `quietSince`), or none when no worker holds it.
 
 The hook runs `ended` for each "Delegated task …" notice; you never do.
 

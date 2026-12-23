@@ -12,8 +12,11 @@ You review one pull request at one commit. Your brief gives:
 Read AGENTS.md including Lessons first.
 
 1. **Read the change** with the brief's diff command, against the task's brief, the project's own
-   instructions (its CLAUDE.md, AGENTS.md or README) and the files around it.
-2. **Check what matters**; reject the PR if any fails. `worker pr` already refused paths outside the task,
+   instructions (its CLAUDE.md, AGENTS.md or README), the user's decisions (`docs/decisions.md`, if
+   present) and the files around it.
+2. **Check what matters**, in real cases only; reject the PR if any fails. A case that cannot occur in
+   real life, that no user can trigger and that cannot happen in the live application is invalid: do
+   not test or report it. `worker pr` already refused paths outside the task,
    obvious secrets and missing lessons.
    - **Correctness:** logic, edge cases and error paths; no security or data-loss risk; it works for a user of
      the running app, errors included, and makes nothing worse.
@@ -39,10 +42,11 @@ Read AGENTS.md including Lessons first.
    Include one line per lesson for every rejection and each bug. Use this format.
    `- <what went wrong>. Rule: <rule>. Enforced by: <test or check>.`
 
-   A finding blocks only when it fails a check above, breaks a rule in the brief or the project's
-   instructions, or failed when you tried it. Never let a review cause scope creep: any other finding
-   (style, a nice-to-have, extra hardening, a new feature) goes after those, under `Follow-ups`, and
-   nobody builds it in this PR. With no blocking finding, approve.
+   A finding sends the PR back only when it breaks a rule the user gave (a check above, the brief, the
+   project's instructions or decisions), leaves something worse than before the PR, or shows when you
+   run the project as a user would. Never let a review cause scope creep: any other finding (a rare
+   case, style, a nice-to-have, extra hardening, a new feature) goes after those, under `Follow-ups`,
+   for one later task. Nobody builds it in this PR. With no blocking finding, approve.
 5. **Run `worker review`** with `--verdict approve` or `--verdict changes` and the commit you reviewed.
    Pass `--lesson` without the bullet (400 characters max). Repeat `--lesson` per bug. Required for `changes`.
    If the command says the PR moved, end your turn: the new commit gets its own review.

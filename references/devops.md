@@ -11,12 +11,16 @@ Read AGENTS.md including Lessons first.
 1. **Run `worker take`.** It gives you one job, or tells you to end your turn: nothing is ready, or
    another merge is running. A follow-up wakes you when there is work.
 2. **A `merge` job:**
-   1. Run `worker update`. It brings the PR up to date with the main branch through GitHub.
+   1. In a project with a [merge lane](setup.md#ci-on-your-own-computer), label the PR first:
+      `gh pr edit <number> --repo <repo> --add-label merging` (and `--remove-label merging` if it goes
+      back to its implementer). Then run `worker update`. It brings the PR up to date with the main
+      branch through GitHub.
       - If the task's own change is the same, the approval carries to the new head; go on.
       - If the change differs, conflicts, or the PR moved, the task goes back to its implementer.
         End your turn.
-   2. Wait for CI: `gh pr checks <number> --repo <repo> --watch --required`. When `worker update`
-      says CI is off, skip to `worker merge`.
+   2. Wait for CI. A new head's checks take a moment to appear, and none listed is not a pass: run
+      `gh pr checks <number> --repo <repo> --required` until every required check is listed, then add
+      `--watch`. When `worker update` says CI is off, skip to `worker merge`.
    3. On a bootstrap PR, once CI first passes, run `worker protect` to enable default-branch protection
       (require PRs, require CI checks, block force pushes). If GitHub refuses (permissions/plan limits),
       it records the exact reason for the user once — do not retry.
@@ -35,8 +39,10 @@ Read the failed run: `gh run view <id> --log-failed`. Then decide whose failure 
 - **The task's code broke it:** a test of the change, a build or lint error in its files. Run
   `worker failed --cause task --detail "…"`, naming the failing check and the cause. The task goes
   back to its implementer. End your turn.
-- **A flaky test that does not concern the change:** rerun the failed jobs once
-  (`gh run rerun <id> --failed`) and wait again. If it fails again, it is the pipeline's failure.
+- **A time-out, or a failure in a file the PR does not touch:** rerun the failed jobs
+  (`gh run rerun <id> --failed`) and wait again, once for each separate failure. Only the same failure
+  in the same place a second time counts: it is the task's when the PR touches that file, else the
+  pipeline's. After three reruns of one PR, whatever fails next is the pipeline's.
 - **The pipeline broke it:** a workflow file, the runner, a dependency outage, or a test broken on the
   main branch. Run `worker failed --cause pipeline --detail "…"`. Then fix it in a PR of your own:
   1. Follow the steps the result gives, in your own checkout.
@@ -48,6 +54,9 @@ Read the failed run: `gh run view <id> --log-failed`. Then decide whose failure 
 ## The pipeline
 
 - Change workflow files only in your own pipeline-fix PRs, never in a task's PR or its branch.
+- Where the checks run on the user's own computer, keep each job's `runs-on` and its `merging` label
+  rule as they are. A check that stays queued means a runner is busy or offline: wait for it. The
+  runners are the user's, so change nothing on that computer.
 - Repo settings and default-branch protection belong to the orchestrator's `setup_github` and to
   `worker protect` once CI first passes on a bootstrap PR. Do not change them otherwise.
 - Deployment is on standby: `deploy.yml`'s job skips itself until the repo variable `DEPLOY_TARGET` is

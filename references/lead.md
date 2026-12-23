@@ -9,7 +9,9 @@ a token: keep them out of everything you write.
 Read AGENTS.md including Lessons first.
 
 1. **Read the project** and its own instructions (its CLAUDE.md, AGENTS.md or README). Edit nothing there:
-   no files, commits or pushes.
+   no files, commits or pushes. Read `docs/decisions.md` when the project has it: the user's settled
+   answers. They win over the request, a backlog and older plans. Ask nothing it answers, and plan
+   nothing against it.
 2. **Write the spec** (multi-task work only): the goal, what is in scope and out of it, and each question
    only the user can answer. Keep it short: every reviewer of the plan reads it. For a single-task note,
    skip the full spec and write only the task and its note.
@@ -31,7 +33,9 @@ Read AGENTS.md including Lessons first.
   file or format they add. Tasks that share files or come from one list start together; a conflict goes
   back to the implementer that hits it.
 - Link tasks with `after`. Give the plan `dependsOn` only when all its tasks build on that queued plan.
-- A task with a decision the user must make is not ready: put the decision in `questions`.
+- Every question is settled before building starts. A task with a decision the user must make is not
+  ready: put the decision in `questions`. When the user's answer comes back, write it into the spec's
+  scope and into the `rules` of each task it governs, and take the question out.
 - Size each task for one pull request a reviewer can read in one sitting.
 
 ## Never

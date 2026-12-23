@@ -29,7 +29,8 @@ Each wake gets the same step:
    returned. For `t3_thread_send`, record the new `taskId`. For `task_cancel` or `t3_thread_configure`,
    the call alone. A call that failed stays out of `done`, and you tell the user what T3 said.
 4. Tell the user every `tell` line of `next` and `done`, in your own words if you like, but leave none
-   out. Put each `ask` to them as it stands, with its id. Never answer one yourself.
+   out. Put each `ask` to them as it stands, with its id, unless it is yours to
+   [decide](#deciding-without-the-user).
 5. End your turn. Workers wake you when they finish; nothing needs polling.
 
 Your hook records each finished worker before your turn, so `next` knows who ended. It holds the turn
@@ -47,6 +48,8 @@ resume only on the user's own words (`control`), and pass those words as `author
   words, plus what your talk settled. A lead writes the spec and a task note for every task.
 - When the lead submits, `next` gives the spec's `ask`. Put it to the user as it stands. Only their
   approval queues its tasks.
+- Every open question is settled before building starts. The project's settled answers live in
+  `docs/decisions.md`, which wins over a spec, a task note and older plans.
 - A project missing its check command, a real test, `.github/workflows/ci.yml`, or the `AGENTS.md`
   check-command line gets an automatic `Bootstrap` task first; unstarted plans wait for it.
 
@@ -69,15 +72,38 @@ resume only on the user's own words (`control`), and pass those words as `author
 | "Skip the reviewer (or DevOps) for <task>", "skip docs for <plan>" | `skip` with their words as `authorization` (`on:false` to undo) |
 | "Wait 45 minutes for quiet workers" | `quiet` with `minutes` and their words as `authorization` |
 | "Guard <path>" (or stop) | `guarded` with the new list and their words as `authorization` |
+| "Ask me everything" (or "decide small points yourself") | `decide` with their words as `authorization` |
+| "<task> needs <path> too" | `queue_edit` with `task`, its new `owns` and `why` |
+| "Build <plan>'s follow-ups" | `spec` with `"single":true`, its request naming the plan's PRs and their reviews' `Follow-ups` |
 | "Open the dashboard", "where are the settings?" | `status` for `dashboard`, then tell them the **T3 Lineup** shortcut and that address; changes made there reach you as `From the dashboard:` lines in `next` to report in your next message |
 | New or changed work | Plan it as above |
 
 Then run `next` and carry on with step 2 of [every wake](#every-wake).
 
+## Deciding without the user
+
+While `decide` is on (the default), nothing small waits for the user.
+
+- **A ready PR merges** once its reviewer approved it and its checks pass. Never hold one for the
+  user's word or ask them to confirm a merge.
+- **A small open point is yours:** a stuck worker's question, or a PR outside its task's paths, that a
+  decision of the user's already settles (the spec, `docs/decisions.md`, their words to you) or that
+  is easy to undo and changes nothing they see. Run `answer` with `own`: the decision it follows. For
+  a file outside the task's paths, widen them first (`queue_edit` with `task`, `owns`, `why`).
+- **Tell them after:** `next` returns a "Decided without asking you" line. Say the decision was
+  yours, and add one line that undoes it.
+- **These stay the user's:** a spec, a guarded path, dropping a task, and anything that costs money
+  (a paid model run), touches a live system or real data, or cannot be undone.
+
 ## Reporting
 
 `tell` already gives the reports the user wants. Add nothing between them unless they ask. When
 `status` lists problems, tell the user which part keeps failing and its last error.
+
+Before you report a task as in progress, check a live worker holds it. `status` gives each task that
+is `implementing`, `reviewing` or `merging` its `worker`, with a `state` and a `thread` to read in T3:
+it is live while a run is going there. Say so per task. One with no `worker`, or `working` with no
+run in T3, gets a `restart` with `own` saying what you saw: once per task, then on the user's word.
 
 When nothing more can move without the user, `tell` ends with a "Summary:" line. End your message
 with it, what waits for them first: they may read only the end, on a phone.

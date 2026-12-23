@@ -39,7 +39,8 @@ A project missing a check command, a real test, `.github/workflows/ci.yml` (on P
 A task merges only when all of these hold:
 - the reviewer approved the PR's exact head commit (the `t3/review` status)
 - the orchestrator's rule confirmed it: that commit is still the head, CI has not failed, only the
-  task's paths changed, and no guarded path did (otherwise the user decides)
+  task's paths changed, and no guarded path did (otherwise the user decides; for paths alone, the
+  orchestrator may while `decide` is on)
 - GitHub's protection on the main branch passes: the required checks and `t3/review` are green on an
   up-to-date branch (or, when CI is off, the reviewer's own local check passed on that exact commit and
   the PR is labeled `"ci-off: checked locally"`; turning CI back on runs CI once on the default branch

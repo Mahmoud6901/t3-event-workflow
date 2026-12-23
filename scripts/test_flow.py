@@ -2411,6 +2411,205 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(fresh["tool"], "delegate_task")
         self.assertNotEqual(worker_command(fresh)[0], worker_command(call)[0])
 
+    # Deciding without the user (2026-12-23): a small open point is the orchestrator's to answer, labelled as its own
+    # and told to the user; a spec, a guarded path and a dropped task stay the user's, and the decide switch turns it off.
+
+    def stuck_ask(self, why="Which login API, v1 or v2?"):
+        """One task whose implementer is stuck. Returns (implementer call, the ask next puts)."""
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertTrue(self.worker("stuck", *worker_command(call), "--why", why)["ok"])
+        (ask,) = self.orchestrator("next")["ask"]
+        return call, ask
+
+    def test_the_orchestrators_own_answer_to_a_stuck_question_is_sent_and_told_as_its_own(self):
+        call, ask = self.stuck_ask()
+        self.assertIs(self.status()["decide"], True, "on by default")
+        refused = self.orchestrator("answer", ask=ask["id"], answer="Use v2.", own=" ")
+        self.assertFalse(refused["ok"], "own names the decision the answer follows")
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="Use v2.", own="The spec says v2 everywhere.")["ok"])
+        (fix,) = self.start()
+        self.assertEqual(fix["arguments"]["threadId"], f"child-{worker_command(call)[0]}")
+        self.assertIn("Use v2.", fix["arguments"]["message"])
+        (told,) = [line for line in self.last_step["tell"] if line.startswith("Decided without asking you")]
+        for words in (f"({ask['id']})", "Which login API, v1 or v2?", "Answer: Use v2.", "Why: The spec says v2 everywhere."):
+            self.assertIn(words, told)
+        self.assertEqual(self.stored()["asks"][ask["id"]]["own"], "The spec says v2 everywhere.")
+
+    def test_the_users_own_answer_is_told_as_no_decision_of_the_orchestrators(self):
+        _, ask = self.stuck_ask()
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="Use v2.")["ok"])
+        self.start()
+        self.assertFalse([line for line in self.last_step["tell"] if "without asking you" in line])
+        self.assertNotIn("own", self.stored()["asks"][ask["id"]])
+
+    def test_with_decide_off_every_question_goes_to_the_user(self):
+        _, ask = self.stuck_ask()
+        self.assertFalse(self.orchestrator("decide", on=False)["ok"], "the switch needs your own words")
+        self.assertFalse(self.orchestrator("decide", on="no", authorization="Ask me everything.")["ok"])
+        self.assertEqual(self.orchestrator("decide", on=False, authorization="Ask me everything.")["decide"], False)
+        self.assertIs(self.status()["decide"], False)
+        refused = self.orchestrator("answer", ask=ask["id"], answer="Use v2.", own="The spec says v2.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("put the question to them", refused["error"])
+        again = self.orchestrator("restart", task="Fix the login typo", own="No live worker.")
+        self.assertFalse(again["ok"])
+        self.assertIn("own words as authorization", again["error"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["blocked"], "a refused call changes nothing")
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="Use v2.")["ok"], "the user's answer still works")
+
+    def test_a_guarded_path_is_never_the_orchestrators_own_answer(self):
+        _, ask = self.guarded_ask(("src/login.ts", "src/db/001_users.sql"), guarded=["src/db/"])
+        for reply in ("merge", "back"):
+            refused = self.orchestrator("answer", ask=ask["id"], answer=reply, own="It is a small migration.")
+            self.assertFalse(refused["ok"], reply)
+            self.assertIn("guarded files", refused["error"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["asking"])
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="merge")["ok"], "the user's answer lets it through")
+
+    def test_the_orchestrator_may_merge_or_send_back_a_pr_outside_its_paths_itself_but_never_drop_it(self):
+        _, ask = self.guarded_ask(("src/login.ts", "package.json"))
+        refused = self.orchestrator("answer", ask=ask["id"], answer="drop", own="It is out of scope.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("Dropping a task is the user's call", refused["error"])
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="merge",
+                                          own="package.json gains only the test script the task note names.")["ok"])
+        self.assertEqual([t["state"] for t in self.status()["tasks"]], ["confirmed"])
+        self.start()
+        self.assertTrue(any(line.startswith(f"Decided without asking you ({ask['id']})") and "Answer: merge." in line
+                            for line in self.last_step["tell"]), self.last_step["tell"])
+
+    def test_a_spec_is_never_the_orchestrators_own_answer(self):
+        lead = self.to_spec()
+        self.assertTrue(self.worker("submit", *worker_command(lead), "--file", self.spec_file())["ok"])
+        (ask,) = self.orchestrator("next")["ask"]
+        refused = self.orchestrator("answer", ask=ask["id"], answer="approve", own="It matches what they asked for.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("A spec is the user's", refused["error"])
+        self.assertEqual(self.status()["tasks"], [], "nothing is queued without their approval")
+        self.assertTrue(self.orchestrator("answer", ask=ask["id"], answer="approve")["ok"])
+
+    def test_status_names_the_worker_that_holds_each_task_in_progress_and_none_when_no_working_worker_does(self):
+        call, review, tree = self.to_review()
+        (task,) = self.status()["tasks"]
+        reviewer = worker_command(review)[0]
+        self.assertEqual(task["worker"], {"id": reviewer, "role": "reviewer", "state": "working", "thread": f"child-{reviewer}"})
+        self.assertTrue(self.worker("review", *worker_command(review), "--verdict", "changes",
+                                    "--sha", git(tree, "rev-parse", "HEAD"), "--lesson", LESSON)["ok"])
+        self.start()
+        implementer = worker_command(call)[0]
+        (task,) = self.status()["tasks"]
+        self.assertEqual((task["state"], task["worker"]),
+                         ("implementing", {"id": implementer, "role": "implementer", "state": "working",
+                                           "thread": f"child-{implementer}"}))
+        self.quiet(call, since="2026-11-23T09:00:00Z")
+        self.assertEqual(self.status()["tasks"][0]["worker"]["quietSince"], "2026-11-23T09:00:00Z")
+        self.edited_state(lambda state: state["workers"][implementer].update(state="cancelled"))
+        (task,) = self.status()["tasks"]
+        self.assertEqual((task["state"], task["worker"]), ("implementing", None), "implementing, and nobody works on it")
+        self.edited_state(lambda state: state["workers"][implementer].update(state="idle"))
+        self.assertEqual(self.status()["tasks"][0]["worker"]["state"], "idle", "its run ended and no new one started")
+
+    def test_a_task_that_needs_no_worker_shows_none_in_status(self):
+        self.bind()
+        self.queue("Fix the login typo", {"task": "Add a footer", "brief": "Do it.", "after": ["Fix the login typo"]})
+        self.start()
+        first, second = self.status()["tasks"]
+        self.assertIn("worker", first)
+        self.assertEqual((second["state"], "worker" in second), ("waiting", False))
+
+    def test_the_orchestrator_restarts_a_task_no_live_worker_holds_once_itself_and_tells_the_user(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        self.assertFalse(self.orchestrator("restart", task="Fix the login typo", own="")["ok"], "own says what it saw")
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", own="Its thread has no run since 14:02.")["ok"])
+        cancel, fresh = self.start()
+        self.assertEqual((cancel["tool"], fresh["tool"]), ("task_cancel", "delegate_task"))
+        self.assertIn("Restarted without asking you: Fix the login typo (M30). Why: Its thread has no run since 14:02.",
+                      self.last_step["tell"])
+        again = self.orchestrator("restart", task="Fix the login typo", own="No run again.")
+        self.assertFalse(again["ok"])
+        self.assertIn("once already", again["error"])
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", authorization="Restart it.")["ok"])
+        self.start()
+        self.assertTrue(self.orchestrator("restart", task="Fix the login typo", own="No run a third time.")["ok"],
+                        "the user's restart starts the count again")
+
+    def test_the_orchestrators_own_restart_never_passes_a_question_that_waits_for_the_user(self):
+        _, ask = self.stuck_ask()
+        refused = self.orchestrator("restart", task="Fix the login typo", own="No live worker holds it.")
+        self.assertFalse(refused["ok"])
+        self.assertIn(f"waits for the answer to {ask['id']}", refused["error"])
+        self.assertIsNone(self.stored()["asks"][ask["id"]].get("answered"))
+        lead = self.orchestrator("restart", spec="M30", own="The lead is gone.")
+        self.assertFalse(lead["ok"])
+        self.assertIn("user's own words", lead["error"])
+
+    def test_queue_edit_gives_a_started_task_new_paths_so_its_pr_passes_and_the_user_is_told(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        (call,) = self.start()
+        worker, token, tree = self.implement(call, "export const name = 1;\n", 7, files=("src/login.ts", "package.json"))
+        self.assertFalse(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        for bad in ({"owns": ["src/", "package.json"]}, {"owns": [], "why": "It needs it."}, {"owns": "src/", "why": "It needs it."}):
+            self.assertFalse(self.orchestrator("queue_edit", task="Fix the login typo", **bad)["ok"], bad)
+        self.assertEqual(self.stored()["tasks"]["t1"]["owns"], ["src/"])
+        widened = self.orchestrator("queue_edit", task="Fix the login typo", owns=["src/", "package.json"],
+                                    why="The test script lives in package.json.")
+        self.assertEqual(widened["owns"], {"task": "t1", "owns": ["src/", "package.json"]})
+        self.assertTrue(self.worker("pr", worker, token, "--pr", "7", path=tree)["ok"])
+        (review,) = self.start()
+        self.assertIn("Fix the login typo (M30) may now change src/, package.json: The test script lives in package.json.",
+                      self.last_step["tell"])
+        self.assertIn("Paths it may change: src/, package.json.", review["arguments"]["task"])
+
+    def test_queue_edit_keeps_a_fix_tasks_lessons_file_and_leaves_a_finished_tasks_paths(self):
+        self.bind()
+        self.queue("Fix the login typo")
+        self.edited_state(lambda state: state["tasks"]["t1"].update(owns=["src/", "docs/lessons.md"]))
+        kept = self.orchestrator("queue_edit", task="Fix the login typo", owns=["lib/"], why="The code moved to lib/.")
+        self.assertEqual(kept["owns"]["owns"], ["lib/", "docs/lessons.md"])
+        self.assertTrue(self.orchestrator("queue_edit", drop="Fix the login typo")["ok"])
+        refused = self.orchestrator("queue_edit", task="Fix the login typo", owns=["src/"], why="Too late.")
+        self.assertFalse(refused["ok"])
+        self.assertIn("already dropped", refused["error"])
+
+    def test_the_dashboard_turns_deciding_small_points_on_and_off_and_status_shows_it(self):
+        self.bind()
+        engine = flow.Flow(self.db, hub=lambda repo: self.hub, jev=self.advise)
+        self.addCleanup(engine.close)
+        self.assertIs(engine.settings(PROJECT)["switches"]["decide"], True)
+        for on in (False, True):
+            changed = engine.dashboard(PROJECT, {"changes": [{"op": "decide", "on": on}]})
+            self.assertTrue(all(r["ok"] for r in changed["results"]), changed)
+            self.assertIs(self.status()["decide"], on)
+            self.assertIs(engine.settings(PROJECT)["switches"]["decide"], on)
+        self.assertIn("From the dashboard: turned deciding small points without you on.", self.orchestrator("next")["tell"])
+
+    def test_devops_waits_until_the_required_checks_are_listed_and_reruns_once_per_separate_failure(self):
+        config, state = {"github": {"repo": REPO, "requiredChecks": ["acceptance", "unit"]}}, {"ciOn": True}
+        steps = flow.wait_steps(config, state, {"pr": 7})
+        for words in ("none listed is not a pass", f"gh pr checks 7 --repo {REPO} --required until it lists acceptance, unit",
+                      "then add --watch", "one rerun per separate failure"):
+            self.assertIn(words, steps)
+        self.assertNotIn("rerun a flaky one once", steps)
+        triage = flow.devops_steps(config, {"job": "triage", "pr": 7, "ciFailed": ["acceptance"]})
+        self.assertIn("a failure in a file the PR does not touch, gets one rerun per separate failure", triage)
+        self.assertEqual(flow.wait_steps(config, {"ciOn": False}, {"pr": 7}),
+                         "CI is off for this project, so nothing waits for it: run merge.")
+
+    def test_every_brief_points_at_the_users_decisions_file(self):
+        call, review, _ = self.to_review()
+        for brief in (call["arguments"]["task"], review["arguments"]["task"]):
+            self.assertIn("The user's decisions are in docs/decisions.md when the project has it. They win over this "
+                          "brief, the task note and the spec.", brief)
+        self.assertTrue(self.orchestrator("spec", plan="M31", request="Add a footer.")["ok"])
+        (lead,) = self.start()
+        self.assertIn("The user's decisions are in docs/decisions.md when the project has it. They win over the request "
+                      "and older plans: ask nothing it answers.", lead["arguments"]["task"])
+
     def test_a_worker_that_reported_and_ended_is_left_alone(self):
         call, review, tree = self.to_review()
         self.end(call)
@@ -4261,7 +4460,7 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(snap["fixed"]["requiredChecks"], ["acceptance"])
             self.assertEqual(snap["fixed"]["checks"][0]["name"], "tests")
             self.assertEqual(snap["switches"], {"lead": True, "reviewer": True, "devops": True, "docs": True, "ci": True,
-                                            "jevEffort": False})
+                                            "jevEffort": False, "decide": True})
             self.assertEqual(snap["docsPaths"], ["README.md", "site/", "AGENTS.md", "docs/lessons.md"])
             self.assertEqual(snap["guarded"], ["db/"])
             self.assertEqual(snap["quietMinutes"], 25)

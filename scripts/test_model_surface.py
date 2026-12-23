@@ -48,8 +48,14 @@ ROLE_DOCS = {**t3_hooks.ROLE_DOCS, "implementer": ("implementer.md",), "reviewer
 # Raised on 2026-12-19: the orchestrator's by 200 for the jevEffort switch (its row and one line in protocol.md), and
 # the reviewer's by 97 for naming each check (Correctness first) and when Docs and Conflicts apply. The orchestrator's
 # by 10 more for worker pr's own path and secret checks in its row.
-BUDGET = {"orchestrator": 21822, "implementer": 3626, "reviewer": 3457, "devops": 3428, "lead": 2265,
-          "docs": 3379}
+# Raised on 2026-12-23 for the general rules: the orchestrator's by 2706 (deciding small points itself with own, what
+# stays the user's, the decide switch, new paths for a task, follow-ups, and checking each task's live worker), the
+# implementer's by 266 and the lead's by 384 (the user's decisions file, which wins over the plan), the reviewer's by 360
+# (real cases only, and the three findings that send a PR back), DevOps's by 823 (the merge lane and its label, checks
+# listed before they are watched, one rerun per separate failure, runners on the user's computer) and the docs
+# worker's by 322 (keeping the decisions file).
+BUDGET = {"orchestrator": 24528, "implementer": 3892, "reviewer": 3817, "devops": 4251, "lead": 2649,
+          "docs": 3701}
 with patch.object(t3_hooks, "REFERENCES", Path("references")):  # Where the copy is installed is not the docs' length.
     FIXED_CONTEXT = {"orchestrator": t3_hooks.orchestrator_context("codex")}  # The longer of the two runtimes' contexts.
 
@@ -116,6 +122,38 @@ class ModelSurfaceTests(unittest.TestCase):
         self.assertIn("**Conflicts**, only after a merge or rebase that resolved one", checks)
         self.assertNotIn("appears once", checks, "worker pr counts the lessons")
         self.assertIsNone(re.search(r"\b(?:MUST|NEVER|IMPORTANT)\b", checks))
+
+    def test_the_general_rules_stay_in_the_doc_of_each_role_they_bind(self):
+        docs = {path.stem: read(path) for path in REFERENCES.glob("*.md")}
+        rules = {
+            "orchestrator": ("**A ready PR merges** once its reviewer approved it and its checks pass.",
+                             "Never hold one for the\n  user's word or ask them to confirm a merge.",
+                             "Run `answer` with `own`", "add one line that undoes it",
+                             "**These stay the user's:** a spec, a guarded path, dropping a task",
+                             "costs money", "touches a live system or real data",
+                             "Every open question is settled before building starts.",
+                             "check a live worker holds it", "Say so per task."),
+            "lead": ("Every question is settled before building starts.", "They win over the request, a backlog and older plans."),
+            "implementer": ("They win over your brief and task note.", "a step that costs money, or one that\ntouches a live "
+                                                                      "system or real data"),
+            "reviewer": ("in real cases only", "A case that cannot occur in\n   real life, that no user can trigger and "
+                                               "that cannot happen in the live application is invalid",
+                         "A finding sends the PR back only when it breaks a rule the user gave",
+                         "leaves something worse than before the PR", "for one later task"),
+            "devops": ("none listed is not a pass", "once for each separate failure",
+                       "Only the same failure\n  in the same place a second time counts", "--add-label merging"),
+            "docs": ("Never reword or remove an earlier one",),
+            "setup": ("## CI on your own computer", "Never use it for a public repo",
+                      "contains(github.event.pull_request.labels.*.name, 'merging') && 'merge' || 'ci'"),
+        }
+        for name, lines in rules.items():
+            for words in lines:
+                with self.subTest(f"{name}: {words}"):
+                    self.assertIn(words, docs[name])
+        for name in ("orchestrator", "lead", "implementer", "reviewer", "docs"):
+            self.assertIn("`docs/decisions.md`", docs[name], name)
+        self.assertNotIn("Never answer one yourself", docs["orchestrator"])
+        self.assertNotIn("rerun the failed jobs once", docs["devops"], "a second, different failure is not the pipeline's")
 
     def test_every_op_the_docs_and_fixed_text_name_exists(self):
         ops = known_ops()
