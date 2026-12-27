@@ -3,6 +3,7 @@ import base64
 from contextlib import closing
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,16 @@ import t3_hooks
 
 PROJECT, ORCH = "app", "orch"
 NEXT = "t3-workflow '{\"op\":\"next\"}'"
+
+
+def claude_bash():
+    """The bash Claude Code's Bash tool runs, or None. On Windows that is Git's, found beside git: the first bash on PATH
+    there is often WSL's, which cannot open C:/ paths."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")
+    found = (folder / "bin" / "bash.exe" for folder in Path(git).resolve().parents) if git else ()
+    return next((str(bash) for bash in found if bash.is_file()), None)
 
 
 class HookTests(unittest.TestCase):
@@ -126,8 +137,8 @@ class HookTests(unittest.TestCase):
         command = verdict["hookSpecificOutput"]["updatedInput"]["command"]
         sent = self.saved(command)
         self.assertEqual((sent["op"], sent["projectId"], sent["threadId"]), ("status", PROJECT, ORCH))
-        bash = shutil.which("bash")
-        if bash:  # Claude Code's Bash tool runs Git Bash on Windows.
+        bash = claude_bash()
+        if bash:
             done = subprocess.run([bash, "-c", command], capture_output=True, text=True, timeout=60)
             self.assertEqual(json.loads(done.stdout)["control"], "active", done.stderr)
 
