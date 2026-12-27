@@ -165,7 +165,7 @@ def command(*words):
 
 def git(cwd, *args, check=True, strip=True, env=None, timeout=None):
     done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          env=env, timeout=timeout)
+                          env=env, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     require(not check or done.returncode == 0, f"git {' '.join(args)} failed: {done.stderr.strip()[:400]}")
     out = done.stdout.strip() if strip else done.stdout
     return out if check else (done.returncode, out, done.stderr.strip())

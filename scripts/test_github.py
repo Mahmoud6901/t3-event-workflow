@@ -5,8 +5,10 @@ the response body on stdout, and on an HTTP error exit code 1 with `gh: <message
 """
 import json
 from pathlib import Path
+import subprocess
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import github
@@ -49,6 +51,14 @@ class FakeGh:
 
 def hub(fake, sleep=lambda seconds: None):
     return github.GitHub(REPO, run=fake, sleep=sleep)
+
+
+class RunGhTests(unittest.TestCase):
+    def test_gh_opens_no_console_window(self):
+        """The watcher has no console, so on Windows a console program it starts without this flag flashes a terminal."""
+        with patch.object(subprocess, "run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")) as run:
+            github.run_gh(["gh", "api", "rate_limit"])
+        self.assertEqual(run.call_args.kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 class ReviewStatusTests(unittest.TestCase):

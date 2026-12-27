@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +22,20 @@ START = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
 
 def at(minutes):
     return (START + timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class NoWindowTests(unittest.TestCase):
+    def test_git_opens_no_console_window(self):
+        """The watcher has no console, so on Windows a console program it starts without this flag flashes a terminal."""
+        with patch.object(subprocess, "run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as run:
+            flow.git(".", "status")
+        self.assertEqual(run.call_args.kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def test_t3_send_opens_no_console_window(self):
+        """The watcher has no console, so on Windows a console program it starts without this flag flashes a terminal."""
+        with patch.object(subprocess, "run", return_value=MagicMock(returncode=0, stdout="{}", stderr="")) as run:
+            watch.t3_send("thread", "hello")
+        self.assertEqual(run.call_args.kwargs.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 class WatchTests(unittest.TestCase):

@@ -36,7 +36,7 @@ def fingerprint(diff):
 def run_gh(argv, stdin=None, cwd=None, timeout=DEADLINE):
     try:
         done = subprocess.run(argv, input=stdin, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout)
+                              errors="replace", timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         return 1, "", f"gh did not answer within {timeout} seconds"
     except OSError as error:

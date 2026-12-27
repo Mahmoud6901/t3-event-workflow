@@ -326,7 +326,8 @@ def wake(engine, send, check, woken, problem):
 def t3_send(thread_id, text):
     """Queue the message on the orchestrator's thread through T3's own CLI; a busy thread gets it as its next turn."""
     result = subprocess.run([str(T3_CLI), "thread", "send", thread_id, "-", "--json"], input=text, capture_output=True,
-                            text=True, encoding="utf-8", timeout=120)
+                            text=True, encoding="utf-8", timeout=120,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
         raise OSError((result.stderr or result.stdout).strip()[:300] or "t3 thread send failed")
     return json.loads(result.stdout)
