@@ -748,8 +748,8 @@ class DashboardPagesTests(unittest.TestCase):
                         if sys.platform.startswith("linux"):
                             # CI containers often lack user namespaces and a large /dev/shm.
                             args += ["--no-sandbox", "--disable-dev-shm-usage"]
-                        if reduced:
-                            args.append("--force-prefers-reduced-motion")
+                        # Both ways by flag: the computer's own setting may be reduced, as on GitHub's Windows and macOS.
+                        args.append("--force-prefers-reduced-motion" if reduced else "--force-prefers-no-reduced-motion")
                         unlock = dashboard.unlock_url(srv.server_address[1], srv.secret)
                         args.append(unlock)
                         try:
